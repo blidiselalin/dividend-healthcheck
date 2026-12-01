@@ -29,7 +29,7 @@ from services.portfolio_clear_service import (
     clear_user_portfolio,
     restoring_portfolio_on_failure,
 )
-from services.portfolio_context import create_portfolio_context
+from services.portfolio_context import PortfolioContext, create_portfolio_context
 from services.portfolio_import_pipeline import (
     prepare_statement,
     run_post_import_checks,
@@ -174,25 +174,30 @@ def apply_import(
             issues=issues,
         )
 
-    if mode == ImportMode.REPLACE:
-        with restoring_portfolio_on_failure(db_path=db_path):
-            return _apply_import_body(
-                content,
-                statement=statement,
-                issues=issues,
-                mode=mode,
-                db_path=db_path,
-                progress=progress,
-            )
-    return _apply_import_body(
-        content,
-        statement=statement,
-        issues=issues,
-        mode=mode,
-        db_path=db_path,
-        progress=progress,
-        reconcile_positions=reconcile_positions,
+    from contextlib import nullcontext
+
+    from db.connection import portfolio_transaction
+
+    ctx = create_portfolio_context(db_path=db_path)
+    recovery = (
+        restoring_portfolio_on_failure(db_path=ctx.db_path)
+        if mode == ImportMode.REPLACE
+        else nullcontext()
     )
+    with recovery, portfolio_transaction(ctx.db_path):
+        result = _apply_import_body(
+            content,
+            statement=statement,
+            issues=issues,
+            mode=mode,
+            ctx=ctx,
+            progress=progress,
+            reconcile_positions=reconcile_positions,
+        )
+    _report(progress, "Finalizing import…", 0.96)
+    _finalize_broker_import(ctx, db_path=ctx.db_path)
+    _report(progress, "Import complete", 1.0)
+    return result
 
 
 def _apply_import_body(  # noqa: C901
@@ -201,18 +206,17 @@ def _apply_import_body(  # noqa: C901
     statement: IBKRActivityStatement,
     issues: list[ImportIssue],
     mode: ImportMode,
-    db_path: Path | None = None,
+    ctx: PortfolioContext,
     progress: ImportProgressCallback | None = None,
     reconcile_positions: bool = False,
 ) -> ImportApplyResult:
     cleared: int | None = None
     if mode == ImportMode.REPLACE:
         _report(progress, "Clearing existing portfolio data…", 0.15)
-        clear_result = clear_user_portfolio(db_path=db_path, reset_session=False)
+        clear_result = clear_user_portfolio(db_path=ctx.db_path, reset_session=False)
         cleared = clear_result.total_rows
 
     _report(progress, "Opening portfolio stores…", 0.18)
-    ctx = create_portfolio_context(db_path=db_path)
     open_symbols = {pos.symbol for pos in statement.open_positions}
     scope_symbols = statement_symbol_scope(statement)
 
@@ -352,7 +356,7 @@ def _apply_import_body(  # noqa: C901
 
     _report(progress, "Updating dividend totals on holdings…", 0.60)
     for symbol in open_symbols:
-        total = ctx.receipts.total_for_symbol(symbol)
+        total = ctx.receipts.total_for_symbol(symbol, posted_cash_only=True)
         ctx.portfolio.set_dividends_paid(symbol, total)
 
     monthly_deposits = build_monthly_deposits(
@@ -420,7 +424,7 @@ def _apply_import_body(  # noqa: C901
 
     months_filled, _portfolio_updates, timeline_issues = sync_monthly_portfolio_timeline(
         ctx,
-        db_path=db_path,
+        db_path=ctx.db_path,
         progress=report_timeline if progress is not None else None,
     )
     issues.extend(timeline_issues)
@@ -459,9 +463,6 @@ def _apply_import_body(  # noqa: C901
     issues.extend(
         run_post_import_checks(ctx, statement, import_mode=mode, conflict_periods=deposit_conflicts)
     )
-    _report(progress, "Finalizing import…", 0.96)
-    _finalize_broker_import(ctx, db_path=db_path)
-    _report(progress, "Import complete", 1.0)
 
     logger.info(
         "IBKR import (%s): holdings=%d trades=%d dividends=%d deposits=%d symbols=%d",

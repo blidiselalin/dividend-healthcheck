@@ -20,6 +20,7 @@ _DIVIDEND_PER_SHARE_RE = re.compile(
     r"(?:\s+per Share|\s*\(|$)",
     re.IGNORECASE,
 )
+_EXECUTION_TIME_RE = re.compile(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?")
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
 _EXECUTION_TIME_RE = re.compile(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?")
 _SKIP_SECTION_PREFIXES = ("Total P/L",)

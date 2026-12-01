@@ -59,6 +59,11 @@ class _IdentityProvider(StockDataProvider):
         )
 
 
+def test_sec_edgar_requires_identifying_user_agent(monkeypatch) -> None:
+    monkeypatch.delenv("SEC_EDGAR_USER_AGENT", raising=False)
+    assert not SecEdgarProvider(request_delay=0).available()
+
+
 def test_enricher_available() -> None:
     assert ENRICHER_AVAILABLE is True
 
@@ -68,7 +73,8 @@ def test_create_stock_enricher_returns_composite() -> None:
     assert isinstance(enricher, MultiSourceEnricher)
 
 
-def test_provider_status_includes_free_providers() -> None:
+def test_provider_status_includes_free_providers(monkeypatch) -> None:
+    monkeypatch.setenv("SEC_EDGAR_USER_AGENT", "DividendScope/0.1 (test@example.com)")
     rows = {row["id"]: row for row in provider_status()}
     assert rows["yahoo"]["available"] is True
     assert rows["sec_edgar"]["available"] is True
@@ -104,7 +110,8 @@ def test_parse_stooq_csv_builds_history() -> None:
 
 
 @patch("data_ingestion.providers.sec_edgar._ticker_index", return_value={"KO": 21344})
-def test_sec_edgar_fetch_parses_company_facts(mock_index: Any) -> None:
+def test_sec_edgar_fetch_parses_company_facts(mock_index: Any, monkeypatch) -> None:
+    monkeypatch.setenv("SEC_EDGAR_USER_AGENT", "DividendScope/0.1 (test@example.com)")
     clear_sec_caches()
     provider = SecEdgarProvider(request_delay=0)
     facts = {

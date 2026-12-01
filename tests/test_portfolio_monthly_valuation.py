@@ -643,6 +643,10 @@ def test_backfill_persists_month_end_portfolio_for_each_month(tmp_path: Path) ->
             "services.fx_rate_service.load_eur_usd_market_series",
             return_value=fx_market,
         ),
+        patch(
+            "services.portfolio_monthly_valuation._fetch_remote_price_series",
+            return_value=([], "none"),
+        ),
     ):
         updated, _issues = backfill_monthly_portfolio_eur(ctx, db_path=db)
 

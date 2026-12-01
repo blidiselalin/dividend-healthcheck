@@ -30,8 +30,8 @@ DISCLAIMER = (
     "filings and your own research._"
 )
 
-HF_MODEL_DEFAULT = "facebook/blenderbot-400M-distill"
-HF_INFERENCE_URL_TEMPLATE = "https://api-inference.huggingface.co/models/{model}"
+HF_MODEL_DEFAULT = "meta-llama/Llama-3.1-8B-Instruct"
+HF_CHAT_COMPLETIONS_URL = "https://router.huggingface.co/v1/chat/completions"
 
 _TICKER_RE = re.compile(r"\b[A-Z]{1,5}\b")
 
@@ -333,15 +333,20 @@ def reply_via_huggingface(  # noqa: C901
         return None
 
     model_id = model or _huggingface_model()
-    url = HF_INFERENCE_URL_TEMPLATE.format(model=model_id)
     past_user, past_bot = _pair_conversation_history(messages)
-
+    chat_messages = []
+    for user, assistant in zip(past_user, past_bot, strict=True):
+        chat_messages.extend(
+            [
+                {"role": "user", "content": user},
+                {"role": "assistant", "content": assistant},
+            ]
+        )
+    chat_messages.append({"role": "user", "content": user_message})
     payload = {
-        "inputs": {
-            "past_user_inputs": past_user,
-            "generated_responses": past_bot,
-            "text": user_message,
-        }
+        "model": model_id,
+        "messages": chat_messages,
+        "max_tokens": 256,
     }
     headers = {
         "Authorization": f"Bearer {api_token}",
@@ -349,7 +354,9 @@ def reply_via_huggingface(  # noqa: C901
     }
 
     try:
-        response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        response = requests.post(
+            HF_CHAT_COMPLETIONS_URL, headers=headers, json=payload, timeout=timeout
+        )
     except requests.RequestException as exc:
         logger.warning("Hugging Face chat request failed: %s", exc)
         return None
@@ -371,17 +378,12 @@ def reply_via_huggingface(  # noqa: C901
         return None
 
     if isinstance(data, dict):
-        generated = data.get("generated_text") or data.get("conversation", {}).get(
-            "generated_responses"
-        )
-        if isinstance(generated, list) and generated:
-            return str(generated[-1]).strip()
-        if isinstance(generated, str) and generated.strip():
-            return generated.strip()
-    elif isinstance(data, list) and data:
-        first = data[0]
-        if isinstance(first, dict) and first.get("generated_text"):
-            return str(first["generated_text"]).strip()
+        choices = data.get("choices")
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+            message = choices[0].get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str) and content.strip():
+                return content.strip()
 
     return None
 

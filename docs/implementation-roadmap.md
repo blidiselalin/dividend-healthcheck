@@ -374,3 +374,76 @@ Python 3.15 cannot install `chromadb` because `onnxruntime` and `pulsar-client` 
 FIN-001 constants are owner-only and are no longer shown as a product match. FIN-013 treats a missing quarter as missing, and a killed Full replace restores from the recovery file on the next open. Unpriced holdings are out of allocation weights.
 
 Still not started, because the source is absent or the row is deferred: the 2022 activity file (IMP-002), the screener prompt (RES-001), AI grounding (AI-004, AI-005, AI-008), the MVP walkthrough (UX-010), and Band F (IBKR sync, local models, targets, payments). Do not invent those.
+
+## Alpha readiness checkpoints (November 2026)
+
+| ID / plan source | Current status | Implementation / dependencies | Acceptance and evidence required |
+|---|---|---|---|
+| A-01 / A summary | PASS — focused local UI checks | `ui.portfolio_home.render_compact_summary`, `ui.portfolio_summary` | Home consolidation, empty-home and public interaction tests pass on Python 3.11 and 3.12; hosted visual review remains separate. |
+| A-02 / A complete one-page UX | DEFERRED | Existing first increment; richer table/full inline detail/mobile cards remain outside current alpha scope | Preserve existing views; do not introduce the deferred redesign. |
+| B-01 / B supported files and histories | INTEGRATED — core import/reconciliation tests pass; reference evidence incomplete | Parser → import pipeline → broker import service | Full suites pass; repository fixtures do not include sanitized broker discrepancy cases for all of 2022–2026 or every requested FX/reversal scenario. Do not fabricate missing evidence. |
+| B-02 / B replacement recovery | PASS — replacement rollback verified on SQLite and PostgreSQL 16 | `apply_import`, `portfolio_transaction`, `db.connection.open_portfolio_db`; `tests/test_portfolio_broker_import.py`, `tests/integration/test_postgres_live.py` | Failure injection after replacement begins preserves portfolio rows. Full non-integration and PostgreSQL suites passed on Python 3.11 and 3.12; see this checkpoint. |
+| B-03 / B unsupported financial events | PARTIAL | `build_canonical_dividends`, input validation | Reversals are skipped and corporate actions are not applied; reject unsafe input rather than invent an accounting methodology. Verify missing-FX behavior. |
+| B-04 / B 2022–2026 reference evidence | BLOCKED | Only 2024-style, sample 2025 and 2025-deposit CSV fixtures found | Need sanitized broker discrepancy inputs and expected reconciled totals for absent years/cases; do not fabricate them. |
+| C-01 / C risk integrity | PASS — regression suites pass | `services.clear_dividend_risk.METHODOLOGY_VERSION == '1.2'` | Clear-risk, risk-panel, dividend-risk, risk-monitor and dividend-health tests pass on Python 3.11 and 3.12; methodology unchanged. |
+| C-02 / C screener and scenarios | INTEGRATED — evidence-anchored prompt/schema/rank checks pass; live-provider review pending | `services.research_screen`, `services/research_screen_prompt.txt`, `ui.research_screen_panel` | Prompt defines score anchors and field units; current input has no forward estimate, so next-period upside and portfolio diversification scores are fixed at 0. Each run separately records the full S&P 500 membership snapshot; model scoring stays limited to 1–40 eligible stocks. Prompt and snapshot/history tests pass on Python 3.11/3.12; no live model call or 500-ticker provider run was made. |
+| D-01 / D exposure and opportunities | PASS — focused unit checks pass | `services.sector_exposure`, shared sector taxonomy | Exposure, targets, candidate and Wait behavior tests pass on Python 3.11 and 3.12. Preserve established 20% position / 30% sector value thresholds and 1 pp target band. |
+| E-01 / E public interactions and isolation | INTEGRATED — local route/auth and PostgreSQL isolation checks pass; hosted checks pending | Public router/demo/auth; portfolio context/session keys | Full local suites, including same-ticker cross-user PostgreSQL isolation, pass on both supported Python versions. Hosted OAuth/proxy/browser checks remain separate. |
+| E-02 / E demo/real boundary | INTEGRATED — explicit opt-in implemented; local tests pass | `auth.user_context.ensure_user_session` and auth-page transfer checkbox | Guest holdings no longer migrate automatically. Local tests verify opt-in, opt-out, existing portfolios and a default-unchecked UI; hosted OAuth handoff remains unverified. |
+| F-01 / F engineering matrix | PASS — full local Python/PostgreSQL matrix and pre-commit pass | CI declares Python 3.11/3.12 and PostgreSQL 16 | On each Python version: 1,010 non-integration tests passed and 9 skipped; 12 PostgreSQL integration tests passed and 5 data-accuracy tests skipped because the disposable market library was empty. Ruff, ruff-format, mypy and vulture all pass. |
+| F-02 / F backup/restore and release gates | BLOCKED | README/release/security/privacy documents | Test isolated dump/restore where possible; actual hosted backup policy, legal/owner values and live provider/browser validation remain unproven. |
+
+### Validation checkpoint — 16 November 2026
+
+- Full non-integration suite passed on Python 3.11 and 3.12: 1,000 passed, 9 skipped on each run (1,009 selected; 17 integration-marked tests deselected). Skips are two optional offline Chroma migration cases and seven obsolete test-logic cases.
+- PostgreSQL 16 migrations and integration suite passed on Python 3.11 and 3.12 using isolated databases in a temporary container with no host data volume: 12 passed and 5 data-accuracy checks skipped on each run because the market library was empty. The container and temporary test data were removed after the run.
+- Commands/outcomes:
+  - `uv run --no-project --offline --python 3.11 --with-requirements requirements.txt pytest -m "not integration" -q -r a` and the same command with `--python 3.12`: 1,000 passed, 9 skipped on each run.
+  - With `DATABASE_URL` pointed only at an isolated PostgreSQL 16 test database, `uv run --no-project --offline --python <version> --with-requirements requirements.txt python -m db --migrate` then `uv run --no-project --offline --python <version> --with-requirements requirements.txt pytest -m integration -q -r a` for 3.11 and 3.12: 12 passed, 5 market-data skips per run.
+  - `uv run --no-project --offline --python 3.12 --with-requirements requirements.txt pre-commit run --all-files`: ruff, ruff-format, mypy and vulture passed.
+- `git diff --check` passed after implementation, test and documentation reconciliation.
+- The new PostgreSQL `REPLACE` failure-injection test passes on both supported Python versions and verifies that rows remain unchanged after a failure once replacement has begun. SQLite `REPLACE` and `MERGE` rollback tests pass as part of the full suite.
+- During the full run, import/calendar/valuation tests that unintentionally called Stooq and a mocked-PostgreSQL test that attempted a real connection were made deterministic by mocking only those provider/database boundaries. Live-provider behavior remains a separate check.
+- Beta assessment remains **not verified** pending hosted OAuth/browser/proxy checks, external provider review, backup/restore evidence, populated-library data-accuracy checks and outstanding owner/legal items.
+
+#### Growth Screen prompt follow-up — 17 November 2026
+
+- Clarified that `total_return_5y_pct` is stored with an unverified annualization convention; the model must not compare it directly with annualized price CAGR.
+- The UI/CSV expose model-generated candidate/watchlist/avoid labels, including “Opportunistic buy only.” Schema and score validation check allowed values, ranges, and arithmetic, not assessment accuracy. Live-model review remains open.
+- `tests/test_research_screen.py::test_compact_prompt_retains_the_screening_criteria_and_evidence_guards` passed on Python 3.11 and 3.12 after this wording change. No live model request was made. The later full-suite checkpoint below includes the prompt and S&P snapshot updates.
+- The advanced portfolio-allocation guidance is now adapted to the Growth Screen's one-stock contract: quality before diversification, no forced sector fills, no invented allocation gaps, and a zero diversification score without portfolio inputs. The active prompt is verified in the outbound system message; position quantities and target weights remain local for Sector Exposure. No live model call was made.
+
+### S&P 500 membership/history follow-up — 17 November 2026
+
+- Each Growth Screen run attempts a fresh Wikipedia constituent read and permits a complete cache no older than 30 days. Stale or incomplete membership is not labeled current; screening can continue while the UI reports that no snapshot was saved.
+- PostgreSQL migration 014 stores every run's full normalized ticker set, capture/source timestamps, membership hash, coverage status and remaining-symbol summary. The UI lists the latest 20 snapshots and downloads the selected full list as CSV. Non-PostgreSQL local mode retains the active snapshot for the session only.
+- A single shared background job ensures market documents and checks at least 252 unique price dates for all captured symbols and four dividend records for current payers. Existing complete membership sets reuse coverage; incomplete sets retry after 24 hours. The 500-symbol provider operation itself was not exercised.
+- Python 3.11 and 3.12 non-integration runs passed: 1,010 passed and 9 skipped each. PostgreSQL 16 migrations/integration passed: 12 passed and 5 populated-library data checks skipped each. The new snapshot table round-trip passed on both versions; all four pre-commit hooks passed.
+
+### Dividend calculation/source follow-up — 17 November 2026
+
+- The received-cash path now counts only posted, non-excluded actual/payment-in-lieu receipts. Legacy rows with `source='computed'` are treated as market-history estimates even if an earlier schema gave them `dividend_type='actual'`. `total_for_symbol`, holding drill-down history, current-month cards, and monthly income totals use the same source boundary. Past market-history payment dates remain estimates in the calendar rather than confirmed received cash.
+- Posted receipt rows win over stale stored monthly aggregates, including when the receipt total is lower. Months sourced from market history are labeled as estimates; legacy persisted month totals are labeled with unknown original provenance. Estimated net and tax percentage use the configured withholding assumption; posted receipt net and effective tax percentage use recorded gross/net values.
+- Same-ticker multiple payment events are retained by their ex-date/pay-date identity. Duplicate source rows for the same event are deduplicated for calendar and trailing-annual calculations, avoiding a repeated payment or annual-total row inflating the estimate.
+- Calendar counts distinguish unique paying tickers from payment events, so two distributions from one ticker contribute two cash rows but one payer.
+- Holding detail labels posted cash vs market-history estimates and exposes each row's source. The README and unreleased changelog describe the distinction and limitations.
+- Focused dividend, calendar, and timing suites passed on Python 3.12: 62 passed. Full non-integration suites passed on Python 3.11 and 3.12: 1,017 passed, 9 skipped, 18 integration-marked tests deselected on each version. Ruff, ruff-format, mypy and vulture passed through `pre-commit run --all-files`. SQLite tests cover receipt filters and legacy computed-row classification; PostgreSQL integration was not rerun for this follow-up.
+- The private portfolio database and Yahoo payment-level history were not available in this worktree. The supplied Yahoo holding table's “Tot Div Income” figures are cumulative, so it cannot establish October or November cash by itself. Reconcile the reported $634/$480 and $186/$74 comparisons from dated broker receipt rows, pay dates, and shares held on each ex-date; no portfolio data was changed in this audit.
+- Growth Screen now includes the pasted portfolio-allocation principles that apply to one-stock review: quality before diversification, no forced sector filling, and no invented portfolio gaps. Its model contract still receives one stock at a time without shares/market values/targets; Sector Exposure already applies the allocation calculations and validated screen-candidate filters locally. No position data is sent to the research model.
+
+### Advanced Growth Screen prompt follow-up — 18 November 2026
+
+- Adapted the pasted DividendScope screener brief to the live contract: one stock per model call, candidates from the loaded market-library shortlist, and up to ten validated results. The prompt no longer implies a full-market ranking, an exact ten-name output, two source URLs, a fair-value range, or a verified latest regular-session price.
+- Added low-yield compounder guidance, sector-aware metric limits, explicit limits on dividend-momentum and corporate-action claims, and conservative treatment of one-year YoY growth. The stored five-year total-return annualization remains contextual and cannot be compared directly with annualized price CAGR.
+- Preserved the 55-column CSV, one-stock JSON assessment, fixed-zero unsupported upside/diversification components, and portfolio-data privacy. Python now breaks equal totals by dividend-quality score, valuation score, then ticker.
+- Growth Screen test module passed: 67 passed, including prompt/input/ranking validation. The Python 3.12 non-integration suite passed: 1,018 passed, 9 skipped, 18 integration tests deselected. All four pre-commit hooks passed across the worktree. No live model call or market-data lookup was made.
+
+
+### Alpha readiness audit — 20 November 2026
+
+- The user-facing inventory is reconciled in [ALPHA_SCOPE.md](releases/ALPHA_SCOPE.md); each capability is tied to its app surface, implementation boundary and validation status. The README and UI stage labels now describe the alpha target; the old beta scope/release files are marked historical.
+- Local verification: 1,022 non-integration tests passed, 9 skipped, 18 integration tests deselected on Python 3.12; 67 Growth Screen tests passed; all four pre-commit hooks passed.
+- A disposable PostgreSQL 16 run applied migrations successfully and passed 13 integration tests; 5 populated-library accuracy tests skipped. The container and data were removed.
+- A unique local alpha image passed version-label/runtime checks, excluded runtime secrets, applied migrations through its default entrypoint against disposable PostgreSQL, and served a healthy Streamlit endpoint. The image, containers and network were removed. Compose configuration parsed with fail-closed DB password interpolation.
+- The local test-user account is disabled by default; SEC requests are disabled until an identifying app/contact User-Agent is configured.
+- Live market/model providers, hosted OAuth/browser, backup/restore and personal monthly broker/Yahoo reconciliation remain unverified. The worktree is detached and dirty; do not tag it. Hosted alpha remains no-go until the owner, legal/privacy, deployment, populated-data, backup and clean-commit gates in ALPHA_SCOPE are resolved or explicitly accepted.

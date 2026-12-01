@@ -127,8 +127,8 @@ def _render_google_auth_block() -> None:
             )
         else:
             st.caption(
-                "One-click Google sign-up — your try-list holdings copy into your "
-                "account automatically."
+                "Sign up with Google to save your portfolio. Transfer the sample try-list using "
+                "the checkbox above."
             )
         render_public_button(
             "Create portfolio — Sign up with Google",

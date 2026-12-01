@@ -1,7 +1,8 @@
 """
 Session-only guest portfolio for the pre-login Command Center (no account required).
 
-Users can explore a diversified sample list; holdings migrate to their account on sign-up.
+Users can explore a diversified sample list. Holdings remain session-only unless they explicitly
+choose to transfer them after sign-up.
 Prices, yields, and risk come from the shared market library when a document exists.
 Packaged snapshots are a fallback only — the demo does not invent live quotes.
 """
@@ -26,6 +27,7 @@ from data_ingestion.portfolio_store import PortfolioHolding
 logger = logging.getLogger(__name__)
 
 GUEST_SESSION_KEY = "guest_playground_holdings"
+GUEST_TRANSFER_OPT_IN_KEY = "guest_playground_transfer_opt_in"
 GUEST_SPOTLIGHT_KEY = "guest_playground_spotlight"
 GUEST_MAX_HOLDINGS = 12
 GUEST_INCOME_CONFIRM_KEY = "cc_demo_income_confirm"
@@ -943,7 +945,7 @@ def build_guest_dashboard(guest: Sequence[GuestHolding]) -> GuestDashboard:
 
 def migrate_guest_holdings_to_portfolio(db_path: Any) -> int:
     """
-    Copy guest session holdings into a new user portfolio after sign-up.
+    Copy guest session holdings only after the user explicitly opts in.
 
     Returns the number of holdings migrated.
     """

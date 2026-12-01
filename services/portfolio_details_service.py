@@ -130,7 +130,7 @@ class PortfolioDetailsService:
 
             totals = DividendReceiptStore(
                 db_path=self.store.db_path
-            ).preferred_gross_totals_by_symbol(symbols=set(symbols))
+            ).preferred_gross_totals_by_symbol(symbols=set(symbols), posted_cash_only=True)
             holdings = [
                 replace(holding, dividends_paid=totals[holding.symbol.upper()])
                 if holding.symbol.upper() in totals

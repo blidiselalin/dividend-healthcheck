@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +26,7 @@ except ImportError:
 
 _CACHE_MAX_AGE_DAYS = 30
 _MIN_SYMBOLS = 400
+_MIN_SNAPSHOT_SYMBOLS = 500
 _WIKI_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 _USER_AGENT = "DividendScope/1.0 (local portfolio analytics; +https://github.com/)"
 # Committed repo copy (503 symbols) — used when DATA_DIR cache is empty (CI, fresh installs).
@@ -87,10 +89,26 @@ def yahoo_ticker(symbol: str) -> str:
     return symbol.replace(".", "-")
 
 
+SECTOR_TAXONOMY = (
+    "Information Technology",
+    "Healthcare",
+    "Financials",
+    "Consumer Discretionary",
+    "Consumer Staples",
+    "Industrials",
+    "Energy",
+    "Materials",
+    "Communication Services",
+    "Utilities",
+    "Real Estate",
+)
+
+
 def _normalize_sector_key(sector: str) -> str:
     key = sector.strip().lower()
     key = re.sub(r"[^a-z0-9]+", " ", key).strip()
     aliases: dict[str, str] = {
+        "technology": "information technology",
         "health care": "healthcare",
         "consumer defensive": "consumer staples",
         "consumer cyclical": "consumer discretionary",
@@ -100,6 +118,20 @@ def _normalize_sector_key(sector: str) -> str:
         "telecommunications": "communication services",
     }
     return str(aliases.get(key, key))
+
+
+def normalize_sector(sector: str | None, industry: str | None = None) -> str:
+    """Use the same 11 sectors across sources; retain unclassifiable data as Unknown."""
+    industry_key = re.sub(r"[^a-z0-9]+", " ", (industry or "").lower()).strip()
+    if "reit" in industry_key:
+        return "Financials" if "mortgage" in industry_key else "Real Estate"
+    key = _normalize_sector_key(sector or "")
+    for canonical in SECTOR_TAXONOMY:
+        if key == _normalize_sector_key(canonical):
+            return canonical
+    if any(word in industry_key.split() for word in ("banks", "bank", "insurance")):
+        return "Financials"
+    return "Unknown"
 
 
 def sectors_match(sector_a: str, sector_b: str) -> bool:
@@ -230,6 +262,43 @@ def save_cached_symbols(symbols: list[str], cache_path: Path = DEFAULT_CACHE_PAT
         "symbols": sorted(set(symbols)),
     }
     cache_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+
+def fetch_sp500_constituent_snapshot() -> dict[str, Any]:
+    """Return a full current constituent set, or a recent cache with its source date."""
+    now = datetime.now()
+    try:
+        symbols = fetch_sp500_from_wikipedia()
+        if len(symbols) < _MIN_SNAPSHOT_SYMBOLS:
+            raise ValueError(f"The live constituent list is incomplete ({len(symbols)} tickers).")
+        updated_at = datetime.now()
+        save_cached_symbols(symbols)
+        return {
+            "symbols": symbols,
+            "source": "Wikipedia",
+            "source_updated_at": updated_at,
+        }
+    except Exception as live_error:
+        try:
+            payload = json.loads(DEFAULT_CACHE_PATH.read_text(encoding="utf-8"))
+            updated_at = datetime.fromisoformat(str(payload.get("updated") or ""))
+            age = now - updated_at
+            cached = load_cached_symbols(DEFAULT_CACHE_PATH, enforce_ttl=True)
+            if (
+                cached
+                and len(cached) >= _MIN_SNAPSHOT_SYMBOLS
+                and timedelta(0) <= age <= timedelta(days=_CACHE_MAX_AGE_DAYS)
+            ):
+                return {
+                    "symbols": cached,
+                    "source": f"Recent cache ({payload.get('source') or 'unknown source'})",
+                    "source_updated_at": updated_at,
+                }
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            pass
+        raise RuntimeError(
+            "Could not capture a current full S&P 500 list; no recent complete cache is available."
+        ) from live_error
 
 
 def get_sp500_symbols(*, refresh: bool = False) -> list[str]:

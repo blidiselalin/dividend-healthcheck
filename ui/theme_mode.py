@@ -34,6 +34,12 @@ def theme_label(mode: str | None = None) -> str:
     return "Light" if normalize_theme(mode or get_theme_mode()) == THEME_LIGHT else "Dark"
 
 
+def _sync_theme_from_control(key: str) -> None:
+    choice = st.session_state.get(key)
+    if choice:
+        set_theme_mode(str(choice).lower())
+
+
 def theme_tokens(mode: str) -> dict[str, str]:
     """CSS custom property values (suffix after --ds-).
 
@@ -102,6 +108,7 @@ def theme_tokens(mode: str) -> dict[str, str]:
             "btn-border": "#94a3b8",
             "btn-border-hover": "#64748b",
             "btn-primary-text": "#042f2e",
+            "danger-text": "#b91c1c",
             "btn-shadow": "0 1px 2px rgba(15, 23, 42, 0.08)",
             "chart-paper": "#ffffff",
             "chart-plot": "#f8fafc",
@@ -142,6 +149,7 @@ def theme_tokens(mode: str) -> dict[str, str]:
         "btn-border": "#3d5270",
         "btn-border-hover": "#4a6282",
         "btn-primary-text": "#ecfdf5",
+        "danger-text": "#fecaca",
         "btn-shadow": "0 1px 3px rgba(0, 0, 0, 0.35)",
         "chart-paper": "#131c2e",
         "chart-plot": "#0f172a",
@@ -168,6 +176,8 @@ def render_theme_toggle(*, sidebar: bool = False) -> None:
         "options": list(THEME_LABELS),
         "default": theme_label(current),
         "key": f"ds_theme_toggle_{'sidebar' if sidebar else 'main'}",
+        "on_change": _sync_theme_from_control,
+        "args": (f"ds_theme_toggle_{'sidebar' if sidebar else 'main'}",),
         "label_visibility": "collapsed",
         "help": "Switch between dark and light appearance",
     }
@@ -179,4 +189,3 @@ def render_theme_toggle(*, sidebar: bool = False) -> None:
     selected = normalize_theme(str(choice).lower() if choice else current)
     if selected != current:
         set_theme_mode(selected)
-        st.rerun()

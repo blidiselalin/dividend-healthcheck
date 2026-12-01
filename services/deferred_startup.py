@@ -15,6 +15,7 @@ except ImportError:
 
 from services.background_jobs import (
     ProgressCallback,
+    acknowledge_jobs,
     apply_completed_jobs,
     has_active_jobs,
     list_jobs,
@@ -36,6 +37,7 @@ JOB_HOURLY_UPDATE = "hourly_market_update"
 JOB_HISTORY_BACKFILL = "history_backfill"
 JOB_HISTORY_TABLE_SYNC = "history_table_sync"
 JOB_ENSURE_SP500 = "ensure_sp500"
+JOB_SP500_HISTORY_COVERAGE = "sp500_history_coverage"
 JOB_ENSURE_TOP_DIVIDEND = "ensure_top_dividend"
 JOB_PRICE_REFRESH = "price_refresh"
 JOB_PORTFOLIO_DB_REFRESH = "portfolio_db_refresh"
@@ -565,6 +567,28 @@ def _apply_research_screen(result: dict[str, Any]) -> None:
     from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
 
     st.session_state["research_screen_report"] = result
+    symbols = result.get("symbols") or []
+    source = result.get("constituent_source") or ""
+    if len(symbols) >= 500 and (
+        result.get("constituents_live") or source.startswith("Recent cache")
+    ):
+        try:
+            from datetime import datetime
+
+            from db.connection import use_cloud_sql
+            from db.postgres_market_history_store import PostgresMarketHistoryStore
+
+            if use_cloud_sql():
+                snapshot = PostgresMarketHistoryStore().record_sp500_constituent_snapshot(
+                    symbols,
+                    source=source,
+                    source_updated_at=datetime.fromisoformat(result["snapshot_at"]),
+                )
+                st.session_state["_research_screen_sp500_snapshot"] = snapshot
+                job_id = schedule_sp500_history_coverage(snapshot)
+                st.session_state["_research_screen_sp500_history_job_id"] = job_id
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not save S&P 500 membership: %s", type(exc).__name__)
     if result.get("successful_count", 0) > 0:
         st.session_state[RESEARCH_SCREEN_RESULT_KEY] = result.get("rows") or []
         st.session_state["research_screen_result_report"] = result
@@ -821,6 +845,64 @@ def schedule_ensure_sp500(
         "Ensuring S&P 500 in library",
         _worker,
         admin_only=True,
+    )
+
+
+def schedule_sp500_history_coverage(snapshot: dict[str, Any]) -> str | None:
+    """Ensure the immutable S&P snapshot has shared price/dividend history."""
+    symbols = list(snapshot.get("symbols") or [])
+    membership_hash = str(snapshot.get("membership_hash") or "")
+    if len(symbols) < 500:
+        return None
+    if snapshot.get("history_status") in {"complete", "partial", "queued", "running"}:
+        return None
+
+    scope = "shared-market-library"
+    acknowledge_jobs(statuses=("done", "error"), scope=scope)
+    if any(
+        job.kind == JOB_SP500_HISTORY_COVERAGE and job.status in ("queued", "running")
+        for job in list_jobs(scope=scope, include_finished=False)
+    ):
+        return None
+    if snapshot.get("persisted"):
+        from db.postgres_market_history_store import PostgresMarketHistoryStore
+
+        history_store = PostgresMarketHistoryStore()
+    else:
+        history_store = None
+    if history_store and membership_hash:
+        history_store.update_sp500_history_status(membership_hash, status="queued")
+
+    def _worker(progress: ProgressCallback) -> dict[str, Any]:
+        from db.postgres_market_history_store import PostgresMarketHistoryStore
+        from services.sp500_peers_service import ensure_sp500_market_history
+
+        worker_history_store = PostgresMarketHistoryStore() if snapshot.get("persisted") else None
+        if worker_history_store and membership_hash:
+            worker_history_store.update_sp500_history_status(membership_hash, status="running")
+        try:
+            result = ensure_sp500_market_history(symbols, progress_callback=progress)
+            status = "complete" if not result["uncovered"] else "partial"
+            if worker_history_store and membership_hash:
+                worker_history_store.update_sp500_history_status(
+                    membership_hash, status=status, summary=result
+                )
+            return result
+        except Exception as exc:
+            if worker_history_store and membership_hash:
+                worker_history_store.update_sp500_history_status(
+                    membership_hash,
+                    status="failed",
+                    summary={"error": str(exc)},
+                )
+            raise
+
+    return start_job(
+        JOB_SP500_HISTORY_COVERAGE,
+        "Ensuring S&P 500 price and dividend history",
+        _worker,
+        admin_only=False,
+        scope=scope,
     )
 
 

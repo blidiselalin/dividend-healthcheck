@@ -65,6 +65,10 @@ def auth_required() -> bool:
     required = os.environ.get("DIVIDENDSCOPE_AUTH_REQUIRED", "").strip().lower()
     if required in ("1", "true", "yes", "on"):
         return True
+    from db.connection import use_cloud_sql
+
+    if use_cloud_sql():
+        return True
     section = _auth_section()
     if section.get("disable") or section.get("require_login") is False:
         return False
@@ -73,7 +77,7 @@ def auth_required() -> bool:
 
 def dev_bypass_email() -> str | None:
     """Local-only sign-in without Google (secrets auth.dev_email)."""
-    if auth_configured() and not auth_disabled():
+    if auth_required():
         return None
     section = _auth_section()
     email = (section.get("dev_email") or os.environ.get("DIVIDENDSCOPE_DEV_EMAIL") or "").strip()
@@ -120,7 +124,7 @@ def admin_emails() -> frozenset[str]:
 def invite_only_signup() -> bool:
     """Whether real-portfolio access requires an invite or approved request.
 
-    Controlled public beta default: invite-only whenever Google auth is configured.
+    Controlled public alpha default: invite-only whenever Google auth is configured.
     Override with ``auth.invite_only`` or ``DIVIDENDSCOPE_INVITE_ONLY``.
     """
     section = _auth_section()

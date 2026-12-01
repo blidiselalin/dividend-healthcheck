@@ -15,6 +15,7 @@ from services.portfolio_holdings_summary import HoldingsSummary, compute_holding
 from ui.design_system import (
     render_dividend_focus_panel,
     render_home_panel,
+    render_section_header,
 )
 
 if TYPE_CHECKING:
@@ -79,42 +80,25 @@ def build_portfolio_health(rows: list[PortfolioDetailRow]) -> PortfolioHealthSna
 
 
 def render_portfolio_health(rows: list[PortfolioDetailRow]) -> None:
-    """Sector exposure and concentration on Home. Full charts stay on Holdings."""
+    """Show data gaps and projected income concentration on Home."""
     if not rows:
         return
     health = build_portfolio_health(rows)
-    st.markdown("##### Portfolio health")
-    st.caption(
-        "Sector weights use current market value. "
-        "A holding with no price is excluded. "
-        "Income share is the projected annual income already on each holding."
+    render_section_header(
+        "Portfolio health", "Allocation, income concentration, and dividend sustainability."
     )
-    if health.sectors:
-        left, right = st.columns(2)
-        with left:
-            st.caption("Sector exposure")
-            for name, weight in health.sectors:
-                st.write(f"{name} · {weight:.1f}%")
-        with right:
-            st.caption("Largest positions")
-            if health.largest_positions:
-                for ticker, weight in health.largest_positions:
-                    st.write(f"{ticker} · {weight:.1f}% of value")
-            else:
-                st.write("Position weights appear after prices load.")
-            st.caption("Projected income concentration")
-            if health.income_leaders:
-                for ticker, weight in health.income_leaders:
-                    st.write(f"{ticker} · {weight:.1f}% of projected income")
-            else:
-                st.write("No projected income on these holdings.")
-    notices: list[str] = []
-    if health.unpriced:
-        notices.append("No price: " + ", ".join(health.unpriced))
+    missing_income = [row.ticker for row in rows if row.annual_income is None]
+    if health.unpriced or missing_income:
+        st.warning(
+            "Summary totals use available data and may be incomplete. "
+            f"Missing market values: {', '.join(health.unpriced) or 'None'}. "
+            f"Missing income estimates: {', '.join(missing_income) or 'None'}."
+        )
     if health.stale_prices:
-        notices.append("Stale price: " + ", ".join(health.stale_prices))
-    if notices:
-        st.caption(" · ".join(notices))
+        st.info("Cached prices are stale for " + ", ".join(health.stale_prices))
+    if health.income_leaders:
+        income = " · ".join(f"{ticker} {weight:.1f}%" for ticker, weight in health.income_leaders)
+        st.caption("Projected income concentration: " + income)
 
 
 def render_dividend_focus_block(

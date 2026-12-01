@@ -8,6 +8,7 @@ Research and Sample import remain optional secondary routes.
 from __future__ import annotations
 
 import logging
+import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 
@@ -140,7 +141,7 @@ def resolve_next_demo_step() -> DemoStep:
     return DemoStep(
         title="Create your portfolio",
         description=(
-            "Guest holdings stay in this session and can transfer after sign-up. "
+            "Guest holdings stay in this session and transfer only if you choose to after sign-up. "
             "Research and Sample import remain optional."
         ),
         action_label="Create portfolio",
@@ -215,8 +216,22 @@ def _render_demo_footer(active: DemoPage) -> None:
         if done >= len(_PRIMARY_JOURNEY)
         else f"MVP journey · {done} of {len(_PRIMARY_JOURNEY)} complete"
     )
+    title, description = {
+        DemoPage.OVERVIEW: (
+            "Review your income forecast",
+            "Continue to Income to compare estimated dividends with sample receipts.",
+        ),
+        DemoPage.INCOME: (
+            "Review dividend risk",
+            "Continue to Risk to see which sample holdings need attention.",
+        ),
+        DemoPage.RISK: (
+            "Continue with your own portfolio",
+            "Create your portfolio to apply the same checks to your holdings.",
+        ),
+    }.get(active, (step.title, step.description))
     with st.container(key="cc_demo_next_step"):
-        render_action_card(step.title, step.description, kicker=kicker)
+        render_action_card(title, description, kicker=kicker)
         if active == DemoPage.OVERVIEW:
             render_public_button(
                 "Continue to Income",
@@ -288,9 +303,11 @@ def _submit_share_updates() -> None:
     )
     _mark_tour(_CC_TOUR_ADJUSTED, step_id="adjust")
     st.session_state[GUEST_INCOME_CONFIRM_KEY] = {"before": before, "after": after}
+    delta = after - before
     set_public_feedback(
         "success",
-        f"Sample holdings updated. Estimated annual income: **${before:,.2f}** → **${after:,.2f}**.",
+        "Sample holdings updated. Estimated annual income: "
+        f"**${before:,.2f}** → **${after:,.2f}** (**${delta:+,.2f}**).",
         "update",
     )
 
@@ -315,19 +332,31 @@ def _reset_demo_holdings() -> None:
 def _add_holding_clicked() -> None:
     symbol = str(st.session_state.get("cc_demo_add_symbol") or "").strip()
     shares = float(st.session_state.get("cc_demo_add_shares") or 0.0)
+    ticker = symbol.upper()
+    if not ticker:
+        set_public_feedback("warning", "Enter a ticker symbol.", "add")
+        return
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", ticker):
+        set_public_feedback(
+            "warning",
+            "Enter a valid ticker using letters, numbers, dots, or hyphens.",
+            "add",
+        )
+        return
     before = estimate_annual_income_usd(guest_holdings_from_session(st.session_state))
-    _, err = add_guest_holding(st.session_state, symbol=symbol, shares=shares)
+    _, err = add_guest_holding(st.session_state, symbol=ticker, shares=shares)
     if err:
         set_public_feedback("warning", err, "add")
         return
+    st.session_state[f"cc_demo_shares_{ticker}"] = shares
     after = estimate_annual_income_usd(guest_holdings_from_session(st.session_state))
-    ticker = symbol.upper()
+    delta = after - before
     _mark_tour(_CC_TOUR_ADJUSTED, step_id="adjust")
     st.session_state[GUEST_INCOME_CONFIRM_KEY] = {"before": before, "after": after}
     set_public_feedback(
         "success",
-        f"Added {ticker} · {shares:.0f} shares. Estimated annual income: "
-        f"**${before:,.2f}** → **${after:,.2f}**.",
+        f"Added {ticker} · {shares:g} shares. Estimated annual income: "
+        f"**${before:,.2f}** → **${after:,.2f}** (**${delta:+,.2f}**).",
         "add",
     )
 
@@ -337,6 +366,7 @@ def _remove_holding_clicked(symbol: str) -> None:
     if err:
         set_public_feedback("warning", err, "remove")
         return
+    st.session_state.pop(f"cc_demo_shares_{symbol}", None)
     _mark_tour(_CC_TOUR_ADJUSTED, step_id="adjust")
     set_public_feedback("success", f"Removed {symbol} from the sample list.", "remove")
 
@@ -431,7 +461,7 @@ def _render_overview(dashboard: GuestDashboard) -> None:
         table_rows.append(
             {
                 "Holding": f"{holding.symbol} · {holding.company_name or holding.symbol}",
-                "Shares": f"{holding.shares:.0f}",
+                "Shares": f"{holding.shares:g}",
                 "Value": f"${value:,.0f}" if value is not None else "—",
                 "Annual income": f"${income:,.2f}" if income is not None else "—",
                 "Yield": f"{yld:.1f}%" if yld is not None else "—",
@@ -479,7 +509,7 @@ def _render_overview(dashboard: GuestDashboard) -> None:
             [
                 (
                     h.symbol,
-                    f"{h.shares:.0f} sh · {h.company_name or h.symbol}",
+                    f"{h.shares:g} sh · {h.company_name or h.symbol}",
                 )
                 for h in holdings
             ]
@@ -493,7 +523,12 @@ def _render_overview(dashboard: GuestDashboard) -> None:
                 st.text_input("Ticker", key="cc_demo_add_symbol", placeholder="e.g. PG")
             with add_c2:
                 st.number_input(
-                    "Shares", min_value=1.0, value=10.0, step=1.0, key="cc_demo_add_shares"
+                    "Shares",
+                    min_value=1.0,
+                    max_value=10000.0,
+                    value=10.0,
+                    step=1.0,
+                    key="cc_demo_add_shares",
                 )
             with add_c3:
                 render_public_button(
@@ -512,6 +547,7 @@ def _render_overview(dashboard: GuestDashboard) -> None:
                         variant=PublicButtonVariant.DANGER,
                         on_click=_remove_holding_clicked,
                         args=(holding.symbol,),
+                        use_container_width=False,
                     )
             if len(dashboard.holdings) <= 1:
                 st.caption("Keep at least one sample holding so income and risk stay visible.")

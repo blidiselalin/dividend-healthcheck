@@ -39,10 +39,7 @@ class HoldingMonthDividend:
     per_share: float
     payment_date: date | None
     ex_date: date | None
-    status: str  # received | scheduled | projected
-
-
-_STATUS_RANK = {"received": 0, "scheduled": 1, "projected": 2}
+    status: str  # received | estimated | scheduled | projected
 
 
 @dataclass
@@ -57,11 +54,15 @@ class MonthDividendExposure:
 
     @property
     def payer_count(self) -> int:
-        return len({item.symbol.upper() for item in self.holdings})
+        return len({item.symbol.strip().upper() for item in self.holdings})
+
+    @property
+    def payment_count(self) -> int:
+        return len(self.holdings)
 
     @property
     def received_cash(self) -> float:
-        """Cash from payments already received this month (pay date on or before today)."""
+        """Cash from posted receipt rows for this month."""
         return round(
             sum(item.expected_cash for item in self.holdings if item.status == "received"),
             2,
@@ -69,7 +70,23 @@ class MonthDividendExposure:
 
     @property
     def received_payer_count(self) -> int:
-        return sum(1 for item in self.holdings if item.status == "received")
+        return len(
+            {item.symbol.strip().upper() for item in self.holdings if item.status == "received"}
+        )
+
+    @property
+    def estimated_paid_cash(self) -> float:
+        """Market-history estimate for payment dates that have passed."""
+        return round(
+            sum(item.expected_cash for item in self.holdings if item.status == "estimated"),
+            2,
+        )
+
+    @property
+    def estimated_paid_payer_count(self) -> int:
+        return len(
+            {item.symbol.strip().upper() for item in self.holdings if item.status == "estimated"}
+        )
 
     @property
     def scheduled_cash(self) -> float:
@@ -92,7 +109,13 @@ class MonthDividendExposure:
 
     @property
     def confirmed_payer_count(self) -> int:
-        return sum(1 for item in self.holdings if item.status in {"received", "scheduled"})
+        return len(
+            {
+                item.symbol.strip().upper()
+                for item in self.holdings
+                if item.status in {"received", "scheduled"}
+            }
+        )
 
 
 @dataclass
@@ -161,18 +184,17 @@ def _shares_for_payment(
 def _collapse_symbol_payments(
     payments: list[HoldingMonthDividend],
 ) -> list[HoldingMonthDividend]:
-    """Keep one payment row per symbol — prefer received, then largest plausible cash."""
-    merged: dict[str, HoldingMonthDividend] = {}
+    """Remove duplicate records for one payment event without dropping other payouts."""
+    merged: dict[tuple[str, date | None, date | None], HoldingMonthDividend] = {}
     for item in payments:
-        existing = merged.get(item.symbol)
-        if existing is None:
-            merged[item.symbol] = item
-            continue
-        if _STATUS_RANK[item.status] < _STATUS_RANK[existing.status] or (
-            _STATUS_RANK[item.status] == _STATUS_RANK[existing.status]
-            and item.per_share <= existing.per_share
-        ):
-            merged[item.symbol] = item
+        key = (
+            item.symbol.strip().upper(),
+            item.ex_date,
+            item.payment_date,
+        )
+        existing = merged.get(key)
+        if existing is None or item.per_share < existing.per_share:
+            merged[key] = item
     return list(merged.values())
 
 
@@ -273,7 +295,7 @@ def _holding_payments_for_month(  # noqa: C901
     is_future_month = target_month > current_month
 
     results: list[HoldingMonthDividend] = []
-    seen_keys: set[str] = set()
+    seen_keys: dict[tuple[date | None, date | None], int] = {}
 
     def _add(
         *,
@@ -285,11 +307,23 @@ def _holding_payments_for_month(  # noqa: C901
     ) -> None:
         if shares <= 0 or per_share_amount <= 0:
             return
-        pay_key = pay_date.isoformat() if pay_date else "unknown"
-        key = f"{pay_key}-{per_share_amount:.6f}"
-        if key in seen_keys:
+        key = (ex_date, pay_date)
+        existing_index = seen_keys.get(key)
+        if existing_index is not None:
+            existing = results[existing_index]
+            if per_share_amount < existing.per_share:
+                results[existing_index] = HoldingMonthDividend(
+                    symbol=holding.symbol,
+                    company=company,
+                    shares=round(shares, 4),
+                    expected_cash=round(per_share_amount * shares, 2),
+                    per_share=round(per_share_amount, 4),
+                    payment_date=pay_date,
+                    ex_date=ex_date,
+                    status=status,
+                )
             return
-        seen_keys.add(key)
+        seen_keys[key] = len(results)
         results.append(
             HoldingMonthDividend(
                 symbol=holding.symbol,
@@ -401,7 +435,7 @@ def _holding_payments_for_month(  # noqa: C901
             detail_service=detail_service,
             allow_current_fallback=not is_past_month,
         )
-        status = "received" if is_past_month or pay_date <= reference_date else "scheduled"
+        status = "estimated" if is_past_month or pay_date <= reference_date else "scheduled"
         _add(
             ex_date=record.ex_date,
             pay_date=pay_date,
@@ -431,7 +465,7 @@ def _holding_payments_for_month(  # noqa: C901
                         reference_date=reference_date,
                         detail_service=detail_service,
                     )
-                    status = "received" if pay <= reference_date else "scheduled"
+                    status = "estimated" if pay <= reference_date else "scheduled"
                     ex_date_val = announced_ex if announced_ex else (pay - timedelta(days=14))
                     _add(
                         ex_date=ex_date_val,
@@ -576,14 +610,19 @@ def merge_current_month_with_receipts(
     """
     Prefer imported receipt cash for received payments; keep library scheduled/projected rows.
     """
-    receipt_symbols = {item.symbol.strip().upper() for item in receipt_month.holdings}
+    receipt_events = {
+        (item.symbol.strip().upper(), item.ex_date, item.payment_date)
+        for item in receipt_month.holdings
+    }
     supplemental = [
         item
         for item in library_month.holdings
-        if item.symbol.strip().upper() not in receipt_symbols
-        and item.status in {"scheduled", "projected"}
+        if (item.symbol.strip().upper(), item.ex_date, item.payment_date) not in receipt_events
         and item.payment_date is not None
-        and item.payment_date > reference_date
+        and (
+            (item.status == "estimated" and item.payment_date <= reference_date)
+            or (item.status in {"scheduled", "projected"} and item.payment_date > reference_date)
+        )
     ]
     holdings = list(receipt_month.holdings) + supplemental
     holdings.sort(key=lambda item: item.expected_cash, reverse=True)

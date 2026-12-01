@@ -4,6 +4,7 @@ SQLite registry of signed-in Google accounts.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -72,6 +73,50 @@ class UserStore:
                 )
                 """
             )
+            columns = {row[1] for row in connection.execute("PRAGMA table_info(users)").fetchall()}
+            if "settings" not in columns:
+                connection.execute(
+                    "ALTER TABLE users ADD COLUMN settings TEXT NOT NULL DEFAULT '{}'"
+                )
+
+    def get_sector_targets(self, user_id: str) -> dict[str, float]:
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT settings FROM users WHERE id = ?", (user_id,)
+            ).fetchone()
+        if row is None:
+            return {}
+        settings = row["settings"]
+        if isinstance(settings, str):
+            settings = json.loads(settings)
+        return dict((settings or {}).get("sector_targets") or {})
+
+    def set_sector_targets(self, user_id: str, weights: dict[str, float]) -> None:
+        from services.sector_exposure import validate_sector_targets
+
+        targets = validate_sector_targets(weights)
+        payload = json.dumps(targets, allow_nan=False)
+        with self._connect() as connection:
+            if connection.is_postgres:
+                cursor = connection.execute(
+                    "UPDATE users SET settings = jsonb_set(settings, '{sector_targets}', ?::jsonb) "
+                    "WHERE id = ?",
+                    (payload, user_id),
+                )
+            else:
+                row = connection.execute(
+                    "SELECT settings FROM users WHERE id = ?", (user_id,)
+                ).fetchone()
+                if row is None:
+                    raise ValueError("Sign in before saving sector targets.")
+                settings = json.loads(row["settings"] or "{}")
+                settings["sector_targets"] = targets
+                cursor = connection.execute(
+                    "UPDATE users SET settings = ? WHERE id = ?",
+                    (json.dumps(settings, allow_nan=False), user_id),
+                )
+            if cursor.rowcount != 1:
+                raise ValueError("Sign in before saving sector targets.")
 
     @staticmethod
     def _row_to_user(row: sqlite3.Row) -> AppUser:

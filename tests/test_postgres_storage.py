@@ -45,6 +45,7 @@ def test_price_refresh_uses_shared_store(postgres_env: Any) -> None:
     with (
         patch("services.shared_market_db.get_shared_vector_store", return_value=mock_store),
         patch("services.db_price_refresh._collect_symbols", return_value=[]),
+        patch("services.db_price_refresh._portfolio_holding_symbols", return_value=set()),
     ):
         stats = refresh_market_library_prices(symbols=[])
 

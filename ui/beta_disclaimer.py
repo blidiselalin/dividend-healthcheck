@@ -24,8 +24,8 @@ def render_research_disclaimer(*, compact: bool = False) -> None:
 
 
 def render_beta_pricing_placeholder(*, expanded: bool = False) -> None:
-    with st.expander("Pricing (beta)", expanded=expanded):
-        render_beta_badge(extra="Free during beta")
+    with st.expander("Pricing (alpha)", expanded=expanded):
+        render_beta_badge(extra="Free during alpha")
         st.markdown(
             """
             **No credit card required.**
@@ -34,4 +34,4 @@ def render_beta_pricing_placeholder(*, expanded: bool = False) -> None:
             $5/month or $40/year.
             """
         )
-        st.caption("Stripe checkout is not enabled during beta.")
+        st.caption("Stripe checkout is not enabled during alpha.")

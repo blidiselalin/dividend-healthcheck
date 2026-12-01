@@ -146,6 +146,66 @@ def test_quarterly_stock_not_projected_into_non_payment_month() -> None:
     assert june.confirmed_cash == round(0.485 * 25, 2)
 
 
+def test_last_month_keeps_multiple_payments_for_one_holding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.portfolio_purchase_journal_service import EstimatedPurchaseLot
+
+    holding = PortfolioHolding(
+        symbol="XYZ",
+        shares=10.0,
+        avg_cost_per_share=10.0,
+        acquisition_value=100.0,
+        commission=0.0,
+        dividends_paid=0.0,
+        estimated_avg_price=10.0,
+        sort_order=0,
+    )
+    monkeypatch.setattr(
+        "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.estimated_lots_for_symbol",
+        lambda _self, symbol: [
+            EstimatedPurchaseLot(
+                symbol=symbol,
+                purchase_date=date(2026, 1, 1),
+                label="01 Jan 2026",
+                price_usd=10.0,
+                estimated_shares=10.0,
+                estimated_value_usd=100.0,
+            )
+        ],
+    )
+    doc = StockDocument(
+        symbol="XYZ",
+        name="Example",
+        dividend_history=[
+            DividendRecord(
+                ex_date=date(2026, 10, 1),
+                payment_date=date(2026, 10, 7),
+                amount=0.50,
+            ),
+            DividendRecord(
+                ex_date=date(2026, 10, 15),
+                payment_date=date(2026, 10, 21),
+                amount=0.25,
+            ),
+        ],
+        payment_frequency=2,
+    )
+
+    calendar = build_portfolio_dividend_calendar(
+        [holding],
+        vector_docs={"XYZ": doc},
+        stock_data={},
+        reference_date=date(2026, 11, 17),
+    )
+
+    assert calendar.last_month.payer_count == 1
+    assert calendar.last_month.payment_count == 2
+    assert calendar.last_month.total_cash == pytest.approx(7.50)
+    assert calendar.last_month.received_cash == 0.0
+    assert calendar.last_month.estimated_paid_cash == pytest.approx(7.50)
+
+
 def test_annual_lump_in_history_is_normalized_to_per_payment() -> None:
     holding = PortfolioHolding(
         symbol="VZ",
@@ -209,7 +269,11 @@ def test_last_month_uses_actual_history_only() -> None:
     assert calendar.last_month.total_cash == 0.0
 
 
-def test_enrich_calendar_overlays_imported_receipts(tmp_path: Path) -> None:
+def test_enrich_calendar_overlays_imported_receipts(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(
+        "services.portfolio_monthly_valuation._fetch_remote_price_series",
+        lambda *_args, **_kwargs: ([], "none"),
+    )
     from services.portfolio_broker_import_service import ImportMode, apply_import
     from services.portfolio_context import create_portfolio_context
     from services.portfolio_dividend_calendar import enrich_calendar_with_receipts

@@ -237,7 +237,7 @@ def prepare_sp500_screen(
     from data_ingestion.sp500_universe import (
         _BUNDLED_REPO_PATH,
         DEFAULT_CACHE_PATH,
-        fetch_sp500_from_wikipedia,
+        fetch_sp500_constituent_snapshot,
         get_sp500_symbols,
         load_cached_symbols,
         yahoo_ticker,
@@ -246,19 +246,21 @@ def prepare_sp500_screen(
 
     if on_progress:
         on_progress(0.02, "Refreshing S&P 500 constituents…")
-    live = True
+    run_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    snapshot_at = "unknown"
+    source = "Cached or bundled S&P list"
+    live = False
     try:
-        symbols = sorted({yahoo_ticker(s) for s in fetch_sp500_from_wikipedia() if s})
-        if len(symbols) < 400:
-            raise ValueError("The live constituent list is incomplete")
+        membership = fetch_sp500_constituent_snapshot()
+        symbols = sorted({yahoo_ticker(symbol) for symbol in membership["symbols"]})
+        source = str(membership["source"])
+        snapshot_at = membership["source_updated_at"].isoformat(timespec="seconds")
+        live = source == "Wikipedia"
     except Exception as exc:  # noqa: BLE001
         logger.warning("Could not refresh S&P constituents: %s", type(exc).__name__)
-        live = False
-        symbols = sorted({yahoo_ticker(s) for s in get_sp500_symbols() if s})
+        symbols = sorted({yahoo_ticker(symbol) for symbol in get_sp500_symbols() if symbol})
 
-    run_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    snapshot_at = run_at if live else "unknown"
-    if not live:
+    if snapshot_at == "unknown":
         for path in (DEFAULT_CACHE_PATH, _BUNDLED_REPO_PATH):
             try:
                 cached = load_cached_symbols(path, enforce_ttl=False)
@@ -314,7 +316,7 @@ def prepare_sp500_screen(
         )
     report: dict[str, Any] = {
         "symbols": symbols,
-        "constituent_source": "Wikipedia live fetch" if live else "Cached or bundled S&P list",
+        "constituent_source": source,
         "constituents_live": live,
         "snapshot_at": snapshot_at,
         "run_at": run_at,

@@ -36,7 +36,7 @@ def test_load_legacy_vectordb_documents_missing_dir(tmp_path: Path) -> None:
 
 
 def test_load_legacy_vectordb_documents_empty_chroma_scaffold(tmp_path: Path) -> None:
-    import chromadb
+    chromadb = pytest.importorskip("chromadb", reason="Optional offline Chroma migration")
     from chromadb.config import Settings
 
     vdb = tmp_path / "vectordb"
@@ -48,7 +48,7 @@ def test_load_legacy_vectordb_documents_empty_chroma_scaffold(tmp_path: Path) ->
 
 
 def test_load_legacy_vectordb_documents_empty_fallback_falls_back_to_chroma(tmp_path: Path) -> None:
-    import chromadb
+    chromadb = pytest.importorskip("chromadb", reason="Optional offline Chroma migration")
     from chromadb.config import Settings
 
     vdb = tmp_path / "vectordb"

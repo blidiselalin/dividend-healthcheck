@@ -1,6 +1,6 @@
 # Contributing to DividendScope
 
-Thanks for helping improve DividendScope. This guide covers local setup, tests, and pull-request expectations for the public beta.
+Thanks for helping improve DividendScope. This guide covers local setup, tests, and pull-request expectations for the controlled alpha.
 
 Please also read:
 
@@ -87,7 +87,7 @@ For access, privacy, or deletion requests, use [SUPPORT.md](SUPPORT.md) — not 
 
 ## Proposing features
 
-Open a feature-request issue describing the problem, the user outcome, and why an existing path is insufficient. Keep proposals aligned with the beta non-goals in [docs/releases/BETA_SCOPE.md](docs/releases/BETA_SCOPE.md).
+Open a feature-request issue describing the problem, the user outcome, and why an existing path is insufficient. Keep proposals aligned with the alpha non-goals in [docs/releases/ALPHA_SCOPE.md](docs/releases/ALPHA_SCOPE.md).
 
 ## Code of conduct
 

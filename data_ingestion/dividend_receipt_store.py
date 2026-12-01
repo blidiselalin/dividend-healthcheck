@@ -30,11 +30,16 @@ _POSTED_CASH_WHERE = f"""
   AND {_NOT_EXCLUDED_SQL}
   AND COALESCE(transaction_status, 'posted') = 'posted'
   AND COALESCE(dividend_type, 'actual') IN ('actual', 'payment_in_lieu')
+  AND COALESCE(source, 'computed') <> 'computed'
 """
 
 _COMPUTED_ONLY_WHERE = f"""
   AND {_NOT_EXCLUDED_SQL}
-  AND COALESCE(dividend_type, 'actual') = 'computed'
+  AND COALESCE(transaction_status, 'posted') = 'posted'
+  AND (
+    COALESCE(dividend_type, 'actual') = 'computed'
+    OR COALESCE(source, 'computed') = 'computed'
+  )
 """
 
 
@@ -796,28 +801,39 @@ class DividendReceiptStore:
             )
             return int(getattr(cursor, "rowcount", 0) or 0) > 0
 
-    def list_for_symbol(self, symbol: str) -> list[DividendReceipt]:
+    def list_for_symbol(
+        self,
+        symbol: str,
+        *,
+        posted_cash_only: bool = False,
+    ) -> list[DividendReceipt]:
         symbol = symbol.strip().upper()
+        posted_filter = _POSTED_CASH_WHERE if posted_cash_only else ""
         with self._connect() as connection:
             if connection.is_postgres:
                 rows = connection.execute(
                     f"{self._RECEIPT_SELECT} FROM dividend_receipts "
-                    "WHERE user_id = ? AND symbol = ? ORDER BY pay_date, ex_date",
+                    f"WHERE user_id = ? AND symbol = ?{posted_filter} "
+                    "ORDER BY pay_date, ex_date",
                     (connection.user_id, symbol),
                 ).fetchall()
             else:
                 rows = connection.execute(
                     f"{self._RECEIPT_SELECT} FROM dividend_receipts "
-                    "WHERE symbol = ? ORDER BY pay_date, ex_date",
+                    f"WHERE symbol = ?{posted_filter} ORDER BY pay_date, ex_date",
                     (symbol,),
                 ).fetchall()
 
         return [self._row_to_receipt(row) for row in rows]
 
     def preferred_gross_totals_by_symbol(
-        self, *, symbols: set[str] | None = None, through: date | None = None
+        self,
+        *,
+        symbols: set[str] | None = None,
+        through: date | None = None,
+        posted_cash_only: bool = False,
     ) -> dict[str, float]:
-        """Use posted broker cash per symbol; fall back to computed history when absent."""
+        """Use posted broker cash per symbol with an optional computed fallback."""
         normalized = sorted(
             {symbol.strip().upper() for symbol in symbols or set() if symbol.strip()}
         )
@@ -847,17 +863,20 @@ class DividendReceiptStore:
                 """,
                 params,
             ).fetchall()
-        return {
-            str(row["symbol"]).upper(): round(
-                float(row["posted"] if row["posted"] is not None else row["computed"]), 2
-            )
-            for row in rows
-            if row["posted"] is not None or row["computed"] is not None
-        }
+        totals: dict[str, float] = {}
+        for row in rows:
+            posted, computed = row["posted"], row["computed"]
+            if posted is not None or computed is not None:
+                gross = posted if posted is not None else (0.0 if posted_cash_only else computed)
+                totals[str(row["symbol"]).upper()] = round(float(gross), 2)
+        return totals
 
-    def total_for_symbol(self, symbol: str) -> float:
+    def total_for_symbol(self, symbol: str, *, posted_cash_only: bool = False) -> float:
         normalized = symbol.strip().upper()
-        return self.preferred_gross_totals_by_symbol(symbols={normalized}).get(normalized, 0.0)
+        totals = self.preferred_gross_totals_by_symbol(
+            symbols={normalized}, posted_cash_only=posted_cash_only
+        )
+        return totals.get(normalized, 0.0)
 
     def monthly_gross_totals(
         self,

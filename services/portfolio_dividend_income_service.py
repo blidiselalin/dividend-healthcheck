@@ -80,6 +80,7 @@ class PortfolioDividendIncomeService:
                     "Gross $": item.gross_usd,
                     "Tax %": item.tax_rate_pct,
                     "Tax withheld $": item.tax_withheld_usd,
+                    "Source": item.source,
                 }
                 for item in items
             ]

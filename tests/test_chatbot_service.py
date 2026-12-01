@@ -117,7 +117,9 @@ def test_reply_via_huggingface_success(mock_post: Any, monkeypatch: pytest.Monke
     mock_response = MagicMock()
     mock_response.ok = True
     mock_response.status_code = 200
-    mock_response.json.return_value = {"generated_text": "Dividends can signal value."}
+    mock_response.json.return_value = {
+        "choices": [{"message": {"content": "Dividends can signal value."}}]
+    }
     mock_post.return_value = mock_response
 
     reply = reply_via_huggingface(
@@ -130,6 +132,20 @@ def test_reply_via_huggingface_success(mock_post: Any, monkeypatch: pytest.Monke
     _args, kwargs = mock_post.call_args
     headers = kwargs.get("headers") or {}
     assert headers["Authorization"] == "Bearer test-token"
+    assert _args[0] == "https://router.huggingface.co/v1/chat/completions"
+    assert kwargs["json"]["messages"][-1]["role"] == "user"
+    assert kwargs["json"]["max_tokens"] == 256
+
+
+@pytest.mark.parametrize("payload", [None, [], {"choices": []}, {"choices": [None]}])
+@patch("requests.post")
+def test_hf_malformed_reply_falls_back_without_exception(mock_post, payload):
+    response = MagicMock()
+    response.ok = True
+    response.status_code = 200
+    response.json.return_value = payload
+    mock_post.return_value = response
+    assert reply_via_huggingface("Hello", [], token="test-token") is None
 
 
 def test_huggingface_configured(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -56,6 +56,7 @@ class HoldingDividendRow:
     per_share_usd: float
     shares_held: float
     cash_usd: float
+    source: str = "stored total — original source unknown"
 
 
 @dataclass(frozen=True)
@@ -66,6 +67,7 @@ class HoldingDetailSummary:
     dividend_payment_count: int
     total_dividend_cash_usd: float
     uses_journal_shares: bool
+    dividend_source: str = "stored total — original source unknown"
 
 
 class PortfolioHoldingDetailService:
@@ -148,6 +150,7 @@ class PortfolioHoldingDetailService:
                 per_share_usd=receipt.per_share_usd,
                 shares_held=receipt.shares_held,
                 cash_usd=receipt.gross_usd,
+                source="posted receipt" if posted else "market-history estimate",
             )
             for receipt in receipts
         ]
@@ -205,6 +208,7 @@ class PortfolioHoldingDetailService:
                     per_share_usd=per_share,
                     shares_held=round(held, 4),
                     cash_usd=cash,
+                    source="market-history estimate",
                 )
             )
         return rows
@@ -232,6 +236,13 @@ class PortfolioHoldingDetailService:
             dividend_payment_count=len(dividends),
             total_dividend_cash_usd=round(sum(row.cash_usd for row in dividends), 2),
             uses_journal_shares=bool(purchases),
+            dividend_source=(
+                dividends[0].source
+                if dividends and all(row.source == dividends[0].source for row in dividends)
+                else "mixed sources"
+                if dividends
+                else "none"
+            ),
         )
 
     def purchases_dataframe(self, symbol: str) -> pd.DataFrame:
@@ -284,6 +295,7 @@ class PortfolioHoldingDetailService:
                     "$/share",
                     "Shares held",
                     "Cash $",
+                    "Source",
                 ]
             )
         return pd.DataFrame(
@@ -294,6 +306,7 @@ class PortfolioHoldingDetailService:
                     "$/share": row.per_share_usd,
                     "Shares held": row.shares_held,
                     "Cash $": row.cash_usd,
+                    "Source": row.source,
                 }
                 for row in rows
             ]

@@ -15,7 +15,7 @@ import yfinance as yf
 from config import DATA_SOURCES, MAX_DIVIDEND_YIELD_PCT, MAX_PAYOUT_RATIO_PCT
 from data_ingestion.sp500_universe import yahoo_ticker
 from models.stock import DividendHistory, StockData
-from utils.yfinance_compat import YFinanceError
+from utils.yfinance_compat import YFinanceError, yahoo_network_errors
 
 
 class StockService:
@@ -322,10 +322,10 @@ class StockService:
                         "fiftyTwoWeekHigh": getattr(fast, "year_high", None),
                         "fiftyTwoWeekLow": getattr(fast, "year_low", None),
                     }
-                except YFinanceError:
+                except (TypeError, ValueError, KeyError, AttributeError, *yahoo_network_errors()):
                     return None
 
-            if not info or info.get("regularMarketPrice") is None:
+            if not isinstance(info, dict) or info.get("regularMarketPrice") is None:
                 return None
 
             price = cls._safe_get(info, "currentPrice", "regularMarketPrice", default=0)
@@ -358,7 +358,7 @@ class StockService:
                 price_to_52w_high_pct=derived.get("price_to_52w_high_pct"),
                 # Financial health
                 # Note: yfinance debtToEquity is returned as percentage (e.g., 279 = 2.79x)
-                debt_to_equity=info.get("debtToEquity") / 100 if info.get("debtToEquity") else None,
+                debt_to_equity=info["debtToEquity"] / 100 if info.get("debtToEquity") else None,
                 interest_coverage=derived.get("interest_coverage"),
                 current_ratio=info.get("currentRatio"),
                 quick_ratio=info.get("quickRatio"),
@@ -394,7 +394,7 @@ class StockService:
 
             return data
 
-        except YFinanceError:
+        except yahoo_network_errors():
             return None
         finally:
             # Restore yfinance logger level

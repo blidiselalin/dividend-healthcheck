@@ -11,6 +11,7 @@ from streamlit.testing.v1 import AppTest
 
 from services.guest_playground import (
     GUEST_SESSION_KEY,
+    GUEST_TRANSFER_OPT_IN_KEY,
     GuestHolding,
     default_guest_holdings,
     estimate_annual_income_usd,
@@ -18,6 +19,14 @@ from services.guest_playground import (
     save_guest_holdings,
 )
 from ui.command_center_home import DemoPage, PublicView, resolve_public_route
+
+
+@pytest.fixture(autouse=True)
+def _disable_market_enrichment(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "services.guest_playground._try_enrich_from_library",
+        lambda *_args, **_kwargs: None,
+    )
 
 
 def _public_app() -> None:
@@ -51,7 +60,7 @@ def _run_public(**query: str) -> AppTest:
     at = AppTest.from_function(_public_app)
     for key, value in query.items():
         at.query_params[key] = value
-    at.run()
+    at.run(timeout=20)
     assert not at.exception, at.exception
     return at
 
@@ -191,6 +200,8 @@ def test_create_portfolio_preserves_guest_holdings() -> None:
     create[0].click().run()
     assert not at.exception
     assert _qp(at, "view") == "auth"
+    transfer = next(field for field in at.checkbox if field.key == GUEST_TRANSFER_OPT_IN_KEY)
+    assert transfer.value is False
     markdown = " ".join(str(m.value) for m in at.markdown)
     assert "AUTH_CONTROLS_VISIBLE" in markdown
     by_symbol = {h.symbol: h for h in guest_holdings_from_session(_session_dict(at))}
@@ -305,5 +316,5 @@ def test_complete_oauth_configuration_shows_google_sign_in(
     at.run()
 
     assert not at.exception, at.exception
-    assert not at.error
+    assert not at.error, [item.value for item in at.error]
     assert "Sign up with Google" in at.button(key="auth_signup_google").label

@@ -52,6 +52,22 @@ class DividendAmountsTests(unittest.TestCase):
         normalized = normalize_payment_amount(2.71, records, document=None, stock=None)
         self.assertAlmostEqual(normalized, 0.6775, places=4)
 
+    def test_duplicate_payment_date_does_not_inflate_trailing_annual(self) -> None:
+        records = _quarterly_records(amount=0.6775)
+        records.append(
+            DividendRecord(
+                ex_date=date(2026, 6, 10),
+                payment_date=date(2026, 6, 25),
+                amount=2.71,
+            )
+        )
+        self.assertAlmostEqual(trailing_annual_dividend(records) or 0.0, 2.71, places=4)
+        self.assertAlmostEqual(
+            normalize_payment_amount(2.71, records, document=None, stock=None),
+            0.6775,
+            places=4,
+        )
+
     def test_expected_payment_months_for_quarterly(self) -> None:
         records = _quarterly_records()
         months = expected_payment_months(records, stored_frequency=4)

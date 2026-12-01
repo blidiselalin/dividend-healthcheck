@@ -11,7 +11,7 @@ from ui.design_system import render_section_header
 def render_beta_feedback(*, page: str, key_suffix: str = "") -> None:
     """Collapsible feedback widget — rating, message, optional email."""
     suffix = f"_{key_suffix}" if key_suffix else ""
-    with st.expander("Send beta feedback", expanded=False):
+    with st.expander("Send alpha feedback", expanded=False):
         render_section_header("Share feedback", f"Help us improve · viewing **{page}**")
         rating = st.slider(
             "Rating (1–5)",

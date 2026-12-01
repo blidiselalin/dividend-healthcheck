@@ -48,8 +48,6 @@ Release type:
 
 ## Related documents
 
-- [v0.1.0-beta.1.md](v0.1.0-beta.1.md)
-- [../../PRIVACY.md](../../PRIVACY.md)
-- [../../TERMS.md](../../TERMS.md)
-- [../../SECURITY.md](../../SECURITY.md)
-- [../../SUPPORT.md](../../SUPPORT.md)
+- [Draft release notes](v0.1.0-beta.1.md)
+- [Privacy](../../PRIVACY.md) · [Terms](../../TERMS.md)
+- [Security](../../SECURITY.md) · [Support](../../SUPPORT.md)

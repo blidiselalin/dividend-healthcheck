@@ -1,11 +1,11 @@
 # Support
 
-DividendScope is an educational analytics application in a controlled public beta. Support capacity is limited.
+DividendScope is an educational analytics application in a controlled public alpha. Support capacity is limited.
 
 | Channel | Use for |
 |---|---|
 | GitHub issues | Non-sensitive, reproducible bugs and feature requests |
-| General contact | Usage questions and beta access requests: `[OWNER ACTION REQUIRED: GENERAL_CONTACT_EMAIL]` |
+| General contact | Usage questions and alpha access requests: `[OWNER ACTION REQUIRED: GENERAL_CONTACT_EMAIL]` |
 | Privacy contact | Export, correction, deletion, restriction, account closure: `[OWNER ACTION REQUIRED: PRIVACY_CONTACT_EMAIL]` |
 | Security contact | Private vulnerability reports only — see [SECURITY.md](SECURITY.md) |
 
@@ -34,7 +34,7 @@ Open a GitHub issue only after removing:
 
 Include reproduction steps, expected vs actual behavior, and whether the issue appears in the public demo or an authenticated session.
 
-## How to request access to the beta
+## How to request access to the alpha
 
 Real portfolio access is invite-only. Use the in-app access-request flow when available, or email `[OWNER ACTION REQUIRED: GENERAL_CONTACT_EMAIL]`.
 
@@ -53,19 +53,19 @@ Identity verification may be required. Deleted data may remain in protected back
 
 Follow [SECURITY.md](SECURITY.md). Never file a public issue for a suspected vulnerability.
 
-## Expected beta response targets
+## Expected alpha response targets
 
 These are cautious targets, not guarantees:
 
 | Request type | Target |
 |---|---|
 | Security acknowledgement | 5 business days |
-| Non-sensitive bug triage | Best effort during the beta |
+| Non-sensitive bug triage | Best effort during the alpha |
 | Access / privacy requests | Best effort; legal timelines may apply once confirmed by the owner |
 
 ## Unsupported requests
 
-The beta support channels do not provide:
+The alpha support channels do not provide:
 
 - Personal investment recommendations
 - Tax calculations for filing
@@ -79,4 +79,4 @@ The beta support channels do not provide:
 - [PRIVACY.md](PRIVACY.md)
 - [TERMS.md](TERMS.md)
 - [SECURITY.md](SECURITY.md)
-- [docs/releases/BETA_SCOPE.md](docs/releases/BETA_SCOPE.md)
+- [docs/releases/ALPHA_SCOPE.md](docs/releases/ALPHA_SCOPE.md)

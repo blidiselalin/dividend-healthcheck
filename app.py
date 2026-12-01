@@ -73,7 +73,7 @@ from auth.login_view import render_login_page
 from auth.settings import auth_configured, auth_required
 from auth.test_user import test_user_session_active
 from auth.user_context import ensure_user_session
-from config import DATA_SOURCES
+from config import APP_VERSION, DATA_SOURCES
 from services.deferred_startup import (
     apply_background_results,
     schedule_scheduled_price_ui_sync_if_needed,
@@ -88,7 +88,7 @@ from ui.portfolio_details_view import PortfolioDetailsView
 from ui.portfolio_sidebar import render_portfolio_sidebar
 from ui.sidebar_progress_panel import render_sidebar_progress
 from ui.theme import NAV_PORTFOLIO, inject_app_theme, main_content_start
-from ui.views import USE_ENHANCED_SERVICE, get_service_status
+from ui.views import get_service_status
 
 
 @st.cache_resource(show_spinner=False)
@@ -210,10 +210,6 @@ def _render_data_badge() -> None:
         )
         return
 
-    if not USE_ENHANCED_SERVICE:
-        st.sidebar.caption("Install chromadb for analysed stocks.")
-        return
-
     st.sidebar.caption(
         "Shared S&P library empty — run: python ingest_data.py --ensure-sp500 --enrich-existing"
     )
@@ -224,6 +220,7 @@ def _render_sidebar_footer() -> None:
     with st.sidebar.expander("About DividendScope", expanded=False):
         render_about_body()
     _render_data_badge()
+    st.sidebar.caption(f"DividendScope v{APP_VERSION} · Alpha")
     st.sidebar.caption(
         f"Data: {DATA_SOURCES['primary']}. Educational use only — not financial advice."
     )

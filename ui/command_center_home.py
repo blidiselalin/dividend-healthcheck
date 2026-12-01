@@ -14,6 +14,7 @@ from typing import Any
 import streamlit as st
 
 from services.guest_playground import (
+    GUEST_TRANSFER_OPT_IN_KEY,
     GuestDashboard,
     build_guest_dashboard,
     default_guest_symbols,
@@ -50,10 +51,13 @@ _ANALYTICS_LAST_KEY = "command_center_last_analytics"
 
 _CC_CSS = """
 <style>
-[data-testid="stMain"] [data-testid="block-container"] {
-  max-width: var(--ds-content-width) !important;
-  padding-left: var(--ds-space-4) !important;
-  padding-right: var(--ds-space-4) !important;
+.st-key-cc_public_shell {
+  --ds-btn-primary-text: #042f2e;
+  box-sizing: border-box;
+  width: 100%;
+  max-width: var(--ds-content-width);
+  margin-inline: auto;
+  padding-inline: var(--ds-space-4);
 }
 .st-key-cc_public_shell [class*="st-key-cc_btn_"] button,
 .st-key-cc_public_shell [class*="st-key-cc_btn_"] [data-testid="stLinkButton"] a {
@@ -67,6 +71,21 @@ _CC_CSS = """
   overflow-wrap: anywhere;
   transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease,
     transform 0.16s ease, opacity 0.16s ease !important;
+}
+.st-key-cc_public_shell [class*="st-key-cc_btn_"] button[data-testid] *,
+.st-key-cc_public_shell [class*="st-key-cc_btn_"] [data-testid="stLinkButton"] a * {
+  color: inherit !important;
+  font-weight: inherit !important;
+}
+.st-key-cc_public_shell [data-testid="stSegmentedControl"] button,
+.st-key-cc_public_shell [data-testid="stNumberInput"] button {
+  min-height: 44px !important;
+  min-width: 44px !important;
+  border-radius: 10px !important;
+  font-weight: 700 !important;
+}
+.st-key-cc_public_shell [data-testid="stNumberInput"] input {
+  min-height: 44px !important;
 }
 .st-key-cc_public_shell [class*="st-key-cc_btn_"] button:focus-visible,
 .st-key-cc_public_shell [class*="st-key-cc_btn_"] [data-testid="stLinkButton"] a:focus-visible {
@@ -150,20 +169,64 @@ _CC_CSS = """
   border-radius: 10px !important;
   font-weight: 700 !important;
 }
+.st-key-cc_public_shell .st-key-cc_demo_nav_optional {
+  padding-top: var(--ds-space-2);
+  border-top: 1px solid var(--ds-border);
+}
+@media (max-width: 840px) and (min-width: 641px) {
+  .st-key-cc_public_shell [data-testid="stForm"] [data-testid="stHorizontalBlock"] {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  .st-key-cc_public_shell [data-testid="stForm"] [data-testid="stColumn"] {
+    width: auto !important;
+    min-width: 0 !important;
+  }
+  .st-key-cc_public_shell .st-key-cc_header_bar > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1.55fr) minmax(0, 2.4fr) minmax(0, 1.35fr) minmax(0, 1.55fr) !important;
+    gap: var(--ds-space-3) !important;
+  }
+  .st-key-cc_public_shell .st-key-cc_header_bar > [data-testid="stLayoutWrapper"] > [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+    flex: none !important;
+    width: auto !important;
+    min-width: 0 !important;
+  }
+}
 @media (max-width: 640px) {
-  .cc-hero-title { font-size: clamp(1.45rem, 7vw, 1.9rem) !important; }
-  .cc-preview-card .ds-metric-grid,
-  .cc-preview-card + div .ds-metric-grid {
+  .st-key-cc_public_shell .cc-hero-title { font-size: clamp(1.45rem, 7vw, 1.9rem) !important; }
+  .st-key-cc_public_shell .cc-preview-card .ds-metric-grid,
+  .st-key-cc_public_shell .cc-preview-card + div .ds-metric-grid {
     grid-template-columns: 1fr !important;
   }
-  .ds-demo-progress { gap: var(--ds-space-1) !important; }
+  .st-key-cc_public_shell .ds-demo-progress { gap: var(--ds-space-1) !important; }
   .st-key-cc_public_shell .st-key-cc_header_bar [data-testid="stHorizontalBlock"] {
     flex-wrap: wrap !important;
   }
-  .st-key-cc_public_shell .st-key-cc_header_tabs [data-testid="stHorizontalBlock"],
-  .st-key-cc_public_shell .st-key-cc_demo_nav_primary [data-testid="stHorizontalBlock"],
+  .st-key-cc_public_shell .st-key-cc_header_bar [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+    flex: 1 1 100% !important;
+    width: 100% !important;
+    min-width: 0 !important;
+  }
+  .st-key-cc_public_shell .st-key-cc_header_tabs [data-testid="stHorizontalBlock"] {
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  .st-key-cc_public_shell .st-key-cc_demo_nav_primary [data-testid="stHorizontalBlock"] {
+    display: grid !important;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+  }
   .st-key-cc_public_shell .st-key-cc_demo_nav_optional [data-testid="stHorizontalBlock"] {
-    flex-wrap: nowrap !important;
+    display: grid !important;
+    grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+  }
+  .st-key-cc_public_shell .st-key-cc_header_tabs [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+  .st-key-cc_public_shell .st-key-cc_demo_nav_primary [data-testid="stHorizontalBlock"] > [data-testid="stColumn"],
+  .st-key-cc_public_shell .st-key-cc_demo_nav_optional [data-testid="stHorizontalBlock"] > [data-testid="stColumn"] {
+    flex: none !important;
+    width: auto !important;
+    max-width: 100% !important;
+    min-width: 0 !important;
   }
   .st-key-cc_public_shell .st-key-cc_header_tabs [data-testid="stHorizontalBlock"] > div,
   .st-key-cc_public_shell .st-key-cc_demo_nav_primary [data-testid="stHorizontalBlock"] > div,
@@ -177,17 +240,16 @@ _CC_CSS = """
     min-width: 100% !important;
   }
   .st-key-cc_public_shell .st-key-cc_hero_actions [data-testid="stHorizontalBlock"],
+  .st-key-cc_public_shell [data-testid="stForm"] [data-testid="stHorizontalBlock"],
   .st-key-cc_public_shell .st-key-cc_holdings_add [data-testid="stHorizontalBlock"] {
     flex-direction: column !important;
   }
   .st-key-cc_public_shell .st-key-cc_hero_actions [data-testid="stHorizontalBlock"] > div,
+  .st-key-cc_public_shell [data-testid="stForm"] [data-testid="stHorizontalBlock"] > div,
   .st-key-cc_public_shell .st-key-cc_holdings_add [data-testid="stHorizontalBlock"] > div {
     width: 100% !important;
     min-width: 0 !important;
   }
-}
-@media (max-width: 390px) {
-  .st-key-cc_public_shell { overflow-x: hidden; }
 }
 </style>
 """
@@ -388,6 +450,7 @@ def render_public_button(
                 url,
                 use_container_width=use_container_width,
                 type=streamlit_type,
+                disabled=disabled,
                 help=help,
             )
             return False
@@ -398,6 +461,7 @@ def render_public_button(
                     key=key,
                     type=streamlit_type,
                     use_container_width=use_container_width,
+                    disabled=disabled,
                     help=help,
                     on_click=on_click,
                     args=args,
@@ -525,7 +589,7 @@ def _render_hero(dashboard: GuestDashboard) -> None:
         render_beta_badge()
         render_html(
             '<div class="cc-hero">'
-            '<p class="cc-hero-kicker">Beta launch experience</p>'
+            '<p class="cc-hero-kicker">Alpha preview</p>'
             '<h1 class="cc-hero-title">Your dividend portfolio, '
             '<span class="ds-accent">explained.</span></h1>'
             '<p class="cc-hero-sub">'
@@ -792,7 +856,7 @@ def render_public_auth_page(*, auth_block: Callable[[], None]) -> None:
     )
     render_section_header(
         "Create your portfolio",
-        "Your sample try-list holdings stay in this browser session and can transfer after sign-up.",
+        "Your sample try-list stays in this browser session unless you choose to transfer it after sign-in.",
     )
     render_research_disclaimer(compact=True)
     render_public_button(
@@ -802,6 +866,10 @@ def render_public_auth_page(*, auth_block: Callable[[], None]) -> None:
         on_click=return_from_auth,
     )
     with st.container(border=True, key="cc_auth_providers"):
+        st.checkbox(
+            "Transfer my current sample try-list to my empty portfolio after sign-in",
+            key=GUEST_TRANSFER_OPT_IN_KEY,
+        )
         auth_block()
     render_public_button(
         "View project on GitHub",

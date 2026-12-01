@@ -12,6 +12,8 @@ from typing import Literal
 
 import streamlit as st
 
+from config import APP_VERSION
+
 # Signed money / percent display: $-1.2, -$1.2, -1.2%, −3 (unicode minus).
 _NEGATIVE_DISPLAY_RE = re.compile(
     r"(?:^|\$)\s*-\s*\$?\s*\d|"  # $-12 / $ -12 / -$12
@@ -1782,7 +1784,7 @@ def inject_design_system(*, theme: str | None = None) -> None:
 def render_logo(
     *, show_name: bool = True, tagline: str = "Dividend research", sidebar: bool = False
 ) -> None:
-    beta_inline = '<span class="ds-beta-badge" style="margin:0 0 0 0.35rem;vertical-align:middle;font-size:0.65rem">Beta</span>'
+    beta_inline = '<span class="ds-beta-badge" style="margin:0 0 0 0.35rem;vertical-align:middle;font-size:0.65rem">Alpha</span>'
     name_html = (
         f'<div class="ds-brand-text">'
         f'<span class="ds-brand-name">{html.escape(PRODUCT_NAME)}{beta_inline}</span>'
@@ -1798,9 +1800,9 @@ def render_logo(
     render_html(markup, sidebar=sidebar)
 
 
-def render_beta_badge(*, extra: str = "Free during beta") -> None:
+def render_beta_badge(*, extra: str = "Free during alpha") -> None:
     render_html(
-        f'<span class="ds-beta-badge" aria-label="Beta version">{html.escape(extra)} · No credit card</span>'
+        f'<span class="ds-beta-badge" aria-label="Alpha version">{html.escape(extra)} · v{html.escape(APP_VERSION)} · No credit card</span>'
     )
 
 
@@ -1881,7 +1883,7 @@ def render_health_panel(
 
 def render_app_footer(*, show_pricing_hint: bool = True) -> None:
     pricing = (
-        "<p>Free during beta · Planned Pro: $5/mo or $40/yr (no Stripe yet).</p>"
+        "<p>Free during alpha · Planned Pro: $5/mo or $40/yr (no Stripe yet).</p>"
         if show_pricing_hint
         else ""
     )

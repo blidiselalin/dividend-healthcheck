@@ -52,6 +52,10 @@ def render_sp500_research_picker(*, key_prefix: str = "home") -> None:
         f"Choose from **{len(symbols)}** S&P names in the shared library — "
         "full dividend analysis without adding to your portfolio."
     )
+    if st.button("Find stocks to review", key=f"{key_prefix}_growth_screen"):
+        from ui.portfolio_home import navigate_to_portfolio_section
+
+        navigate_to_portfolio_section("research_screen")
 
     search = st.text_input(
         "Search ticker",

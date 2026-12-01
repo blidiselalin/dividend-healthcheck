@@ -6,6 +6,7 @@ from __future__ import annotations
 from datetime import date
 
 from services.dividend_timing import (
+    ESTIMATED_PAID,
     TIMING_LABELS,
     UPCOMING_EX,
     classify_dividend_timing,
@@ -40,3 +41,13 @@ def test_paid_when_pay_date_in_past() -> None:
         pay_date=date(2026, 5, 1),
     )
     assert label == "Paid"
+
+
+def test_market_history_past_payment_is_not_labeled_received() -> None:
+    label = classify_dividend_timing(
+        today=date(2026, 5, 20),
+        ex_date=date(2026, 4, 1),
+        pay_date=date(2026, 5, 1),
+        status="estimated",
+    )
+    assert label == TIMING_LABELS[ESTIMATED_PAID]

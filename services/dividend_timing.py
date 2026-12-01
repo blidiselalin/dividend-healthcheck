@@ -12,6 +12,7 @@ UPCOMING_EX = "upcoming_ex"
 EX_PASSED_PAY_UPCOMING = "ex_passed_pay_upcoming"
 UPCOMING_PAY = "upcoming_pay"
 PAID = "paid"
+ESTIMATED_PAID = "estimated_paid"
 PROJECTED = "projected"
 SCHEDULED = "scheduled"
 
@@ -20,6 +21,7 @@ TIMING_LABELS = {
     EX_PASSED_PAY_UPCOMING: "Ex-date passed · payment upcoming",
     UPCOMING_PAY: "Upcoming payment",
     PAID: "Paid",
+    ESTIMATED_PAID: "Payment date passed · estimated",
     PROJECTED: "Projected (estimated)",
     SCHEDULED: "Scheduled",
 }
@@ -30,6 +32,7 @@ TIMING_ROW_COLORS: dict[str, tuple[str, str]] = {
     EX_PASSED_PAY_UPCOMING: ("#fff8e1", "#e65100"),
     UPCOMING_PAY: ("#e8f5e9", "#1b5e20"),
     PAID: ("#f5f5f5", "#616161"),
+    ESTIMATED_PAID: ("#f3e5f5", "#4a148c"),
     PROJECTED: ("#f3e5f5", "#4a148c"),
     SCHEDULED: ("#eceff1", "#37474f"),
 }
@@ -47,6 +50,8 @@ def classify_dividend_timing(
     """
     status_key = (status or "").lower()
 
+    if status_key == "estimated":
+        return TIMING_LABELS[ESTIMATED_PAID]
     if pay_date is not None and pay_date <= today:
         return TIMING_LABELS[PAID]
     if status_key == "received":

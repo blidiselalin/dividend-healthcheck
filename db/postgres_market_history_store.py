@@ -7,7 +7,10 @@ Separate from ``stock_documents`` aggregated JSONB — mirrors legacy Chroma
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import uuid
 from collections.abc import Sequence
 from datetime import date, datetime
 from typing import Any
@@ -478,3 +481,129 @@ class PostgresMarketHistoryStore:
             self.upsert_document_history(doc, conn=conn)
             stats["synced"] += 1
         return stats
+
+    def record_sp500_constituent_snapshot(
+        self,
+        symbols: Sequence[str],
+        *,
+        source: str,
+        source_updated_at: datetime,
+    ) -> dict[str, Any]:
+        """Persist every S&P 500 ticker resolved for one Growth Screen run."""
+        from db.connection import ensure_schema, get_connection
+
+        normalized = sorted({str(symbol).strip().upper() for symbol in symbols if symbol})
+        if len(normalized) < 500:
+            raise ValueError("A complete S&P 500 snapshot must contain at least 500 tickers.")
+        membership_hash = hashlib.sha256("\n".join(normalized).encode()).hexdigest()
+        snapshot_id = uuid.uuid4().hex
+        captured_at = datetime.now().astimezone()
+
+        ensure_schema()
+        with get_connection() as conn:
+            previous = conn.execute(
+                """
+                SELECT history_status, history_summary FROM sp500_constituent_snapshots
+                WHERE membership_hash = %s AND history_status = 'complete'
+                ORDER BY captured_at DESC
+                LIMIT 1
+                """,
+                (membership_hash,),
+            ).fetchone()
+            if previous:
+                status = "complete"
+                summary = previous["history_summary"]
+            else:
+                recent = conn.execute(
+                    """
+                    SELECT captured_at, history_status, history_summary
+                    FROM sp500_constituent_snapshots
+                    WHERE membership_hash = %s
+                    ORDER BY captured_at DESC
+                    LIMIT 1
+                    """,
+                    (membership_hash,),
+                ).fetchone()
+                if recent and (captured_at - recent["captured_at"]).total_seconds() < 86400:
+                    status = recent["history_status"]
+                    summary = recent["history_summary"]
+                else:
+                    status = "pending"
+                    summary = None
+            conn.execute(
+                """
+                INSERT INTO sp500_constituent_snapshots (
+                  snapshot_id, captured_at, source, source_updated_at,
+                  membership_hash, symbol_count, symbols, history_status, history_summary
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s::jsonb)
+                """,
+                (
+                    snapshot_id,
+                    captured_at,
+                    source,
+                    source_updated_at,
+                    membership_hash,
+                    len(normalized),
+                    json.dumps(normalized),
+                    status,
+                    json.dumps(summary) if summary is not None else None,
+                ),
+            )
+        return {
+            "snapshot_id": snapshot_id,
+            "captured_at": captured_at,
+            "source": source,
+            "source_updated_at": source_updated_at,
+            "membership_hash": membership_hash,
+            "symbol_count": len(normalized),
+            "symbols": normalized,
+            "history_status": status,
+            "history_summary": summary,
+            "persisted": True,
+        }
+
+    def list_sp500_constituent_snapshots(self, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return recent immutable membership snapshots for the Growth Screen history view."""
+        from db.connection import ensure_schema, get_connection
+
+        ensure_schema()
+        with get_connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT snapshot_id, captured_at, source, source_updated_at,
+                       membership_hash, symbol_count, symbols,
+                       history_status, history_summary
+                FROM sp500_constituent_snapshots
+                ORDER BY captured_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(limit, 100)),),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_sp500_history_status(
+        self,
+        membership_hash: str,
+        *,
+        status: str,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        """Update coverage for all runs with the same constituent membership."""
+        from db.connection import ensure_schema, get_connection
+
+        if status not in {"pending", "queued", "running", "complete", "partial", "failed"}:
+            raise ValueError("Unsupported S&P 500 history status.")
+        ensure_schema()
+        with get_connection() as conn:
+            conn.execute(
+                """
+                UPDATE sp500_constituent_snapshots
+                SET history_status = %s, history_summary = %s::jsonb
+                WHERE membership_hash = %s
+                """,
+                (
+                    status,
+                    json.dumps(summary) if summary is not None else None,
+                    membership_hash,
+                ),
+            )

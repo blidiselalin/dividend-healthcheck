@@ -510,9 +510,10 @@ def test_growth_screen_runs_real_prompt_and_retains_result_after_provider_error(
 
 
 def test_full_sp500_prescreen_covers_beyond_150_and_reports_missing(monkeypatch):
+    monkeypatch.setattr("data_ingestion.sp500_universe.save_cached_symbols", lambda symbols: None)
     from services.research_screen import prepare_sp500_screen
 
-    symbols = [f"S{i:03d}" for i in range(401)]
+    symbols = [f"S{i:03d}" for i in range(503)]
     documents = {symbol: _doc(symbol=symbol) for symbol in symbols[:200]}
     documents["S199"] = _doc(symbol="S199", last_updated=datetime.now() - timedelta(days=30))
     documents["S175"] = _doc(symbol="S175", dividend_cagr_5y=20, annual_dividend=2)
@@ -534,10 +535,10 @@ def test_full_sp500_prescreen_covers_beyond_150_and_reports_missing(monkeypatch)
     candidates, report = prepare_sp500_screen()
     selected = [doc.symbol for doc in candidates]
     assert report["constituents_live"] is True
-    assert report["universe_count"] == 401
+    assert report["universe_count"] == 503
     assert report["library_count"] == 200
     assert report["eligible_count"] == 199
-    assert report["excluded_counts"]["No market document"] == 201
+    assert report["excluded_counts"]["No market document"] == 303
     assert report["exclusions"]["S199"] == "Missing, stale or future-dated snapshot"
     assert len(selected) == 199 and "S175" in selected and "OUTSIDE" not in selected
     assert selected.index("S175") < selected.index("S001")

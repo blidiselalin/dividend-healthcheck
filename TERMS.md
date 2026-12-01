@@ -1,18 +1,18 @@
-# DividendScope Public Beta Terms of Use
+# DividendScope Public Alpha Terms of Use
 
-**Draft for public beta**  
+**Draft for public alpha**
 **Last updated:** `[OWNER ACTION REQUIRED: last updated date]`  
 **Legal review required before public release**
 
-These terms govern use of the hosted DividendScope public beta operated by `[OWNER ACTION REQUIRED: PROJECT_OWNER_LEGAL_NAME]`. They are a draft and are not a substitute for legal review.
+These terms govern use of the hosted DividendScope public alpha operated by `[OWNER ACTION REQUIRED: PROJECT_OWNER_LEGAL_NAME]`. They are a draft and are not a substitute for legal review.
 
 ## Eligibility and acceptance
 
-By accessing or using the hosted beta, you agree to these terms and to the [Privacy Notice](PRIVACY.md). If you do not agree, do not use the hosted service.
+By accessing or using the hosted alpha, you agree to these terms and to the [Privacy Notice](PRIVACY.md). If you do not agree, do not use the hosted service.
 
 Access to real portfolios is invite-only. The public demo, when available, uses sample data and does not grant access to private portfolios.
 
-## Beta status
+## Alpha status
 
 - The service is under active development.
 - Features may change, be limited, or be withdrawn without notice.
@@ -57,7 +57,7 @@ You must not:
 - Commit fraud or impersonate others
 - Upload unlawful data
 - Use the service to execute, place, or automate trades
-- Share real portfolio data publicly through the service (public sharing of real portfolios is not a supported beta feature)
+- Share real portfolio data publicly through the service (public sharing of real portfolios is not a supported alpha feature)
 
 ## Intellectual property
 
@@ -70,13 +70,13 @@ You must not:
 
 ## Account suspension and termination
 
-Beta access may be suspended or removed if you violate these terms, if continued access creates a security or legal risk, if the beta cohort is adjusted, or if the hosted beta ends. You may request account closure through the privacy contact described in [PRIVACY.md](PRIVACY.md) and [SUPPORT.md](SUPPORT.md).
+Alpha access may be suspended or removed if you violate these terms, if continued access creates a security or legal risk, if the alpha cohort is adjusted, or if the hosted alpha ends. You may request account closure through the privacy contact described in [PRIVACY.md](PRIVACY.md) and [SUPPORT.md](SUPPORT.md).
 
 ## Warranty and liability
 
 **This section requires legal review for the selected governing law.**
 
-The hosted beta is provided on an “as is” and “as available” basis for educational analytics during a controlled pre-release. To the fullest extent permitted by applicable law, the operator disclaims warranties that the service will be uninterrupted, error-free, or fit for a particular investment purpose.
+The hosted alpha is provided on an “as is” and “as available” basis for educational analytics during a controlled pre-release. To the fullest extent permitted by applicable law, the operator disclaims warranties that the service will be uninterrupted, error-free, or fit for a particular investment purpose.
 
 Nothing in these draft terms is intended to exclude liability that cannot lawfully be excluded in the applicable jurisdiction. Absolute exclusions that may be invalid under the selected law must be revised before public release.
 
@@ -91,7 +91,7 @@ Nothing in these draft terms is intended to exclude liability that cannot lawful
 
 ## Changes and contact
 
-These terms may be updated as the beta evolves. Material changes will be communicated through the hosted application, repository documentation, or the contact channels below.
+These terms may be updated as the alpha evolves. Material changes will be communicated through the hosted application, repository documentation, or the contact channels below.
 
 | Contact | Value |
 |---|---|

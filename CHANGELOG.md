@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to DividendScope are documented in this file.
+This file records the current release candidate. No version has been tagged or published.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project aims to follow [Semantic Versioning](https://semver.org/) with
@@ -37,10 +37,17 @@ The tag is the initial local alpha. Its release validation and follow-up scope a
 
 ### Changed
 
-- README public-facing guidance clarified for educational use and research-score labels
-- Repository license set to MIT (`LICENSE`)
+- Demo holdings remain session-only by default. A user must opt in before selected holding fields transfer to an empty real portfolio.
+- Growth Screen uses a documented evidence prompt and exposes model-generated candidate/watchlist/avoid labels with reasons and risks. Unsupported forward-upside and portfolio-diversification scores are fixed at zero; Python validates structure, labels, score bounds/sums and ranks the reviewed names. Validation cannot confirm that a model judgment is correct.
+- The model-scored shortlist stays capped at the user-selected 1–40 eligible stocks (10 by default); the separate membership history records every captured constituent.
+- PostgreSQL startup applies migrations before app service, and login remains required for real portfolios even when OAuth is not configured.
 
-### Security
+### Fixed
+
+- Import replacement failure paths preserve committed portfolio rows; SQLite and PostgreSQL failure-injection checks cover rollback.
+- Offline import/valuation tests no longer depend on live market providers; mocked-PostgreSQL tests do not attempt a real database connection.
+
+### Validation snapshot
 
 - Private vulnerability reporting process documented in `SECURITY.md`
 - Privacy notice and prerelease terms may need legal review before general availability

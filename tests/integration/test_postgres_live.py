@@ -67,6 +67,37 @@ def test_schema_and_market_document_roundtrip(pg_user_id: str) -> None:
     store.delete_symbols(["INTC"])
 
 
+def test_sp500_constituent_snapshot_roundtrip() -> None:
+    from db.connection import ensure_schema, get_connection
+    from db.postgres_market_history_store import PostgresMarketHistoryStore
+
+    ensure_schema()
+    store = PostgresMarketHistoryStore()
+    symbols = [f"ZX{i:03}" for i in range(500)]
+    snapshot = store.record_sp500_constituent_snapshot(
+        symbols,
+        source="integration fixture",
+        source_updated_at=datetime.now(timezone.utc),
+    )
+    try:
+        store.update_sp500_history_status(
+            snapshot["membership_hash"],
+            status="complete",
+            summary={"price_history_ready": 500},
+        )
+        rows = store.list_sp500_constituent_snapshots(limit=1)
+        assert rows[0]["snapshot_id"] == snapshot["snapshot_id"]
+        assert rows[0]["symbols"] == symbols
+        assert rows[0]["history_status"] == "complete"
+        assert rows[0]["history_summary"] == {"price_history_ready": 500}
+    finally:
+        with get_connection() as conn:
+            conn.execute(
+                "DELETE FROM sp500_constituent_snapshots WHERE snapshot_id = %s",
+                (snapshot["snapshot_id"],),
+            )
+
+
 def test_portfolio_holdings_roundtrip(pg_user_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from data_ingestion.portfolio_store import PortfolioStore
     from db.connection import ensure_schema

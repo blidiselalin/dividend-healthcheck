@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
+from db.connection import use_cloud_sql
+from db.postgres_market_history_store import PostgresMarketHistoryStore
 from services.research_screen import GrowthScreenSnapshotStore, resolve_llm_target, screen_prompt
 from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
 
@@ -45,6 +48,7 @@ def render_research_screen() -> None:
         "Research shortlist, not a buy recommendation. Each run refreshes the S&P 500 "
         "constituent list and pre-screens every constituent with available library data."
     )
+    _render_sp500_constituent_history()
     target = resolve_llm_target()
     if target is None:
         st.info(
@@ -111,8 +115,6 @@ def render_research_screen() -> None:
 
     report = st.session_state.get("research_screen_report")
     if report:
-        import pandas as pd
-
         st.markdown("#### Run coverage")
         st.caption(
             f"{report['constituent_source']} · list timestamp {report['snapshot_at']} · "
@@ -240,8 +242,6 @@ def render_research_screen() -> None:
         st.caption(
             f"Showing results from the previous successful run ({result_report['snapshot_at']})."
         )
-    import pandas as pd
-
     frame = pd.DataFrame(rows)
     show = [
         "rank",
@@ -275,8 +275,6 @@ def render_research_screen() -> None:
 
 def _render_saved_growth_lists(store: GrowthScreenSnapshotStore) -> None:
     """Browse saved lists and compare any two runs without requesting new model data."""
-    import pandas as pd
-
     from services.research_screen import compare_growth_screen_rows, growth_comparison_baseline
 
     snapshots = store.list_snapshots()
@@ -402,3 +400,79 @@ def _render_saved_growth_lists(store: GrowthScreenSnapshotStore) -> None:
             )
         else:
             st.caption("Both lists are empty; there are no membership changes to display.")
+
+
+def _render_sp500_constituent_history() -> None:
+    snapshots: list[dict] = []
+    if use_cloud_sql():
+        try:
+            snapshots = PostgresMarketHistoryStore().list_sp500_constituent_snapshots(limit=20)
+        except Exception:
+            st.caption("S&P 500 membership history is temporarily unavailable.")
+    current = st.session_state.get("_research_screen_sp500_snapshot")
+    if current and all(row.get("snapshot_id") != current.get("snapshot_id") for row in snapshots):
+        snapshots.insert(0, current)
+    if not snapshots:
+        return
+
+    def label(snapshot: dict) -> str:
+        captured = snapshot.get("captured_at")
+        if hasattr(captured, "strftime"):
+            captured = captured.strftime("%Y-%m-%d %H:%M")
+        return (
+            f"{captured} · {snapshot.get('symbol_count', len(snapshot.get('symbols') or []))} "
+            f"tickers · {snapshot.get('history_status', 'pending')}"
+        )
+
+    st.markdown("### S&P 500 membership snapshots")
+    selected = st.selectbox(
+        "Snapshot history",
+        [row["snapshot_id"] for row in snapshots],
+        format_func=lambda snapshot_id: label(
+            next(row for row in snapshots if row["snapshot_id"] == snapshot_id)
+        ),
+        key="research_screen_sp500_snapshot_pick",
+    )
+    selected = next(row for row in snapshots if row["snapshot_id"] == selected)
+    symbols = list(selected.get("symbols") or [])
+    source_updated = selected.get("source_updated_at")
+    summary = selected.get("history_summary") or {}
+    job_id = st.session_state.get("_research_screen_sp500_history_job_id")
+    current_snapshot = st.session_state.get("_research_screen_sp500_snapshot") or {}
+    if (
+        selected.get("snapshot_id") == current_snapshot.get("snapshot_id")
+        and selected.get("history_status") in {"pending", "queued"}
+        and job_id
+    ):
+        from services.background_jobs import get_job
+
+        job = get_job(job_id, scope="shared-market-library")
+        if job:
+            selected["history_status"] = job.status
+            if job.status == "running":
+                st.progress(job.progress, text=job.message or "Checking S&P 500 history")
+            if job.status == "done" and isinstance(job.result, dict):
+                summary = job.result
+                selected["history_status"] = (
+                    "complete" if not job.result.get("uncovered") else "partial"
+                )
+            elif job.status == "error":
+                selected["history_status"] = "failed"
+    st.caption(
+        f"Status: {selected.get('history_status', 'pending')} · "
+        f"Source: {selected.get('source', 'unknown')} · source date: {source_updated} · "
+        f"price/history-ready: {summary.get('price_history_ready', 'pending')} / "
+        f"{summary.get('requested', len(symbols))}"
+    )
+    csv = pd.DataFrame({"ticker": symbols}).to_csv(index=False)
+    captured = selected.get("captured_at")
+    date_part = captured.strftime("%Y%m%d") if hasattr(captured, "strftime") else "snapshot"
+    st.download_button(
+        "Download full S&P 500 ticker snapshot",
+        csv,
+        f"sp500_constituents_{date_part}.csv",
+        "text/csv",
+        key="research_screen_sp500_snapshot_download",
+    )
+    with st.expander(f"View all {len(symbols)} constituents", expanded=False):
+        st.dataframe(pd.DataFrame({"ticker": symbols}), use_container_width=True, hide_index=True)

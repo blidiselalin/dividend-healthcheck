@@ -40,6 +40,7 @@ data/.legacy_portfolio_migrated
 # Reports and docs (generated)
 reports/
 docs/*
+!docs/implementation-roadmap.md
 !docs/product/
 !docs/product/**
 !docs/releases/
@@ -54,5 +55,7 @@ docs/*
 # Environment
 .env
 .env.local
+.env.*
+!.env.example
 deploy.env
 .streamlit/secrets.toml

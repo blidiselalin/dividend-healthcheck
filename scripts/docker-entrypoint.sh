@@ -3,6 +3,19 @@
 set -euo pipefail
 CACHE_ROOT="${DIVIDENDSCOPE_DATA_DIR:-/data}/cache/yfinance"
 mkdir -p "$CACHE_ROOT"
+case "${DATABASE_URL:-}" in
+  postgresql://*:@postgres:5432/*)
+    echo "Set POSTGRES_PASSWORD in .env before starting Docker Compose."
+    exit 1
+    ;;
+  postgresql://*:dividendscope@postgres:5432/*)
+    auth_disable="${DIVIDENDSCOPE_AUTH_DISABLE:-0}"
+    case "${auth_disable,,}" in
+      1|true|yes) ;;
+      *) echo "Set a unique POSTGRES_PASSWORD for hosted use."; exit 1 ;;
+    esac
+    ;;
+esac
 if [ -n "${DATABASE_URL:-}" ]; then
   migrated=0
   for _attempt in 1 2 3 4 5 6 7 8 9 10; do
@@ -17,6 +30,8 @@ if [ -n "${DATABASE_URL:-}" ]; then
     echo "Postgres did not accept schema migrations."
     exit 1
   fi
+else
+  python -m db --migrate
 fi
 python scripts/auto_import_market_library.py 2>/dev/null || true
 python -c "

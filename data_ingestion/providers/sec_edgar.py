@@ -27,7 +27,10 @@ logger = logging.getLogger(__name__)
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik:010d}.json"
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik:010d}.json"
-DEFAULT_USER_AGENT = "DividendScope/1.0 (edgar-data@dividendscope.local)"
+
+
+def _configured_user_agent(user_agent: str | None = None) -> str:
+    return str(user_agent or os.environ.get("SEC_EDGAR_USER_AGENT") or "").strip()
 
 
 class SecEdgarProvider(BaseFetcher, StockDataProvider):
@@ -37,22 +40,20 @@ class SecEdgarProvider(BaseFetcher, StockDataProvider):
 
     def __init__(self, user_agent: str | None = None, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self.user_agent = (
-            user_agent or os.environ.get("SEC_EDGAR_USER_AGENT") or DEFAULT_USER_AGENT
-        ).strip()
+        self.user_agent = _configured_user_agent(user_agent)
         if self.session:
             self.session.headers["User-Agent"] = self.user_agent
             self.session.headers["Accept"] = "application/json"
 
     def available(self) -> bool:
-        return bool(self.session)
+        return bool(self.session and self.user_agent)
 
     def fetch(self, symbol: str) -> StockSnapshot | None:  # noqa: C901
         if not self.available():
             return None
 
         symbol = symbol.upper().strip()
-        cik = _cik_for_symbol(symbol)
+        cik = _cik_for_symbol(symbol, self.user_agent)
         if not cik:
             return None
 
@@ -148,14 +149,19 @@ class SecEdgarProvider(BaseFetcher, StockDataProvider):
 
 
 @lru_cache(maxsize=1)
-def _ticker_index() -> dict[str, int]:
-    """Load SEC ticker → CIK map (cached for process lifetime)."""
+def _ticker_index(user_agent: str | None = None) -> dict[str, int]:
+    """Load SEC ticker → CIK map when an identifying User-Agent is configured."""
     import requests
+
+    user_agent = _configured_user_agent(user_agent)
+    if not user_agent:
+        logger.info("SEC EDGAR disabled: set SEC_EDGAR_USER_AGENT with app/contact details")
+        return {}
 
     try:
         response = requests.get(
             SEC_TICKERS_URL,
-            headers={"User-Agent": DEFAULT_USER_AGENT, "Accept": "application/json"},
+            headers={"User-Agent": user_agent, "Accept": "application/json"},
             timeout=20,
         )
         response.raise_for_status()
@@ -173,8 +179,8 @@ def _ticker_index() -> dict[str, int]:
     return index
 
 
-def _cik_for_symbol(symbol: str) -> int | None:
-    return _ticker_index().get(symbol.upper())
+def _cik_for_symbol(symbol: str, user_agent: str | None = None) -> int | None:
+    return _ticker_index(_configured_user_agent(user_agent)).get(symbol.upper())
 
 
 def _entity_sic(payload: dict[str, Any]) -> dict[str, Any] | None:

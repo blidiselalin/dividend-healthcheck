@@ -52,5 +52,6 @@ def render_dividend_timing_dataframe(
 def dividend_timing_legend() -> None:
     st.caption(
         "Row colors: **blue** = upcoming ex-date · **amber** = ex-date passed, payment soon · "
-        "**green** = upcoming payment · **gray** = already paid · **purple** = projected estimate."
+        "**green** = upcoming payment · **gray** = posted receipt · "
+        "**purple** = estimated past payment or projected amount."
     )

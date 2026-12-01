@@ -101,6 +101,7 @@ class MonthlyNetDividend:
     tax_rate_pct: float
     gross_usd: float
     tax_withheld_usd: float
+    source: str = "stored total — original source unknown"
 
     @property
     def period_key(self) -> str:

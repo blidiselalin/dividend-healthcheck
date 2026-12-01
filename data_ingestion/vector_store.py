@@ -42,7 +42,7 @@ try:
     CHROMADB_AVAILABLE = True
 except ImportError:
     CHROMADB_AVAILABLE = False
-    logger.warning("ChromaDB not installed. Install with: pip install chromadb")
+    logger.info("Optional ChromaDB unavailable; PostgreSQL and JSON storage remain available")
 
 
 class VectorStore:

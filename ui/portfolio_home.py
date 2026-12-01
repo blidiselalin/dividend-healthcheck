@@ -239,6 +239,7 @@ def render_empty_home() -> None:
 def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
     """Home body: snapshot → dividend income → Clear Dividend Risk → positions."""
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
+    from services.portfolio_holdings_summary import compute_holdings_summary
     from services.portfolio_month_dividends import cached_current_month_paid_dividends
     from ui.clear_dividend_risk_panel import render_portfolio_clear_dividend_risk
     from ui.portfolio_positions_table import render_positions_table
@@ -263,14 +264,20 @@ def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
     month_paid = cached_current_month_paid_dividends(rows=rows, preload=preload)
 
     # 1) Value / P&L  2) Income glance  3) Sector health  4) Risk watchlist  5) Positions
-    render_holdings_summary(rows, show_positions=True, show_month_received=False)
+    render_holdings_summary(
+        rows, summary=compute_holdings_summary(rows), show_positions=True, show_month_received=False
+    )
     render_dividend_focus_block(rows, month_paid=month_paid)
     render_portfolio_health(rows)
+    from ui.sector_exposure_panel import render_sector_exposure
+
+    render_sector_exposure(rows, vector_docs=vector_docs, stock_by_symbol=stock_cache, compact=True)
     render_portfolio_clear_dividend_risk(
         rows,
         vector_docs=vector_docs if isinstance(vector_docs, dict) else {},
         stock_by_symbol=stock_cache if isinstance(stock_cache, dict) else {},
         yield_channels=yield_cache if isinstance(yield_cache, dict) else {},
+        compact=True,
     )
     render_positions_table(rows)
 
@@ -309,16 +316,19 @@ def render_portfolio_home_header(
         render_empty_home()
         return False
 
-    # Portfolio first — guidance and research stay below the command center.
-    render_onboarding_banner_if_needed()
-    if not is_demo_session():
-        render_next_best_action_card(key_prefix="nba_home")
     render_compact_summary(rows)
-    render_portfolio_section_nav()
-    render_sp500_research_picker(key_prefix="main_home")
-    if not is_demo_session():
-        render_onboarding_checklist(expanded=False)
-    render_try_it_examples(expanded=is_demo_session())
+    with st.expander("Workspace tools and research", expanded=False):
+        render_portfolio_section_nav()
+        render_sp500_research_picker(key_prefix="main_home")
+    with st.expander(
+        "Getting started and examples",
+        expanded=bool(st.session_state.get("portfolio_onboarding_force_expand")),
+    ):
+        render_onboarding_banner_if_needed()
+        if not is_demo_session():
+            render_next_best_action_card(key_prefix="nba_home")
+            render_onboarding_checklist(expanded=False)
+        render_try_it_examples(expanded=False)
     return True
 
 

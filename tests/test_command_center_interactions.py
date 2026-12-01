@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from streamlit.testing.v1 import AppTest
 
 from services.guest_playground import (
@@ -18,6 +19,14 @@ from services.guest_playground import (
 from ui.command_center_home import DemoPage, PublicView, resolve_public_route
 
 
+@pytest.fixture(autouse=True)
+def _disable_market_enrichment(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "services.guest_playground._try_enrich_from_library",
+        lambda *_args, **_kwargs: None,
+    )
+
+
 def _public_app() -> None:
     import streamlit as st
 
@@ -28,6 +37,12 @@ def _public_app() -> None:
         st.button("Continue in dev mode", key="apptest_auth_dev")
 
     render_command_center_page(auth_block=auth_block)
+
+
+def _login_app() -> None:
+    from auth.login_view import render_login_page
+
+    render_login_page()
 
 
 def _qp(at: AppTest, key: str) -> str:
@@ -48,7 +63,7 @@ def _run_public(**query: str) -> AppTest:
     at = AppTest.from_function(_public_app)
     for key, value in query.items():
         at.query_params[key] = value
-    at.run()
+    at.run(timeout=20)
     assert not at.exception, at.exception
     return at
 
@@ -134,6 +149,37 @@ def test_authentication_return() -> None:
     assert _qp(at, "page") == "income"
 
 
+def test_auth_controls_use_public_button_callbacks(monkeypatch) -> None:
+    monkeypatch.setattr("auth.login_view.auth_disabled", lambda: True)
+    monkeypatch.setattr("auth.login_view.test_user_enabled", lambda: False)
+    at = AppTest.from_function(_login_app)
+    at.query_params["view"] = "auth"
+    at.query_params["page"] = "overview"
+    at.run()
+    assert not at.exception
+    dev_button = [b for b in at.button if b.key == "cc_auth_dev_continue"]
+    assert dev_button
+    dev_button[0].click().run()
+    assert "Enter an email to continue" in _feedback(at)
+
+    email = next(t for t in at.text_input if t.key == "cc_auth_dev_email")
+    email.set_value("investor@example.com")
+    _click(at, "Continue in dev mode")
+    assert not at.exception
+    assert at.session_state["dev_login_email"] == "investor@example.com"
+
+    monkeypatch.setattr("auth.login_view.auth_disabled", lambda: False)
+    monkeypatch.setattr("auth.login_view.auth_configured", lambda: True)
+    monkeypatch.setattr("auth.login_view.google_signup_enabled", lambda: True)
+    monkeypatch.setattr("auth.login_view.invite_only_signup", lambda: False)
+    at = AppTest.from_function(_login_app)
+    at.query_params["view"] = "auth"
+    at.query_params["page"] = "overview"
+    at.run()
+    assert not at.exception
+    assert any(b.key == "auth_signup_google" for b in at.button)
+
+
 def test_five_demo_navigation_buttons(monkeypatch) -> None:
     monkeypatch.setattr(
         "services.stock_analysis_service.load_independent_stock_analysis",
@@ -202,6 +248,59 @@ def test_valid_and_invalid_add() -> None:
     assert "Enter a ticker symbol." in _feedback(at)
 
 
+def test_malformed_ticker_feedback_persists() -> None:
+    at = _run_public(view="demo", page="overview")
+    at.text_input[0].set_value("PG/$")
+    _click(at, "Add holding")
+    assert "Enter a valid ticker" in _feedback(at)
+    at.run()
+    assert "Enter a valid ticker" in _feedback(at)
+
+
+def test_add_existing_holding_keeps_form_and_fractional_quantity_in_sync() -> None:
+    at = _run_public(view="demo", page="overview")
+    next(field for field in at.text_input if field.key == "cc_demo_add_symbol").set_value("KO")
+    next(field for field in at.number_input if field.key == "cc_demo_add_shares").set_value(12.5)
+    _click(at, "Add holding")
+    assert "12.5 shares" in _feedback(at)
+    quantity = next(field for field in at.number_input if field.key == "cc_demo_shares_KO")
+    assert quantity.value == 12.5
+    _click(at, "Update sample holdings")
+    ko = next(
+        holding
+        for holding in guest_holdings_from_session(_session_dict(at))
+        if holding.symbol == "KO"
+    )
+    assert ko.shares == 12.5
+    assert "No holding changes to apply." in _feedback(at)
+
+
+@pytest.mark.parametrize("signup", [True, False])
+def test_google_provider_button_calls_login_and_preserves_guest_list(monkeypatch, signup) -> None:
+    calls = []
+    monkeypatch.setattr("auth.login_view.auth_disabled", lambda: False)
+    monkeypatch.setattr("auth.login_view.auth_configured", lambda: True)
+    monkeypatch.setattr("auth.login_view.google_signup_enabled", lambda: signup)
+    monkeypatch.setattr("auth.login_view.invite_only_signup", lambda: False)
+    monkeypatch.setattr("auth.login_view.test_user_enabled", lambda: False)
+    monkeypatch.setattr("auth.login_view.st.login", lambda: calls.append("google"))
+    at = AppTest.from_function(_login_app)
+    state: dict[str, Any] = {}
+    holdings_before = [
+        GuestHolding(symbol="KO", shares=37.5, avg_cost_per_share=58.0, company_name="KO")
+    ]
+    save_guest_holdings(state, holdings_before)
+    at.session_state[GUEST_SESSION_KEY] = state[GUEST_SESSION_KEY]
+    at.query_params["view"] = "auth"
+    at.query_params["page"] = "overview"
+    at.run()
+    key = "auth_signup_google" if signup else "auth_signin_google_only"
+    next(button for button in at.button if button.key == key).click().run()
+    assert not at.exception and calls == ["google"]
+    assert _qp(at, "view") == "auth"
+    assert guest_holdings_from_session(_session_dict(at)) == holdings_before
+
+
 def test_remove_and_final_holding_guard() -> None:
     at = _run_public(view="demo", page="overview")
     state = _session_dict(at)
@@ -247,15 +346,17 @@ def test_reset_restores_defaults() -> None:
     _click(at, "Reset sample list")
     symbols = {h.symbol for h in guest_holdings_from_session(_session_dict(at))}
     assert symbols == {h.symbol for h in default_guest_holdings()}
-    assert "Restored the diversified sample list" in _feedback(at)
+    assert "including KO, JNJ, and O" in _feedback(at)
 
 
 def test_journey_overview_income_risk_auth() -> None:
     at = _run_public(view="demo", page="overview")
     _click(at, "Continue to Income")
     assert _qp(at, "page") == "income"
+    assert any("Review dividend risk" in str(item.value) for item in at.get("html"))
     _click(at, "Continue to Risk")
     assert _qp(at, "page") == "risk"
+    assert any("Continue with your own portfolio" in str(item.value) for item in at.get("html"))
     risk_create = [b for b in at.button if b.label == "Create portfolio" and not b.disabled]
     assert risk_create
     risk_create[-1].click().run()
@@ -280,6 +381,30 @@ def test_sample_import_load_and_apply() -> None:
     assert "Imported sample applied" in _feedback(at)
 
 
+def test_sample_import_load_error_is_feedback_not_exception(monkeypatch) -> None:
+    def _raise_load(*_args, **_kwargs):
+        raise RuntimeError("parser unavailable")
+
+    monkeypatch.setattr("ui.command_center_demo.load_packaged_ibkr_sample_preview", _raise_load)
+    at = _run_public(view="demo", page="import")
+    _click(at, "Load sample IBKR statement")
+    assert not at.exception
+    assert "Could not load the packaged sample statement" in _feedback(at)
+
+
+def test_sample_import_apply_error_is_feedback_not_exception(monkeypatch) -> None:
+    at = _run_public(view="demo", page="import")
+    _click(at, "Load sample IBKR statement")
+
+    def _raise_apply(*_args, **_kwargs):
+        raise RuntimeError("parser unavailable")
+
+    monkeypatch.setattr("ui.command_center_demo.apply_packaged_ibkr_sample_to_guest", _raise_apply)
+    _click(at, "Use this imported sample")
+    assert not at.exception
+    assert "Could not apply the packaged sample" in _feedback(at)
+
+
 def test_button_keys_are_unique_and_stable() -> None:
     at = _run_public(view="demo", page="overview")
     keys = _button_keys(at)
@@ -296,3 +421,6 @@ def test_button_keys_are_unique_and_stable() -> None:
     assert "cc_demo_reset" in keys
     duplicates = [key for key in keys if keys.count(key) > 1]
     assert duplicates == []
+    at.run()
+    assert not at.exception
+    assert _button_keys(at) == keys

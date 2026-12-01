@@ -205,6 +205,42 @@ def test_replace_import_loads_holdings_and_receipts(tmp_path: Path, sample_csv: 
     assert december.portfolio_eur == pytest.approx((10 * 160.0 + 5 * 400.0) * 0.92)
 
 
+@pytest.mark.parametrize("mode", [ImportMode.REPLACE, ImportMode.MERGE])
+@pytest.mark.parametrize("stage", ["Importing stock trades…", "Syncing monthly dividend totals…"])
+def test_failed_import_preserves_committed_portfolio(tmp_path, sample_csv, mode, stage):
+    # This test covers transaction rollback, not live price sourcing.
+    db = tmp_path / "portfolio.db"
+    apply_import(sample_csv, mode=ImportMode.REPLACE, db_path=db)
+    ctx = create_portfolio_context(db_path=db)
+    ctx.portfolio.upsert_holding("KEEP", shares=2.0, avg_cost_per_share=30.0)
+    tables = (
+        "holdings",
+        "purchase_journal",
+        "dividend_receipts",
+        "monthly_deposits",
+        "net_dividends",
+    )
+
+    def snapshot():
+        with ctx.portfolio._connect() as connection:
+            return {
+                table: [
+                    tuple(row) for row in connection.execute(f"SELECT * FROM {table}").fetchall()
+                ]
+                for table in tables
+            }
+
+    before = snapshot()
+
+    def fail_during_import(message, _fraction):
+        if message == stage:
+            raise RuntimeError("Injected import failure")
+
+    with pytest.raises(RuntimeError, match="Injected import failure"):
+        apply_import(sample_csv, mode=mode, db_path=db, progress=fail_during_import)
+    assert snapshot() == before
+
+
 def test_import_backfills_month_end_portfolio_each_month(tmp_path: Path, sample_csv: str) -> None:
     import calendar
 

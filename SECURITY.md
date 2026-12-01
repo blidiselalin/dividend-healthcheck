@@ -4,7 +4,7 @@
 
 | Version | Supported |
 |---|---|
-| 0.1.x beta | Yes |
+| 0.1.x alpha | Yes |
 | Earlier versions | No |
 
 ## Private vulnerability reporting

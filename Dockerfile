@@ -1,5 +1,10 @@
 FROM python:3.12-slim-bookworm
 
+ARG DIVIDENDSCOPE_VERSION=0.1.0-alpha.1
+LABEL org.opencontainers.image.title="DividendScope" \
+      org.opencontainers.image.version="${DIVIDENDSCOPE_VERSION}" \
+      org.opencontainers.image.description="Dividend portfolio monitoring and research alpha"
+
 WORKDIR /app
 
 RUN apt-get update \
@@ -7,10 +12,12 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN python -m pip install --no-cache-dir --upgrade 'pip>=26.2' \
+    && python -m pip install --no-cache-dir -r requirements.txt
 
 COPY . .
 
+ENV DIVIDENDSCOPE_VERSION=${DIVIDENDSCOPE_VERSION}
 ENV DIVIDENDSCOPE_DATA_DIR=/data
 ENV DIVIDENDSCOPE_LOG_LEVEL=INFO
 ENV PYTHONUNBUFFERED=1
@@ -25,4 +32,4 @@ COPY scripts/docker-entrypoint.sh /docker-entrypoint.sh
 RUN chmod +x /docker-entrypoint.sh
 
 ENTRYPOINT ["/docker-entrypoint.sh"]
-CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--browser.gatherUsageStats=false", "--server.enableCORS=false", "--server.enableXsrfProtection=false"]
+CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0", "--server.headless=true", "--browser.gatherUsageStats=false"]

@@ -13,6 +13,7 @@ import os
 import sqlite3
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,9 @@ logger = logging.getLogger(__name__)
 
 _pool = None
 _schema_ready = False
+_portfolio_transaction: ContextVar[tuple[DbConnection, str] | None] = ContextVar(
+    "portfolio_transaction", default=None
+)
 # Set of user_ids for which the users row has already been ensured this process.
 # Avoids an INSERT ON CONFLICT round-trip on every open_portfolio_db() call.
 _ensured_user_rows: set[str] = set()
@@ -287,9 +291,16 @@ def open_portfolio_db(
     user_id: str | None = None,
 ) -> Iterator[DbConnection]:
     """Per-user portfolio tables."""
+    active = _portfolio_transaction.get()
     if use_cloud_sql():
-        ensure_schema()
         uid = user_id or portfolio_user_id()
+        if active is not None:
+            connection, scope = active
+            if not connection.is_postgres or scope != uid:
+                raise RuntimeError("Cannot switch portfolio user/backend inside a transaction.")
+            yield connection
+            return
+        ensure_schema()
         _ensure_user_row(uid)
         with get_connection() as conn:
             yield DbConnection(conn, is_postgres=True, user_id=uid)
@@ -306,6 +317,12 @@ def open_portfolio_db(
 
             db_path = DATA_DIR / "portfolio.db"
     path = Path(db_path)
+    if active is not None:
+        connection, scope = active
+        if connection.is_postgres or scope != str(path.resolve()):
+            raise RuntimeError("Cannot switch portfolio database inside a transaction.")
+        yield connection
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
     raw = sqlite3.connect(path)
     raw.row_factory = sqlite3.Row
@@ -315,6 +332,22 @@ def open_portfolio_db(
         wrapper.commit()
     finally:
         raw.close()
+
+
+@contextmanager
+def portfolio_transaction(db_path: Path) -> Iterator[None]:
+    """Commit related portfolio-store writes once, or roll back the entire operation."""
+    if _portfolio_transaction.get() is not None:
+        raise RuntimeError("Nested portfolio transactions are not supported.")
+    with open_portfolio_db(db_path) as connection:
+        scope = connection.user_id if connection.is_postgres else str(Path(db_path).resolve())
+        if not connection.is_postgres:
+            connection.execute("BEGIN")
+        token = _portfolio_transaction.set((connection, str(scope)))
+        try:
+            yield
+        finally:
+            _portfolio_transaction.reset(token)
 
 
 def migrate_portfolio_user_id(old_user_id: str, new_user_id: str) -> bool:

@@ -8,6 +8,7 @@ Assessment is computed from already-loaded library data (no external API calls).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date
 from html import escape
@@ -813,6 +814,7 @@ def render_portfolio_clear_dividend_risk(
     vector_docs: Mapping[str, Any] | None = None,
     stock_by_symbol: Mapping[str, Any] | None = None,
     yield_channels: Mapping[str, Any] | None = None,
+    compact: bool = False,
 ) -> PortfolioClearRiskView | None:
     """Home / Dividend Income portfolio Clear Dividend Risk summary."""
     from collections import Counter
@@ -871,27 +873,32 @@ def render_portfolio_clear_dividend_risk(
         "Quick view of which holdings need a closer look. "
         "Coverage and cuts drive risk; yield-channel zones add valuation context. "
         f"Research only · methodology {METHODOLOGY_VERSION}.",
-        portfolio_income_metric_items(portfolio),
+        portfolio_income_metric_items(portfolio)[1:3]
+        if compact
+        else portfolio_income_metric_items(portfolio),
     )
 
     watch_items = _watch_chip_items(view.table_rows)
-    render_html('<div class="ds-watch-panel">')
-    render_section_header(
-        "Holdings to watch",
-        "Monitor and High observed risk — click a holding to open evidence.",
-    )
-    render_html(
-        '<div class="ds-watch-legend">'
-        '<span><i class="ds-watch-dot ds-watch-dot-risky"></i> High</span>'
-        '<span><i class="ds-watch-dot ds-watch-dot-watch"></i> Monitor</span>'
-        '<span><i class="ds-watch-dot ds-watch-dot-healthy"></i> Lower risk stays off this list</span>'
-        "</div>"
-    )
-    if watch_items:
-        _render_watch_holding_buttons(watch_items, nav_tickers=nav_tickers)
-    else:
-        st.caption("Nothing on Monitor or High right now — coverage looks calm across holdings.")
-    render_html("</div>")
+    with st.expander("Holdings to watch", expanded=False) if compact else nullcontext():
+        render_html('<div class="ds-watch-panel">')
+        render_section_header(
+            "Holdings to watch",
+            "Monitor and High observed risk — click a holding to open evidence.",
+        )
+        render_html(
+            '<div class="ds-watch-legend">'
+            '<span><i class="ds-watch-dot ds-watch-dot-risky"></i> High</span>'
+            '<span><i class="ds-watch-dot ds-watch-dot-watch"></i> Monitor</span>'
+            '<span><i class="ds-watch-dot ds-watch-dot-healthy"></i> Lower risk stays off this list</span>'
+            "</div>"
+        )
+        if watch_items:
+            _render_watch_holding_buttons(watch_items, nav_tickers=nav_tickers)
+        else:
+            st.caption(
+                "Nothing on Monitor or High right now — coverage looks calm across holdings."
+            )
+        render_html("</div>")
 
     zone_counts = Counter(
         row.yield_channel_zone
@@ -911,7 +918,9 @@ def render_portfolio_clear_dividend_risk(
         render_disclaimer_banner(DISCLAIMER)
         return view
 
-    with st.expander("All holdings · income & evidence", expanded=bool(watch_items)):
+    with st.expander(
+        "All holdings · income & evidence", expanded=bool(watch_items) and not compact
+    ):
         st.caption("Select a row to open holding evidence. Sorted by risk severity.")
         frame = pd.DataFrame(portfolio_table_records(view.table_rows))
         selection = st.dataframe(

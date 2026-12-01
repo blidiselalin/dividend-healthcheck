@@ -206,7 +206,10 @@ def clear_portfolio_session_state() -> None:
     except Exception:
         return
 
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+
     keys = [
+        RESEARCH_SCREEN_RESULT_KEY,
         "portfolio_details_rows",
         "portfolio_details_time",
         "portfolio_analysis_ready",
@@ -292,28 +295,22 @@ def ensure_user_session() -> AppUser | None:
     user_dir = resolve_user_data_dir()
     db_path = user_dir / "portfolio.db"
     session_changed = st.session_state.get(_SESSION_USER_KEY) != user.id
+    from services.guest_playground import GUEST_TRANSFER_OPT_IN_KEY
 
     if is_test_user(user):
         if session_changed:
             logger.info("Test user session: %s", user.email)
+        st.session_state.pop(GUEST_TRANSFER_OPT_IN_KEY, None)
         ensure_demo_database(db_path)
         load_demo_ui_snapshot()
     else:
+        transfer_guest_holdings = bool(st.session_state.pop(GUEST_TRANSFER_OPT_IN_KEY, False))
         if holding_count(db_path) == 0:
             if session_changed or st.session_state.get("portfolio_details_rows"):
                 clear_portfolio_session_state()
             from services.portfolio_ui_cache import clear_session_cache
 
             clear_session_cache()
-            from services.guest_playground import migrate_guest_holdings_to_portfolio
-
-            migrated = migrate_guest_holdings_to_portfolio(db_path)
-            if migrated:
-                logger.info(
-                    "Migrated %d guest try-list holding(s) for %s",
-                    migrated,
-                    user.email,
-                )
         if (user.is_admin or is_admin_email(user.email)) and restore_owner_portfolio(
             user.id, user_dir
         ):
@@ -323,6 +320,16 @@ def ensure_user_session() -> AppUser | None:
                 holding_count(db_path),
             )
             clear_portfolio_session_state()
+        if transfer_guest_holdings and holding_count(db_path) == 0:
+            from services.guest_playground import migrate_guest_holdings_to_portfolio
+
+            migrated = migrate_guest_holdings_to_portfolio(db_path)
+            if migrated:
+                logger.info(
+                    "Transferred %d guest try-list holding(s) to %s after opt-in",
+                    migrated,
+                    user.email,
+                )
         # Legacy portfolio is not auto-copied on first login. Per-user portfolio data is stored in
         # PostgreSQL when DATABASE_URL is set.
 

@@ -25,6 +25,21 @@ QUARTERLY_THRESHOLD = 3.5
 SEMI_ANNUAL_THRESHOLD = 1.5
 
 
+def _unique_payment_records(records: Sequence[DividendRecord]) -> list[DividendRecord]:
+    """Drop duplicate market-history rows for the same ex/pay-date event."""
+    unique: dict[tuple[date, date], DividendRecord] = {}
+    for record in records:
+        pay_date = record.payment_date or (record.ex_date + timedelta(days=14))
+        key = (record.ex_date, pay_date)
+        existing = unique.get(key)
+        if existing is None or record.amount < existing.amount:
+            unique[key] = record
+    return sorted(
+        unique.values(),
+        key=lambda record: (record.ex_date, record.payment_date or record.ex_date),
+    )
+
+
 def _document_payment_frequency(document: StockDocument | None) -> int | None:
     if not document:
         return None
@@ -65,7 +80,7 @@ def detect_payment_frequency(dividend_history: Sequence[DividendRecord]) -> int:
 
     today = date.today()
     years_count: dict[int, int] = {}
-    for div in dividend_history:
+    for div in _unique_payment_records(dividend_history):
         year = div.ex_date.year
         years_count[year] = years_count.get(year, 0) + 1
 
@@ -97,7 +112,7 @@ def trailing_annual_dividend(
     if not records:
         return None
     freq = frequency or detect_payment_frequency(records)
-    ordered = sorted(records, key=lambda record: record.ex_date)
+    ordered = _unique_payment_records(records)
     if len(ordered) < freq:
         return None
     window = ordered[-freq:]
@@ -167,7 +182,7 @@ def _canonical_per_payment(
         )
         return round(annual / freq, 4)
 
-    ordered = sorted(records, key=lambda record: record.ex_date)
+    ordered = _unique_payment_records(records)
     recent = [float(record.amount) for record in ordered[-12:] if record.amount > 0]
     if recent:
         recent_sorted = sorted(recent)
@@ -252,7 +267,7 @@ def expected_payment_months(
     if not records:
         return set()
 
-    recent = sorted(records, key=lambda record: record.ex_date)[-max(freq * 3, 8) :]
+    recent = _unique_payment_records(records)[-max(freq * 3, 8) :]
     months = {_cash_date(record).month for record in recent}
     return months
 

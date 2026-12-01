@@ -125,7 +125,13 @@ def test_fill_missing_deposit_months_inserts_zero_rows(tmp_path: Path) -> None:
     assert feb.portfolio_eur == 0.0
 
 
-def test_import_fills_calendar_gaps_after_replace(tmp_path: Path, sample_csv: str) -> None:
+def test_import_fills_calendar_gaps_after_replace(
+    tmp_path: Path, sample_csv: str, monkeypatch
+) -> None:
+    monkeypatch.setattr(
+        "services.portfolio_monthly_valuation._fetch_remote_price_series",
+        lambda *_args, **_kwargs: ([], "none"),
+    )
     db = tmp_path / "portfolio.db"
     result = apply_import(sample_csv, mode=ImportMode.REPLACE, db_path=db)
     assert result.months_filled >= 0

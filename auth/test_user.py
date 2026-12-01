@@ -1,7 +1,7 @@
 """
-Demo / test user for validating home page, examples, and empty states.
+Demo / test user for local UI validation. It is disabled by default.
 
-Enable in `.streamlit/secrets.toml`:
+Opt in locally in `.streamlit/secrets.toml`:
 
     test_user_enabled = true
     test_user_email = "test@dividendscope.local"
@@ -28,19 +28,17 @@ def test_user_enabled() -> bool:
         return False
     if flag in ("1", "true", "yes"):
         return True
-    return bool(section.get("test_user_enabled", True))
+    return bool(section.get("test_user_enabled", False))
 
 
 def test_user_email() -> str:
     section = _auth_section()
-    return (
-        (
-            str(section.get("test_user_email") or os.environ.get("DIVIDENDSCOPE_TEST_USER_EMAIL"))
-            or DEFAULT_TEST_EMAIL
-        )
-        .strip()
-        .lower()
-    )
+    email = str(
+        section.get("test_user_email")
+        or os.environ.get("DIVIDENDSCOPE_TEST_USER_EMAIL")
+        or DEFAULT_TEST_EMAIL
+    ).strip()
+    return email.lower() or DEFAULT_TEST_EMAIL
 
 
 def is_test_user_email(email: str) -> bool:

@@ -61,7 +61,7 @@ def test_sync_uses_library_only_by_default(tmp_path: Path) -> None:
     assert load_docs.call_args.kwargs.get("fetch_remote") is False
 
 
-def test_sync_records_paid_dividends_and_updates_holding(tmp_path: Path) -> None:
+def test_sync_records_estimated_history_without_counting_it_as_received(tmp_path: Path) -> None:
     db = tmp_path / "portfolio.db"
     portfolio = PortfolioStore(db_path=db, seed=False)
     journal = PurchaseJournalStore(db_path=db, seed=False)
@@ -81,7 +81,17 @@ def test_sync_records_paid_dividends_and_updates_holding(tmp_path: Path) -> None
     assert stats.receipts_added == 2
     holding = portfolio.get_holding("KO")
     assert holding is not None
-    assert holding.dividends_paid == pytest.approx(9.80, rel=0.01)
+    assert holding.dividends_paid == 0.0
+    from data_ingestion.dividend_receipt_store import DividendReceiptStore
+
+    receipts = DividendReceiptStore(db_path=db)
+    assert receipts.total_for_symbol("KO", posted_cash_only=True) == 0.0
+    computed_by_month = receipts.monthly_gross_totals(computed_only=True)
+    stored_estimates = receipts.list_for_symbol("KO")
+    assert set(computed_by_month) == {(2024, 4), (2024, 7)}
+    assert sum(computed_by_month.values()) == pytest.approx(
+        sum(receipt.gross_usd for receipt in stored_estimates)
+    )
 
 
 def test_sync_respects_purchase_journal_shares(tmp_path: Path) -> None:
@@ -100,7 +110,7 @@ def test_sync_respects_purchase_journal_shares(tmp_path: Path) -> None:
     assert stats.receipts_added == 1
     holding = portfolio.get_holding("KO")
     assert holding is not None
-    assert holding.dividends_paid == pytest.approx(4.62, rel=0.01)
+    assert holding.dividends_paid == 0.0
 
 
 def test_drop_holding_keeps_dividend_receipts(tmp_path: Path) -> None:

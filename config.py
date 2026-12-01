@@ -64,6 +64,9 @@ def _resolve_data_dir() -> Path:
     return Path.home() / ".dividendscope" / "data"
 
 
+# Release version is supplied by the image build and can be overridden for local builds.
+APP_VERSION: Final[str] = os.environ.get("DIVIDENDSCOPE_VERSION", "0.1.0-alpha.1").strip()
+
 # Uses ~/.dividendscope/data by default, can be overridden with env vars.
 DATA_DIR: Final[Path] = _resolve_data_dir()
 

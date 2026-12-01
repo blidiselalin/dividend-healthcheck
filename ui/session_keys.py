@@ -1,5 +1,7 @@
 """Shared Streamlit session state keys to avoid circular imports."""
 
+RESEARCH_SCREEN_RESULT_KEY = "research_screen_rows"
+
 # Admin console
 ADMIN_VIEW_KEY = "admin_console_active"
 

@@ -1,8 +1,8 @@
-# 👑 DividendScope
+# DividendScope
 
-**Intelligent dividend analytics and portfolio tracking for income investors.**
+Dividend analytics and portfolio tracking for income investors. Built with Streamlit and PostgreSQL, with a public sample demo and invite-only access to real portfolios.
 
-Research Dividend Kings and Aristocrats, track your holdings, monitor dividend income, and deploy to the cloud — all in one self-hosted Streamlit app backed by PostgreSQL.
+**Alpha candidate:** `v0.1.0-alpha.1` (draft, not published). The public alpha badge, app footer, and container image metadata expose the version. Educational research; market data may be delayed or incomplete. This is not personalized financial advice or a trading service. See [alpha scope and release gates](docs/releases/ALPHA_SCOPE.md).
 
 ### Public Alpha
 
@@ -124,18 +124,11 @@ Browser rerun
   → UI reads st.session_state only       # no full portfolio rebuild on tab navigation
 ```
 
-| Layer | Module | Role |
-|---|---|---|
-| **Session sync** | `services/portfolio_session.py` | Detect portfolio DB changes via `utils/portfolio_db.compute_portfolio_db_fingerprint()`; schedule background refresh |
-| **Disk cache** | `services/portfolio_ui_cache.py` | Per-user `portfolio_ui_session.json` (rows, preload, risk summary, fingerprint) for instant startup |
-| **Job queue** | `services/deferred_startup.py` | Schedule warm load, live reload, yield preload, dividend sync |
-| **Job registry** | `services/background_jobs.py` | Thread-safe workers; results applied on the main Streamlit thread |
-| **UI triggers** | `services/portfolio_refresh.py` | `schedule_portfolio_reload()` for sidebar/manage/section refresh; `reload_portfolio_after_data_import()` after IBKR apply; `reload_portfolio_session()` for tests/scripts only |
-| **Progress** | `ui/sidebar_progress_panel.py` | Polls every 2s while jobs run; 30s fragment syncs UI after backend price refresh |
+The **one-page-first UX is partially implemented**: Home prioritizes summary → health → holdings, with detailed allocation/risk evidence and research/guidance controls expandable. Inline full stock analysis on Home, a fully enriched/filterable Home table, additional YTD/total-return/growth headline metrics, complete chart consolidation, and Dashboard / Research / Manage navigation remain future increments. Existing detail and workspace views remain available.
 
-After the in-process **price refresh scheduler** updates library quotes (default every 30 minutes when `DATABASE_URL` is set), `schedule_scheduled_price_ui_sync_if_needed()` rebuilds the portfolio session from the library — even when optional auto-background tasks are off.
+There is no automatic trading, buy-quantity calculation, rebalancing engine, tax optimization, live broker-account synchronization, payment system, or public portfolio-sharing feature. Sector Exposure currently provides a service response and Streamlit UI, not a public REST endpoint.
 
-**Background job kinds** (see `services/deferred_startup.py`):
+## Quick start with Docker
 
 | Job | When | What it does |
 |---|---|---|
@@ -192,7 +185,7 @@ docker compose up -d --build
 docker compose ps
 ```
 
-`.env` is optional on your own machine. If it is missing, Compose uses user `dividendscope`, password `dividendscope`, and database `dividendscope`. Copy `.env.example` to `.env` and change `POSTGRES_PASSWORD` before a shared or cloud deploy.
+For hosted use, copy `.env.example` to `.env` and set a unique `POSTGRES_PASSWORD`. Local no-signup mode can use the development password.
 
 Wait until `dividendscope-postgres` is healthy. The app container then applies migrations and starts. Open **http://localhost:8501**. Compose publishes that port on `127.0.0.1` only, so it is reachable from this computer, not from other machines on the network.
 
@@ -201,14 +194,17 @@ Docker Compose requires Google sign-in by default. For the local single-user wor
 Load the shared market library once (this takes a while):
 
 ```bash
-docker compose exec dividendscope python ingest_data.py --ensure-sp500 --enrich-existing
+docker compose ps
+docker compose logs -f dividendscope
+# Rebuild after source changes:
+docker compose up -d --build dividendscope
+# Stop while preserving data:
+docker compose down
 ```
 
 Optional full history sync:
 
-```bash
-docker compose exec dividendscope python ingest_data.py --sync-history-tables
-```
+Set `DIVIDENDSCOPE_VERSION` in `.env` before rebuilding a later candidate; the value appears in the public alpha badge, app footer, and container image metadata.
 
 Stop the app with `docker compose stop`. Start it again with `docker compose start`. Do not run `docker compose down -v`. The `-v` flag deletes the `dividendscope-persistent-data` volume, including the Postgres data.
 
@@ -245,7 +241,7 @@ docker run --rm --network none --entrypoint python \
 
 ## Load the app locally without Docker
 
-Use this when you are editing code. CI and a full `pip install -r requirements.txt` expect **Python 3.11 or 3.12**. Python 3.15 cannot install `chromadb`, which `requirements.txt` still lists for the no-database fallback.
+Use this when you are editing code. CI expects **Python 3.11 or 3.12**. Install Chroma separately if you need to import a legacy Chroma library.
 
 ```bash
 git clone https://github.com/blidiselalin/dividend-healthcheck.git
@@ -372,11 +368,11 @@ Optional later: **Purchase**, **Import IBKR**, and **Monthly evolution** tabs un
 - **Next step** caption under **Portfolio** in the sidebar
 - **Assistant** — ask *getting started*, *reload live data*, *yield channels*, or a ticker symbol
 
----
+With OAuth configured, access is invite-only by default: an empty allowlist admits only approved access requests. Existing administrators approve requests in the account/admin interface. Set the administrator email explicitly before inviting users.
 
-## Portfolio Management
+`DIVIDENDSCOPE_AUTH_DISABLE=1` is an explicit **local-only** bypass. Never enable it on a public deployment. PostgreSQL requires login even when OAuth credentials are absent or `require_login=false` is left in local settings. The local test-user workspace is disabled by default and must be explicitly enabled for UI checks. For a controlled real-user deployment, keep it disabled and use the session-only public demo instead.
 
-Once logged in, every user gets an isolated portfolio scoped to their account.
+Restart the app after changing secrets or environment variables:
 
 ### Home & holdings overview
 
@@ -479,117 +475,79 @@ Enrichment runs through `data_ingestion/stock_enricher.py` in priority order:
 
 Providers only fill **missing** fields; existing data is never overwritten.
 
-> SEC requests require a `User-Agent` header (SEC policy). The default is built in. Override for production:
-> ```bash
-> export SEC_EDGAR_USER_AGENT="DividendScope/1.0 (you@yourdomain.com)"
-> ```
+### Load public market data
 
-### Ingestion commands
+Market-data ingestion is separate from importing your private holdings. Run an initial shared-library load when needed:
 
 ```bash
-# Populate S&P 500 universe (first run)
-python ingest_data.py --ensure-sp500
-
-# Enrich all stocks with live fundamentals (recommended after populate)
-python ingest_data.py --enrich-existing
-
-# Backfill price and dividend history
-python ingest_data.py --backfill-history --backfill-limit 120
-
-# Sync JSONB history into normalized tables (repeat until output shows synced=0)
-python ingest_data.py --sync-history-tables
-
-# Enrich specific symbols only
-python ingest_data.py --enrich-existing --symbols KO,JNJ,PG
-
-# Add individual symbols to the library
-python ingest_data.py --add-symbols MSFT,AAPL
-
-# Refresh prices for all symbols in the library
-python ingest_data.py --refresh-prices
-
-# Trigger a single hourly-update cycle (prices + thin-row backfill)
-python ingest_data.py --hourly-update
-
-# Sync portfolio holdings data into the market library
-python ingest_data.py --sync-portfolio
-
-# Database utilities
-python ingest_data.py --stats                    # Show document counts
-python ingest_data.py --list-kings               # List all Dividend Kings in library
-python ingest_data.py --search "high yield tech" # Semantic search
-python ingest_data.py --export backup.json       # Export library to JSON
-python ingest_data.py --import backup.json       # Restore from JSON
-python ingest_data.py --export-snapshot          # Export snapshot for offline use
+docker compose exec dividendscope python ingest_data.py --ensure-sp500 --enrich-existing
+# Optional historical-table synchronization:
+docker compose exec dividendscope python ingest_data.py --sync-history-tables
 ```
 
-### Download commands (raw data files)
+Use `python ingest_data.py --help` for supported maintenance flags. Set `SEC_EDGAR_USER_AGENT` to an identifying application/contact string before SEC requests. Public data sources do not require a paid market-data API key, but availability, completeness, and rate limits vary.
+
+## Using the portfolio
+
+1. Sign in with an approved account.
+2. Use **Manage portfolio** in the sidebar to add holdings or preview/apply a supported IBKR Activity Statement. Anonymous visitors can load only the packaged fictitious sample. If you sign in from the demo, a default-unchecked option can transfer ticker, shares, and cost basis to an empty account portfolio; it never copies estimates or sample received-cash examples.
+3. Use **Background tasks → Load portfolio** if existing holdings are not yet in session. **Reload live data** requests a background price/analysis refresh.
+4. Read Home for value, income, allocation, risk, data-quality notices, and positions. Select a position for the existing full detail view.
+5. Open **Workspace tools and research** for Holdings, Dividend income, Dividend growth, Growth screen, Purchase journal, Deposits & benchmarks, or the S&P research picker. Guidance is under **Getting started and examples**.
+
+Optional automatic enrichment tasks are off by default. The price scheduler is separate: when PostgreSQL is configured it runs by default, normally every 30 minutes, and schedules a UI-cache refresh after library updates. Manual controls remain available. A stale/missing-data notice is not a promise that enrichment has already succeeded.
+
+Dividend history identifies posted receipt cash, market-history estimates, and older stored totals whose source was not retained. Monthly received cash uses posted, non-excluded receipt rows; past market-history payment dates remain estimates and do not count as received cash. Estimates use payment amounts and shares held on each ex-date. Estimated net applies the displayed withholding assumption and is not a tax calculation. Coverage can still be incomplete when receipt imports or market history are incomplete. Broker statement imports do not connect to an IBKR account or execute orders.
+
+### Sector Exposure
+
+Exposure uses current portfolio market values and the shared 11-sector taxonomy. Incomplete valuations withhold percentages and produce a warning. Without targets, the UI shows actual percentages, missing sectors and lowest exposure; it does not call a positive allocation mathematically underweight.
+
+Optional targets live in existing user settings and must total 100%. Candidate cards consume the current Growth screen result; they do not launch a second ranking model. Missing/underweight sectors show Add to existing holding, Review new position, or Wait. No candidate is forced when quality, valuation, evidence, or concentration checks fail. Allocation details and review candidates are expandable on Home.
+
+### Optional model configuration for Growth screen
+
+Core portfolio analytics and the public demo do not require a language model. **Growth screen does.** Choose one server-side configuration in `.env`:
 
 ```bash
-# Download Dividend Kings + Aristocrats data
-python download_data.py
+# Local OpenAI-compatible chat server (highest priority):
+DIVIDENDSCOPE_LOCAL_LLM_URL=http://host.docker.internal:11434/v1
+DIVIDENDSCOPE_LOCAL_LLM_MODEL=your-installed-model
+# DIVIDENDSCOPE_LOCAL_LLM_API_KEY=your-local-server-key
 
-# Download specific symbols
-python download_data.py --symbols KO JNJ PG
+# Or a cloud OpenAI-compatible provider; all three are required:
+# DIVIDENDSCOPE_LLM_API_URL=https://your-provider.example/v1
+# DIVIDENDSCOPE_LLM_API_KEY=your-provider-key
+# DIVIDENDSCOPE_LLM_MODEL=your-supported-model
 
-# Skip price history (faster)
-python download_data.py --no-prices --no-history
-
-# Download then ingest in one step
-python download_data.py --run-ingestion
+# Or Hugging Face routing, without a generic cloud URL:
+# HF_TOKEN=your-hugging-face-token
+# DIVIDENDSCOPE_LLM_MODEL=your-supported-chat-model
 ```
 
----
+Use `127.0.0.1` for a local server when running the Python app directly. In Docker, localhost refers to the container; `host.docker.internal` is a Docker Desktop host address. Linux deployments need an explicitly reachable host/service address. The server must support chat completions and the structured JSON response parameters used by the app; a free model is not guaranteed to support them or remain available.
 
-## Scoring Framework
+The Growth Screen is a shortlist from the **loaded market library**, not a scan of every U.S. stock. It admits recent (within seven days) USD dividend-payer snapshots on supported U.S. exchanges, with market cap of at least $2B and price of at least $5; funds, preferred shares, and acquisition companies are excluded. Existing holdings are prioritized, then candidates with higher stored five-year dividend CAGR and longer growth streak. Each run reviews up to 40 stocks (10 by default), one ticker per request.
 
-Each stock receives a composite 0–100 score based on dividend quality factors.
+Each run also captures the full S&P 500 ticker set from a fresh Wikipedia read or a complete cache no older than 30 days. PostgreSQL keeps each dated snapshot; the Growth Screen shows the latest 20 snapshots and provides a full-list CSV download. Without PostgreSQL, only the active session's snapshot is retained. If neither live data nor a recent complete cache is available, screening can continue, but the page says that no complete snapshot was saved. The full universe list is separate from the model-scored shortlist.
 
-| Factor | Weight | Description |
-|---|---|---|
-| Dividend Streak | 20% | Consecutive years of increases (50+ = max) |
-| Dividend Safety | 15% | Payout ratio and coverage ratio |
-| Dividend Yield | 15% | Current yield (2.5–4.5% is the optimal range) |
-| Dividend Growth | 15% | 5-year CAGR of dividend increases |
-| Valuation | 10% | P/E ratio and price vs. 52-week high |
-| Financial Strength | 10% | Debt/Equity, current ratio |
-| Profitability | 10% | ROE, profit margins |
-| Size / Stability | 5% | Market cap (larger = more stable) |
+A shared background job fills missing market-library documents and checks price history for every captured constituent. It requires at least 252 distinct price dates and, for current dividend payers, at least four dividend records. Job status and any uncovered tickers stay with the snapshot. Completed membership sets reuse their coverage result; partial results can be retried after a day. This check uses the existing market providers and does not certify live quote accuracy.
 
-### Selection workflow (high level)
+The model receives a compact public-company packet, not account identity, holdings quantities, or cost basis. It returns a structured assessment; Python validates supplied values and labels, calculates score sums and ranks the reviewed names, and preserves the **55-column CSV**.
 
-Use this order to keep dividend decisions consistent:
+The UI and CSV expose one of five model-generated labels: **Strong candidate**, **Good candidate**, **Watchlist only**, **Opportunistic buy only**, or **Avoid for now**, alongside a reason and key risks. Treat these as screening judgments to review, not personalized recommendations or buy instructions. Validation enforces allowed labels, score ranges, and arithmetic; it cannot establish that a model's judgment is correct.
 
-1. **Income quality first** — check yield, payout ratio, and dividend safety together.
-2. **Durability second** — verify streak length and 5Y dividend growth.
-3. **Valuation third** — review P/E and distance from 52-week high.
-4. **Balance check** — use score composition to confirm strength is not coming from a single category.
+The current packet has no forward estimates or portfolio allocation, so next-period-upside and sector-diversification scores are fixed at zero; the current total is therefore capped at 85. The prompt distinguishes one-year YoY growth from five-year CAGR and treats the stored five-year total-return annualization as unverified. It adapts the advanced screener brief to this evidence: sub-1% yield is allowed, one-year growth is only directional evidence, and the snapshot cannot support a verified latest-price or fair-value-range claim. Equal totals are ordered by dividend-quality score, valuation score, then ticker.
 
-### Recommendations
+The prompt prioritizes company quality over diversification and does not ask the model to fill a sector gap. Sector Exposure keeps holdings and targets local, calculates value-weighted allocation, and filters the Growth Screen's validated results; it does not send position data to the research model.
 
-> **Educational research categories only.** Labels such as **STRONG BUY**, **BUY**, **ACCUMULATE**, **HOLD**, and **AVOID** are generic score bands for research presentation. They are **not** personalized investment recommendations and do not instruct any user to buy, sell, or hold a security. See [TERMS.md](TERMS.md).
+An output can contain fewer stocks than requested when the library lacks eligible recent evidence, the model returns no assessable review, or the provider rejects or rate-limits requests. Authentication/rate-limit failures stop further calls; a failed run retains the last completed result. The CSV's source-confidence field is generated in Python and capped at Medium for recent snapshots; it does not mean primary filings or reporting periods were verified. A generic provider key without its URL is not routed to Hugging Face, and an HF token is not substituted for another provider's credentials.
 
-| Score | Label |
-|---|---|
-| 80–100 | **STRONG BUY** |
-| 65–79 | **BUY** |
-| 50–64 | **ACCUMULATE** |
-| 35–49 | **HOLD** |
-| <35 | **AVOID** |
+Model requests contain public company data, not portfolio share quantities, cost basis, or account identity. The optional HF assistant sends typed chat messages/history instead; avoid entering private broker or account information. See [Privacy](PRIVACY.md) for external-processing disclosures. Provider billing, token limits, and retention are the operator's responsibility; no free-tier or price guarantee is made.
 
-### Dividend Yield Channels
+The assistant uses Hugging Face's [current chat-completion router](https://huggingface.co/docs/inference-providers/en/tasks/chat-completion). `DIVIDENDSCOPE_CHATBOT_MODEL` selects its chat model independently of `DIVIDENDSCOPE_LLM_MODEL` for screening. Update any old BlenderBot/conversational-model setting to a model supported by your inference provider.
 
-Based on Geraldine Weiss's methodology: yield is the most honest valuation signal for dividend stocks.
-
-> Yield-channel zones (for example “Strong Buy” / “Avoid”) are informational research signals, not personalized advice.
-
-| Zone | Yield percentile | Signal |
-|---|---|---|
-| 💎 Deep Value | 90th+ | Strong Buy |
-| 🟢 Value | 75th–90th | Buy |
-| 🟡 Fair Value | 25th–75th | Hold / DCA |
-| 🟠 Caution | 10th–25th | Wait |
-| 🔴 Expensive | <10th | Avoid / Trim |
+## Architecture and maintenance
 
 ### Dividend Tiers
 
@@ -752,20 +710,22 @@ dividend-healthcheck/
     └── integration/                # Live-Postgres integration tests (CI only)
 ```
 
-**Persistent data** (Docker volume `dividendscope-persistent-data → /data`, never committed):
+| Concern | Canonical implementation |
+|---|---|
+| User-scoped portfolio stores | `services.portfolio_context.create_portfolio_context()` |
+| Shared market library | `services.shared_market_db`, PostgreSQL JSONB/history tables |
+| S&P 500 membership history | `migrations/017_sp500_constituent_snapshots.sql`, `db.postgres_market_history_store` |
+| IBKR parsing/import | `services.ibkr_activity_parser`, `services.portfolio_broker_import_service` |
+| Session/background refresh | `services.portfolio_session`, `services.portfolio_refresh`, `services.deferred_startup` |
+| Risk and allocation | `services.clear_dividend_risk`, `services.sector_exposure` |
+| Model review contract | `services.research_screen`, `services/research_screen_prompt.txt` |
+| Sector preference migration | `migrations/016_user_sector_targets.sql` |
 
-```
-/data/
-├── postgres/     PostgreSQL cluster (all user and market data)
-├── users/        legacy SQLite import source (one-time migration only)
-└── vectordb/     legacy Chroma import source (one-time migration only)
-```
+With `DATABASE_URL` set, production portfolio and market stores use PostgreSQL; they do not write runtime Chroma or portfolio SQLite stores. Local development without that variable uses fallback storage. Per-user derived UI-cache files are separate from the authoritative database. Legacy SQLite/Chroma data is import-only in production.
 
----
+ChromaDB is excluded from the default dependencies after the dependency audit for the previous beta draft found advisories without a reported fixed version. PostgreSQL and the local JSON fallback remain supported. Existing Chroma-only archives require a separately assessed, isolated migration environment; do not install or serve a Chroma API as part of the alpha runtime.
 
-## Configuration Reference
-
-### Environment variables (`.env`)
+Use the shared portfolio context, batch-loaded market data and existing financial services. UI edits schedule background reloads; the supported IBKR post-import reload remains a deliberate exception. Read [AGENTS.md](AGENTS.md) before contributing.
 
 ```bash
 # Required in production — change before first deploy
@@ -816,20 +776,24 @@ DIVIDENDSCOPE_ALLOWED_EMAILS=            # Comma-separated email allow-list (emp
 DIVIDENDSCOPE_LOG_LEVEL=INFO             # Log level (DEBUG / INFO / WARNING / ERROR)
 ```
 
-Copy `.env.example` to `.env` to get started.
+## Local development and validation
 
-### Scoring and stock universe (`config.py`)
+Python 3.11/3.12 are covered by the CI matrix. Docker uses Python 3.12.
 
-```python
-DIVIDEND_KINGS = ["KO", "JNJ", "PG", ...]    # 50+ year streak stocks
-DIVIDEND_ARISTOCRATS = ["ABBV", "ADM", ...]   # 25+ year streak stocks
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+streamlit run app.py
 
-RECOMMENDATION_THRESHOLDS = {
-    "strong_buy": 80, "buy": 65, "accumulate": 50, "hold": 35,
-}
+# Required local checks:
+pre-commit run --all-files
+pytest -m "not integration" -q
 
-API_DELAY_SECONDS = 0.2      # Increase if hitting rate limits
-DEFAULT_STALENESS_DAYS = 7   # Days before re-fetching from API
+# PostgreSQL integration tests: use an isolated, disposable test database.
+# Set DATABASE_URL to that test database only, then:
+python -m db --migrate
+pytest -m integration -q
 ```
 
 ---
@@ -840,53 +804,41 @@ Production is a **Compute Engine VM** running the same Docker Compose stack as t
 
 The step-by-step VM, DNS, firewall, and OAuth walkthrough is **[DEPLOY-GCP.md](DEPLOY-GCP.md)**. The short version:
 
-### Recommended VM instances
-
-| Use case | Machine type | vCPU | RAM | Approx. cost / month |
-|---|---|---|---|---|
-| Personal / trial | **e2-micro** | 2 (shared) | 1 GB | ~$7 ¹ |
-| **Recommended** | **e2-small** | 2 (shared) | 2 GB | ~$14 |
-| Small team (3–10 users) | **e2-medium** | 2 (shared) | 4 GB | ~$27 |
-| Larger team / heavy ingestion | **e2-standard-2** | 2 | 8 GB | ~$49 |
-
-> ¹ e2-micro is free-tier eligible (1 per account, `us-*` regions). It may be slow during initial ingestion. Upgrade to e2-small if the app feels sluggish.
->
-> All estimates are for `us-central1`, sustained-use discounts applied. Add ~$2–4/month for a 30 GB boot disk. Costs are covered by the GCP $300 free trial (90 days).
-
-**Disk:** 30 GB Balanced persistent disk is sufficient for most deployments. Use 50 GB if you plan to ingest full S&P 500 history.
-
-### Deploy (quick path)
-
-```bash
-# 1) Bootstrap Docker on Ubuntu 22.04
-curl -fsSL https://raw.githubusercontent.com/blidiselalin/dividend-healthcheck/main/deploy/gcp/vm-bootstrap.sh | bash
-# then log out and back in so docker group membership applies
-
-# 2) Clone and configure
-git clone https://github.com/blidiselalin/dividend-healthcheck.git
-cd dividend-healthcheck
-cp .env.example .env
-# edit POSTGRES_PASSWORD in .env
-
-# 3) Start app + run migrations + ingest data
-./scripts/update_cloud_docker.sh --ingest
-
-# 4) Enable HTTPS (domain must point to VM IP)
-sudo ./deploy/gcp/setup-https-caddy.sh
-```
-
-### Update an existing deployment
-
-```bash
-cd ~/dividend-healthcheck
-./scripts/update_cloud_docker.sh
-```
-
-For a full deployment walkthrough including DNS, static IP, OAuth redirect URIs, and Caddy configuration, see **[DEPLOY-GCP.md](DEPLOY-GCP.md)**.
-
----
+Optional dependency audit in an isolated environment: install/run `pip-audit` against the dependencies used by your deployment. CI currently runs unit tests, live-PostgreSQL integration tests, and pre-commit checks; it does not prove that an operator completed every release gate.
 
 ## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| App fails before startup | Inspect container logs and resolve migration/database errors before retrying |
+| Real login unavailable | Configure real Google values in the runtime secrets file, the exact redirect URI, and the invite/admin lists |
+| Upload/login fails behind a proxy | Check public hostname, HTTPS, origin configuration, and cookies; keep browser protections enabled |
+| Empty holdings despite stored data | Use Background tasks to load the portfolio, then inspect missing/stale library evidence |
+| Only one/few screening results | Check scope, eligible candidate count, library freshness, model compatibility and per-ticker failures |
+| Model 401/403/429 | Verify the matching provider URL, key, model and provider limits; do not swap credentials across services |
+| Sector gaps have no candidates | Run the existing screener; Wait is the expected result when no valid candidate is available |
+
+## Current verification snapshot
+
+The latest local validation ran on 20 November 2026 against this uncommitted checkout. It does not certify a hosted alpha deployment.
+
+| Check | Result |
+|---|---|
+| Non-integration suite | 1,022 passed, 9 skipped, and 18 integration tests deselected on Python 3.12 |
+| Growth Screen contract | 67 tests passed for the saved prompt, supplied evidence, validation, and ranking |
+| Pre-commit | ruff, ruff-format, mypy, and vulture passed across all files |
+| PostgreSQL integration | Disposable PostgreSQL 16 migrations succeeded; 13 passed and 5 populated-library accuracy checks skipped on Python 3.12. Container and temporary data were removed. |
+| Image startup | Unique local alpha image built; embedded/runtime version matched `0.1.0-alpha.1`; entrypoint migrations and Streamlit health passed against disposable PostgreSQL. Secrets were excluded; all temporary image/container/network artifacts were removed. |
+| Startup configuration | Docker Compose parsed. Database password now fails closed; test-user demo is opt-in; SEC requests stay disabled until a contact User-Agent is configured. |
+| Live provider behavior | No live S&P fetch, 500-ticker history backfill, model response, or Yahoo/broker month reconciliation was exercised |
+| Hosted readiness | OAuth/proxy/browser, populated-library data accuracy, and backup/restore remain unverified |
+| Diff hygiene | `git diff --check` passed after the alpha documentation updates |
+
+The nine non-integration skips are optional or obsolete cases. Five PostgreSQL data-accuracy skips in the earlier integration run require a populated, dated market library. The current worktree is detached and contains uncommitted changes; build and tag alpha only from a reviewed, clean commit.
+
+## Release gates and project documents
+
+**Alpha assessment: not ready for hosted release.** Resolve owner/contact/legal placeholders, complete provider-disclosure review, exercise Google invite/login and browser/proxy flows, verify backup restoration and populated-library calculations, and build from a clean reviewed commit. The one-page Home redesign remains deferred; see [alpha scope and gates](docs/releases/ALPHA_SCOPE.md) and the [implementation evidence ledger](docs/implementation-roadmap.md).
 
 | Issue | Fix |
 |---|---|

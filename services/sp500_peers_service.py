@@ -344,3 +344,77 @@ def find_sector_peers(
         reverse=True,
     )
     return candidates[:max_peers]
+
+
+def ensure_sp500_market_history(
+    symbols: list[str],
+    *,
+    progress_callback: Callable[[float, str], None] | None = None,
+) -> dict[str, Any]:
+    """Ensure snapshot members have price history and payers have dividend history."""
+    from config import MIN_YIELD_DIVIDEND_PAYMENTS, MIN_YIELD_PRICE_POINTS
+    from services.stock_history_backfill import backfill_thin_history
+    from utils.yfinance_history import library_prices_trustworthy
+
+    symbols = sorted({str(symbol).strip().upper() for symbol in symbols if symbol})
+    ingest_progress: Callable[[str, int, int], None] | None = None
+    backfill_progress: Callable[[float, str], None] | None = None
+    if progress_callback:
+
+        def report_ingest_progress(message: str, current: int, total: int) -> None:
+            progress_callback(0.15 * current / total if total else 0.05, message)
+
+        def report_backfill_progress(value: float, message: str) -> None:
+            progress_callback(0.15 + 0.8 * value, message)
+
+        ingest_progress = report_ingest_progress
+        backfill_progress = report_backfill_progress
+    ingest = ensure_sp500_in_vectordb(
+        symbols=symbols,
+        request_delay=0.35,
+        progress_callback=ingest_progress,
+    )
+    store = _store()
+    if store is None:
+        return {"requested": len(symbols), "ingest": ingest, "uncovered": symbols}
+
+    documents = store.get_by_symbols(symbols)
+
+    def needs_history(symbol: str) -> bool:
+        document = documents.get(symbol)
+        if document is None or not library_prices_trustworthy(
+            document, min_unique=MIN_YIELD_PRICE_POINTS
+        ):
+            return True
+        dividend_evidence = any(
+            float(getattr(document, field, 0) or 0) > 0
+            for field in ("dividend_yield", "annual_dividend")
+        )
+        return (
+            dividend_evidence
+            and len(getattr(document, "dividend_history", []) or []) < MIN_YIELD_DIVIDEND_PAYMENTS
+        )
+
+    needed = [symbol for symbol in symbols if needs_history(symbol)]
+    backfill: dict[str, Any] = {"processed": 0, "enriched": 0, "errors": 0}
+    if needed:
+        backfill = backfill_thin_history(
+            limit=len(needed),
+            symbols=needed,
+            request_delay=0.35,
+            prioritize_portfolio=False,
+            progress_callback=backfill_progress,
+        )
+
+    documents = store.get_by_symbols(symbols)
+    uncovered = [symbol for symbol in symbols if needs_history(symbol)]
+    if progress_callback:
+        progress_callback(1.0, f"History checked for {len(symbols)} S&P 500 tickers")
+    return {
+        "requested": len(symbols),
+        "documents_present": len(documents),
+        "price_history_ready": len(symbols) - len(uncovered),
+        "uncovered": uncovered,
+        "ingest": ingest,
+        "backfill": backfill,
+    }

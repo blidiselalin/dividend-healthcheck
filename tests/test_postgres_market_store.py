@@ -10,6 +10,34 @@ import pytest
 from data_ingestion.models import StockDocument
 
 
+@pytest.mark.parametrize("payload", [{"symbol": "KO"}, {"name": None}, {"name": ""}, {}])
+def test_batch_read_accepts_sparse_portfolio_metadata(payload) -> None:
+    from db.postgres_market_store import PostgresMarketStore
+
+    row = {"symbol": "KO", "document": payload, "sector": "Consumer Staples"}
+    mock_conn = MagicMock()
+    mock_conn.execute.return_value.fetchall.return_value = [row]
+    mock_cm = MagicMock()
+    mock_cm.__enter__.return_value = mock_conn
+    mock_cm.__exit__.return_value = False
+    before = dict(payload)
+    with (
+        patch("db.connection.ensure_schema"),
+        patch("db.connection.get_connection", return_value=mock_cm),
+        patch(
+            "db.postgres_market_history_store.PostgresMarketHistoryStore.attach_history_to_document",
+            side_effect=lambda doc, **_kwargs: doc,
+        ),
+    ):
+        documents = PostgresMarketStore().get_by_symbols(["KO"])
+    assert documents["KO"].symbol == "KO"
+    assert documents["KO"].name == "KO"
+    assert documents["KO"].sector == "Consumer Staples"
+    assert documents["KO"].current_price is None
+    assert documents["KO"].annual_dividend is None
+    assert payload == before
+
+
 def test_patch_portfolio_metadata_merges_without_history() -> None:
     mock_conn = MagicMock()
     mock_cm = MagicMock()

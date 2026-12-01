@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 
@@ -76,6 +76,72 @@ def test_schedule_yield_preload_skips_when_ready(monkeypatch: pytest.MonkeyPatch
 
     with patch("services.deferred_startup.start_job") as start:
         schedule_yield_preload_if_needed()
+        start.assert_not_called()
+
+
+def test_schedule_sp500_history_coverage_uses_one_shared_job(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services import deferred_startup
+
+    history_store = MagicMock()
+    monkeypatch.setattr(
+        "db.postgres_market_history_store.PostgresMarketHistoryStore",
+        lambda: history_store,
+    )
+    monkeypatch.setattr(deferred_startup, "acknowledge_jobs", lambda **kwargs: None)
+    monkeypatch.setattr(deferred_startup, "list_jobs", lambda **kwargs: [])
+    scheduled: dict[str, Any] = {}
+
+    def capture(*args, **kwargs):
+        scheduled["args"] = args
+        scheduled["kwargs"] = kwargs
+        return "coverage-job"
+
+    monkeypatch.setattr(deferred_startup, "start_job", capture)
+    snapshot = {
+        "snapshot_id": "run-1",
+        "persisted": True,
+        "membership_hash": "hash-1",
+        "history_status": "pending",
+        "symbols": [f"T{i:03}" for i in range(500)],
+    }
+
+    assert deferred_startup.schedule_sp500_history_coverage(snapshot) == "coverage-job"
+    history_store.update_sp500_history_status.assert_called_once_with("hash-1", status="queued")
+    assert scheduled["args"][0] == deferred_startup.JOB_SP500_HISTORY_COVERAGE
+    assert scheduled["kwargs"]["scope"] == "shared-market-library"
+    assert scheduled["kwargs"]["admin_only"] is False
+    monkeypatch.setattr(
+        "services.sp500_peers_service.ensure_sp500_market_history",
+        lambda symbols, progress_callback: {"requested": len(symbols), "uncovered": []},
+    )
+    result = scheduled["args"][2](lambda value, message: None)
+    assert result == {"requested": 500, "uncovered": []}
+    history_store.update_sp500_history_status.assert_has_calls(
+        [
+            call("hash-1", status="queued"),
+            call("hash-1", status="running"),
+            call(
+                "hash-1",
+                status="complete",
+                summary={"requested": 500, "uncovered": []},
+            ),
+        ]
+    )
+
+
+def test_completed_sp500_history_coverage_is_not_scheduled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from services.deferred_startup import schedule_sp500_history_coverage
+
+    snapshot = {
+        "history_status": "complete",
+        "symbols": [f"T{i:03}" for i in range(500)],
+    }
+    with patch("services.deferred_startup.start_job") as start:
+        assert schedule_sp500_history_coverage(snapshot) is None
         start.assert_not_called()
 
 

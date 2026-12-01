@@ -86,11 +86,12 @@ def sync_received_dividends(
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> DividendSyncStats:
     """
-    Record paid dividends for current holdings and refresh lifetime/monthly totals.
+    Sync dividend history for current holdings and refresh confirmed cash totals.
 
-    Dividends are derived from the shared market library (with Nasdaq payment
-    dates when available), share counts from the purchase journal when present.
-    Stored receipts are reconciled so pay/ex dates match Yahoo-style calendars.
+    Market-library rows are stored as estimates, with Nasdaq payment dates when
+    available and share counts from the purchase journal when present. They do not
+    count as broker-confirmed cash. Stored receipts are reconciled so pay/ex dates
+    match Yahoo-style calendars.
 
     Remote Yahoo/Nasdaq lookups are off by default so background sync does not
     block on live network calls; pass ``fetch_remote=True`` for explicit refresh.
@@ -156,7 +157,7 @@ def sync_received_dividends(
                 added += 1
                 symbol_added += 1
 
-        total = ctx.receipts.total_for_symbol(symbol)
+        total = ctx.receipts.total_for_symbol(symbol, posted_cash_only=True)
         ctx.portfolio.set_dividends_paid(symbol, total)
         if symbol_added or total > 0:
             updated_symbols += 1
@@ -211,7 +212,8 @@ def _sync_monthly_net_from_receipts(ctx: Any) -> int:
         if net is None and gross > 0:
             rate = dividend_tax_rate(year)
             net = round(gross * (1.0 - rate), 2)
-        if gross <= 0 and (net is None or net <= 0):
+        has_broker_receipt = key in broker_gross or key in broker_net
+        if not has_broker_receipt and gross <= 0 and (net is None or net <= 0):
             continue
         if net is None:
             net = 0.0
