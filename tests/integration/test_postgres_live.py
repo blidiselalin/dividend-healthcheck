@@ -17,15 +17,47 @@ pytestmark = [
 
 def test_schema_and_market_document_roundtrip(pg_user_id: str) -> None:
     from data_ingestion.models import StockDocument
-    from db.connection import ensure_schema, use_cloud_sql
+    from db.connection import ensure_schema, get_connection, use_cloud_sql
     from db.postgres_market_store import PostgresMarketStore
 
     assert use_cloud_sql()
     ensure_schema()
 
     doc = StockDocument(symbol="INTC", name="Intel Corp", sector="Technology")
+    doc.in_portfolio = True
+    doc.portfolio_shares = 10
     store = PostgresMarketStore()
     store.add_documents([doc])
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT document FROM stock_documents WHERE symbol = %s", ("INTC",)
+        ).fetchone()
+        versions = {
+            item["version"]
+            for item in connection.execute("SELECT version FROM schema_migrations").fetchall()
+        }
+        column = connection.execute(
+            """
+            SELECT 1 FROM information_schema.columns
+            WHERE table_name = 'purchase_journal' AND column_name = 'broker_fills_json'
+            """
+        ).fetchone()
+        table = connection.execute(
+            """
+            SELECT 1 FROM information_schema.tables
+            WHERE table_name = 'growth_screen_snapshots'
+            """
+        ).fetchone()
+    assert "in_portfolio" not in row["document"]
+    assert "portfolio_shares" not in row["document"]
+    assert {
+        "013_remove_shared_portfolio_fields",
+        "014_growth_screen_snapshots",
+        "015_purchase_journal_broker_fills",
+    } <= versions
+    assert column is not None
+    assert table is not None
 
     loaded = store.get_by_symbol("INTC")
     assert loaded is not None
@@ -288,3 +320,58 @@ def test_market_library_migration_from_fallback_json(tmp_path: Path) -> None:
 
     assert PostgresMarketStore().get_by_symbol("MIG") is not None
     PostgresMarketStore().delete_symbols(["MIG"])
+
+
+def test_broker_import_keeps_two_portfolios_isolated(
+    pg_user_id: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pandas as pd
+
+    from auth.user_context import bind_background_user_id
+    from db.connection import get_connection
+    from services.portfolio_broker_import_service import ImportMode, apply_import
+    from services.portfolio_context import create_portfolio_context
+
+    monkeypatch.setattr(
+        "utils.yfinance_history.fetch_price_history", lambda *a, **kw: pd.DataFrame()
+    )
+    monkeypatch.setattr("data_ingestion.providers.stooq.StooqProvider.fetch", lambda *_: None)
+    sample = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "ibkr_activity_sample.csv"
+    ).read_text(encoding="utf-8")
+
+    with bind_background_user_id(pg_user_id):
+        first = apply_import(sample, mode=ImportMode.REPLACE)
+        journal_before = create_portfolio_context().journal.list_purchases(portfolio_only=False)
+        assert first.holdings_upserted == 2
+        assert first.trades_imported == 3
+        assert first.dividends_imported == 2
+
+    with bind_background_user_id(f"{pg_user_id}-other"):
+        other = create_portfolio_context()
+        assert other.portfolio.list_holdings() == []
+        assert other.journal.list_purchases(portfolio_only=False) == []
+        assert other.receipts.list_for_symbol("AAPL") == []
+        assert other.dividends.list_dividends() == []
+        assert other.deposits.list_deposits() == []
+
+        different_cash = sample.replace(
+            'Cash Dividend USD 0.25 per Share",2.50', 'Cash Dividend USD 0.30 per Share",3.00'
+        )
+        second = apply_import(different_cash, mode=ImportMode.REPLACE)
+        assert second.dividends_imported == 2
+        assert other.receipts.total_for_symbol("AAPL") == pytest.approx(3.00)
+
+    with bind_background_user_id(pg_user_id):
+        first_portfolio = create_portfolio_context()
+        assert {h.symbol for h in first_portfolio.portfolio.list_holdings()} == {"AAPL", "MSFT"}
+        assert first_portfolio.receipts.total_for_symbol("AAPL") == pytest.approx(2.50)
+        assert first_portfolio.journal.list_purchases(portfolio_only=False) == journal_before
+
+    with get_connection() as connection:
+        row = connection.execute(
+            "SELECT document FROM stock_documents WHERE symbol = %s", ("AAPL",)
+        ).fetchone()
+    assert row["document"]["symbol"] == "AAPL"
+    assert all(not key.startswith("portfolio_") for key in row["document"])
+    assert "in_portfolio" not in row["document"]

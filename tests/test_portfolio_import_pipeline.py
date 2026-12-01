@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
-from services.ibkr_activity_parser import parse_activity_statement_csv
-from services.portfolio_broker_import_service import ImportMode, apply_import
+from services.ibkr_activity_parser import ImportIssueLevel, parse_activity_statement_csv
+from services.portfolio_broker_import_service import ImportMode, apply_import, preview_import
 from services.portfolio_context import create_portfolio_context
 from services.portfolio_import_pipeline import (
     content_fingerprint,
@@ -57,6 +57,39 @@ def test_prepare_statement_flags_extreme_deposit() -> None:
     )
     _statement, issues, _fp = prepare_statement(csv_text)
     assert any("unusually large deposit" in issue.message.lower() for issue in issues)
+
+
+def test_deposit_total_mismatch_is_reported_once_in_preview_and_apply(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "services.fx_rate_service.load_eur_usd_market_series",
+        lambda: [(date(2025, 2, 28), 0.92)],
+    )
+    csv_text = (
+        "Statement,Data,Title,Activity Statement\n"
+        "Account Information,Data,Base Currency,EUR\n"
+        "Deposits & Withdrawals,Header,Currency,Settle Date,Description,Amount\n"
+        "Deposits & Withdrawals,Data,EUR,2025-02-13,Electronic Fund Transfer,9000.01\n"
+        "Deposits & Withdrawals,Data,Total,,,9345.58\n"
+    )
+    preview = preview_import(csv_text)
+    db = tmp_path / "portfolio.db"
+    result = apply_import(csv_text, mode=ImportMode.REPLACE, db_path=db)
+
+    for issues in (preview.issues, result.issues):
+        deposit_warnings = [
+            issue.message
+            for issue in issues
+            if issue.section == "Deposits & Withdrawals" and issue.level == ImportIssueLevel.WARNING
+        ]
+        assert len(deposit_warnings) == 1
+        assert "9,000.01 EUR" in deposit_warnings[0]
+        assert "9,345.58 EUR" in deposit_warnings[0]
+        assert "345.57 EUR" in deposit_warnings[0]
+
+    deposits = create_portfolio_context(db_path=db).deposits.list_deposits()
+    assert sum(item.deposit_eur for item in deposits) == pytest.approx(9000.01)
 
 
 def test_fill_missing_deposit_months_inserts_zero_rows(tmp_path: Path) -> None:
@@ -209,11 +242,45 @@ def test_validate_stored_deposit_currency_pairs_flags_mismatch() -> None:
             sort_order=2,
         ),
     ]
-    issues = validate_stored_deposit_currency_pairs(rows)
-    assert any("FX-consistent" in issue.message for issue in issues)
+    issues = validate_stored_deposit_currency_pairs(
+        rows, market_series=[(date(2025, 1, 31), 0.92), (date(2025, 2, 28), 0.92)]
+    )
+    assert len(issues) == 1
+    assert "January 2025" in issues[0].message
+    assert "reference rate" in issues[0].message
 
 
 @pytest.fixture
 def sample_csv() -> str:
     fixture = Path(__file__).resolve().parent / "fixtures" / "ibkr_activity_sample.csv"
     return fixture.read_text(encoding="utf-8")
+
+
+def test_deposit_validation_uses_dated_fx_without_a_portfolio_median() -> None:
+    from data_ingestion.deposits_store import MonthlyDeposit
+    from services.ibkr_activity_parser import ImportIssueLevel
+
+    rows = [
+        MonthlyDeposit(date(2024, 10, 1), "October 2024", 1500, 1661.10, 0, 0),
+        MonthlyDeposit(date(2026, 2, 1), "February 2026", 1738.87, 2000, 0, 1),
+    ]
+    rates = [(date(2024, 10, 31), 0.91), (date(2026, 2, 27), 0.88)]
+    issues = validate_stored_deposit_currency_pairs(rows, market_series=rates)
+    assert not [issue for issue in issues if issue.level == ImportIssueLevel.WARNING]
+
+
+def test_missing_or_stale_fx_does_not_certify_or_invent_a_rate() -> None:
+    from data_ingestion.deposits_store import MonthlyDeposit
+    from services.ibkr_activity_parser import ImportIssueLevel
+
+    rows = [
+        MonthlyDeposit(date(2024, 10, 1), "October 2024", 1500, 0, 0, 0),
+        MonthlyDeposit(date(2026, 2, 1), "February 2026", 1738.87, 2000, 0, 1),
+    ]
+    issues = validate_stored_deposit_currency_pairs(rows, market_series=[(date(2023, 1, 1), 0.9)])
+    assert any(
+        issue.level == ImportIssueLevel.WARNING and "October 2024" in issue.message
+        for issue in issues
+    )
+    assert any("Could not check 1" in issue.message for issue in issues)
+    assert not any("portfolio median" in issue.message for issue in issues)

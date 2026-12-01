@@ -10,8 +10,3 @@ def pf_filter(connection: Any, column: str = "user_id") -> tuple[str, Sequence[A
     if connection.is_postgres:
         return f"{column} = ?", (connection.user_id,)
     return "1=1", ()
-
-
-def pf_and(connection: Any, clause: str) -> tuple[str, Sequence[Any]]:
-    filt, params = pf_filter(connection)
-    return f"{clause} AND {filt}", params

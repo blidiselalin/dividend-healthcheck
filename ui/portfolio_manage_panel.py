@@ -41,21 +41,19 @@ def _month_label(year: int, month: int) -> str:
 
 
 def _render_monthly_evolution_tab(service: PortfolioManagementService) -> None:
-    """Add or edit monthly deposit + portfolio snapshots for the dashboard."""
-    st.caption(
-        "Record monthly **deposits** and optional **Portfolio €** snapshots. "
-        "The dashboard computes month-end portfolio value from your purchase journal and "
-        "library prices when snapshots are missing."
-    )
+    """Add or edit monthly snapshots in USD while retaining EUR storage."""
+    from services.fx_rate_service import verified_eur_per_usd
+    from services.portfolio_monthly_valuation import valuation_as_of
 
+    st.caption(
+        "Record monthly deposits and optional end-of-month portfolio values in USD. "
+        "Existing EUR records are converted using a dated reference or broker-implied rate."
+    )
     deposits = service.list_deposits()
     missing_portfolio = service.deposits_missing_portfolio_value()
     if missing_portfolio:
         labels = ", ".join(item.label for item in missing_portfolio[-6:])
-        st.warning(
-            f"Missing Portfolio €: **{labels}**. Select a month below and enter the end-of-month value."
-        )
-
+        st.warning(f"Missing portfolio value: **{labels}**. Select a month to enter it.")
     period_labels = {"__new__": "Add new month…"}
     period_labels.update(
         {item.period_key: f"{item.label} ({item.period_key})" for item in deposits}
@@ -64,93 +62,84 @@ def _render_monthly_evolution_tab(service: PortfolioManagementService) -> None:
     if missing_portfolio and st.session_state.get("pm_evo_period", "__new__") == "__new__":
         st.session_state["pm_evo_period"] = missing_portfolio[-1].period_key
     selected = st.selectbox(
-        "Month",
-        period_keys,
-        format_func=lambda key: period_labels[key],
-        key="pm_evo_period",
+        "Month", period_keys, format_func=lambda key: period_labels[key], key="pm_evo_period"
     )
-
-    existing = None
-    if selected != "__new__":
-        existing = next(item for item in deposits if item.period_key == selected)
-        form_key = selected
-    else:
-        form_key = "new"
-
-    if existing:
-        default_year = existing.period.year
-        default_month = existing.period.month
-        default_label = existing.label
-        default_eur = float(existing.deposit_eur)
-        default_usd = float(existing.deposit_usd)
-        default_port = float(existing.portfolio_eur)
-    else:
-        default_year = date.today().year
-        default_month = date.today().month
-        default_label = _month_label(default_year, default_month)
-        default_eur = 0.0
-        default_usd = 0.0
-        default_port = 0.0
-
-    rows = st.session_state.get("portfolio_details_rows") or []
-    total_usd = sum(getattr(row, "current_value", 0) or 0.0 for row in rows)
-    if total_usd > 0:
-        suggested_eur = service.estimate_portfolio_eur_from_usd(total_usd, existing)
-        if st.button(
-            f"Use live portfolio € ({suggested_eur:,.0f} from ${total_usd:,.0f} holdings)",
-            key=f"pm_evo_live_{form_key}",
-        ):
-            st.session_state[f"pm_evo_port_{form_key}"] = suggested_eur
-            st.rerun()
-
-    st.number_input(
+    existing = next((item for item in deposits if item.period_key == selected), None)
+    form_key = selected if existing else "new"
+    year = st.number_input(
         "Year",
         min_value=2000,
         max_value=2100,
-        value=default_year,
+        value=existing.period.year if existing else date.today().year,
         key=f"pm_evo_year_{form_key}",
     )
-    st.number_input(
+    month = st.number_input(
         "Month",
         min_value=1,
         max_value=12,
-        value=default_month,
+        value=existing.period.month if existing else date.today().month,
         key=f"pm_evo_month_{form_key}",
     )
     st.text_input(
         "Label",
-        value=default_label,
+        value=existing.label if existing else _month_label(year, month),
         key=f"pm_evo_label_{form_key}",
     )
+    fx = verified_eur_per_usd(valuation_as_of(date(year, month, 1)), deposits)
+    default_usd = float(existing.deposit_usd) if existing else 0.0
+    if existing and default_usd <= 0 and existing.deposit_eur > 0 and fx:
+        default_usd = existing.deposit_eur / fx
+    default_port = (
+        existing.portfolio_eur / fx if existing and existing.portfolio_eur > 0 and fx else 0.0
+    )
+    if fx is None:
+        st.warning(
+            "No dated EUR/USD rate is available for this month. Saving is disabled to protect existing records."
+        )
+    else:
+        st.caption(f"Storage conversion: 1 USD = {fx:.4f} EUR for the selected month.")
+    rows = st.session_state.get("portfolio_details_rows") or []
+    total_usd = sum(getattr(row, "current_value", 0) or 0.0 for row in rows)
+    if total_usd > 0 and st.button(
+        f"Use live portfolio (${total_usd:,.0f})", key=f"pm_evo_live_{form_key}"
+    ):
+        st.session_state[f"pm_evo_port_usd_{form_key}"] = total_usd
+        st.rerun()
     st.number_input(
-        "Deposit €",
-        min_value=0.0,
-        value=default_eur,
-        step=1.0,
-        key=f"pm_evo_eur_{form_key}",
+        "Deposit USD", min_value=0.0, value=default_usd, step=1.0, key=f"pm_evo_usd_{form_key}"
     )
     st.number_input(
-        "Deposit $",
-        min_value=0.0,
-        value=default_usd,
-        step=1.0,
-        key=f"pm_evo_usd_{form_key}",
-    )
-    st.number_input(
-        "Portfolio € (end of month)",
+        "Portfolio USD (end of month)",
         min_value=0.0,
         value=default_port,
         step=1.0,
-        key=f"pm_evo_port_{form_key}",
-        help="Required for Monthly evolution gain and MoM % columns on the dashboard.",
+        key=f"pm_evo_port_usd_{form_key}",
+        help="Used for monthly evolution when a journal valuation is unavailable.",
     )
-
-    if st.button("Save month", key=f"pm_evo_save_{form_key}"):
+    if st.button("Save month", key=f"pm_evo_save_{form_key}", disabled=fx is None):
         try:
+            assert fx is not None
             year_val = int(st.session_state[f"pm_evo_year_{form_key}"])
             month_val = int(st.session_state[f"pm_evo_month_{form_key}"])
             label = st.session_state[f"pm_evo_label_{form_key}"].strip() or _month_label(
                 year_val, month_val
+            )
+            deposit_usd = float(st.session_state[f"pm_evo_usd_{form_key}"])
+            portfolio_usd = float(st.session_state[f"pm_evo_port_usd_{form_key}"])
+            same_period = (
+                existing is not None
+                and existing.period.year == year_val
+                and existing.period.month == month_val
+            )
+            deposit_eur = (
+                existing.deposit_eur
+                if same_period and abs(deposit_usd - default_usd) < 0.005
+                else round(deposit_usd * fx, 2)
+            )
+            portfolio_eur = (
+                existing.portfolio_eur
+                if same_period and abs(portfolio_usd - default_port) < 0.005
+                else round(portfolio_usd * fx, 2)
             )
             with inline_operation_progress("Saving monthly snapshot") as progress:
                 progress("Writing deposit and portfolio values…", 0.35)
@@ -158,25 +147,29 @@ def _render_monthly_evolution_tab(service: PortfolioManagementService) -> None:
                     year=year_val,
                     month=month_val,
                     label=label,
-                    deposit_eur=st.session_state[f"pm_evo_eur_{form_key}"],
-                    deposit_usd=st.session_state[f"pm_evo_usd_{form_key}"],
-                    portfolio_eur=st.session_state[f"pm_evo_port_{form_key}"],
+                    deposit_eur=deposit_eur,
+                    deposit_usd=deposit_usd,
+                    portfolio_eur=portfolio_eur,
                 )
                 progress("Updating dashboard caches…", 0.85)
             msg = f"Saved {saved.label}."
             if saved.portfolio_eur <= 0:
-                msg += " Portfolio € is still zero — evolution charts will skip this month."
-            _after_change(
-                msg,
-                full_reload=False,
-                sections=["deposits", "dashboard"],
-            )
+                msg += " Portfolio value is still zero — evolution charts will skip this month."
+            _after_change(msg, full_reload=False, sections=["deposits", "dashboard"])
         except Exception as exc:
             st.error(str(exc))
 
 
 def render_portfolio_manage_sidebar() -> None:
     """Portfolio management expander in the sidebar."""
+    from services.deferred_startup import JOB_IBKR_IMPORT, _job_running
+
+    if _job_running(JOB_IBKR_IMPORT):
+        with st.sidebar.expander("Manage portfolio", expanded=True):
+            st.info(
+                "Import in progress. Holdings show the previous snapshot; other data may update during import. Portfolio editing will resume when it finishes."
+            )
+        return
     service = PortfolioManagementService()
 
     show_manage_tip = bool(st.session_state.pop("portfolio_onboarding_show_manage_tip", False))
@@ -437,13 +430,14 @@ def _mask_broker_account(account: str | None) -> str:
 
 def _render_ibkr_import_tab() -> None:
     """Upload IBKR Activity Statement CSV and merge or replace portfolio data."""
+    from services.background_jobs import has_active_jobs
+    from services.deferred_startup import schedule_ibkr_import
     from services.guidance_analytics import track_guidance_event
-    from services.ibkr_activity_parser import ImportIssueLevel, has_blocking_errors
-    from services.next_best_action import ReconciliationStatus
-    from services.portfolio_broker_import_service import ImportMode, apply_import, preview_import
+    from services.ibkr_activity_parser import ImportIssueLevel
+    from services.portfolio_broker_import_service import ImportMode, preview_import
+    from services.portfolio_import_pipeline import content_fingerprint
     from services.portfolio_onboarding import LAST_IMPORT_SUMMARY_KEY
     from ui.user_guidance import (
-        persist_import_apply_guidance,
         render_import_capabilities_caption,
         render_import_result_guidance,
     )
@@ -458,9 +452,15 @@ def _render_ibkr_import_tab() -> None:
         "and Dividends sections."
     )
     render_import_capabilities_caption()
+    import_error = st.session_state.get("pm_ibkr_import_error")
+    if import_error:
+        st.error(import_error)
     last_summary = st.session_state.get(LAST_IMPORT_SUMMARY_KEY)
-    if isinstance(last_summary, dict) and last_summary.get("successful"):
+    if isinstance(last_summary, dict) and last_summary:
         render_import_result_guidance(last_summary)
+        for issue in last_summary.get("issues", []):
+            if issue["section"] == "Holdings reconciliation":
+                st.info(issue["message"])
     uploaded = st.file_uploader(
         "Activity Statement CSV",
         type=["csv"],
@@ -518,6 +518,28 @@ def _render_ibkr_import_tab() -> None:
     if preview.symbols:
         st.caption("Symbols: " + ", ".join(preview.symbols))
 
+    if preview.excluded_dividends:
+        st.warning(
+            f"{len(preview.excluded_dividends)} dividend entries will be excluded from paid receipts."
+        )
+        for entry in preview.excluded_dividends:
+            st.write(f"{entry['symbol']} · {entry['date']} — {entry['reason']}")
+
+    reconcile_positions = (
+        not replace_mode
+        and not preview.blocking
+        and preview.can_reconcile_positions
+        and st.checkbox(
+            "Use this statement as my complete current IBKR positions",
+            key=f"pm_ibkr_reconcile_{content_fingerprint(content)}",
+            help=(
+                "Select this for your latest statement when Open Positions lists all your "
+                "current IBKR USD stocks. Previously imported positions absent from the list "
+                "will be removed from open holdings. Their trades and dividends are kept."
+            ),
+        )
+    )
+
     for issue in preview.issues:
         if issue.level == ImportIssueLevel.ERROR:
             st.error(issue.message)
@@ -526,117 +548,100 @@ def _render_ibkr_import_tab() -> None:
         else:
             st.info(issue.message)
 
-    apply_disabled = preview.blocking or (
-        replace_mode and not st.session_state.get("pm_ibkr_replace_confirm")
+    apply_disabled = (
+        has_active_jobs()
+        or preview.blocking
+        or (replace_mode and not st.session_state.get("pm_ibkr_replace_confirm"))
     )
     if st.button("Apply import", type="primary", key="pm_ibkr_apply", disabled=apply_disabled):
         mode = ImportMode.REPLACE if replace_mode else ImportMode.MERGE
-        track_guidance_event("broker_import_started", session=st.session_state)
-        try:
-            with inline_operation_progress("Importing IBKR statement") as progress:
-                result = apply_import(content, mode=mode, progress=progress)
-                if has_blocking_errors(result.issues):
-                    st.error("Import blocked by validation errors.")
-                    persist_import_apply_guidance(
-                        successful=False,
-                        failed=True,
-                        imported_records=0,
-                        skipped_duplicates=0,
-                        updated_records=0,
-                        warning_count=sum(
-                            1 for issue in result.issues if issue.level == ImportIssueLevel.WARNING
-                        ),
-                        blocking_error_count=sum(
-                            1 for issue in result.issues if issue.level == ImportIssueLevel.ERROR
-                        ),
-                        reconciliation_status=ReconciliationStatus.FAILED,
-                        date_range=meta.period,
-                        currencies=[meta.base_currency] if meta.base_currency else [],
-                        broker_account_masked=_mask_broker_account(meta.account),
-                    )
-                    raise RuntimeError("import blocked")
-                if not result.wrote_data:
-                    st.error("Import did not write any portfolio data.")
-                    persist_import_apply_guidance(
-                        successful=False,
-                        failed=True,
-                        imported_records=0,
-                        skipped_duplicates=result.dividend_rows_duplicates,
-                        updated_records=0,
-                        warning_count=sum(
-                            1 for issue in result.issues if issue.level == ImportIssueLevel.WARNING
-                        ),
-                        blocking_error_count=0,
-                        reconciliation_status=ReconciliationStatus.FAILED,
-                        date_range=meta.period,
-                        currencies=[meta.base_currency] if meta.base_currency else [],
-                        broker_account_masked=_mask_broker_account(meta.account),
-                    )
-                    raise RuntimeError("import empty")
-                progress("Loading portfolio from library…", 0.98)
-                from services.portfolio_refresh import reload_portfolio_after_data_import
+        job = schedule_ibkr_import(
+            content, mode=mode, meta=meta, reconcile_positions=reconcile_positions
+        )
+        if job:
+            st.session_state.pop("pm_ibkr_import_error", None)
+            track_guidance_event("broker_import_started", session=st.session_state)
+            st.toast("Import started. See Background tasks for progress.")
+            st.rerun()
+        else:
+            st.warning("Wait for the active background task to finish before importing.")
 
-                reload_portfolio_after_data_import(section_label="Home", refresh_risks=True)
-                progress("Charts and dividends will update in the background", 1.0)
-        except RuntimeError:
-            return
-        except Exception as exc:
-            st.error(f"Import failed: {exc}")
-            persist_import_apply_guidance(
-                successful=False,
-                failed=True,
-                imported_records=0,
-                skipped_duplicates=0,
-                updated_records=0,
-                warning_count=0,
-                blocking_error_count=1,
-                reconciliation_status=ReconciliationStatus.FAILED,
-            )
-            return
+
+def apply_ibkr_import_result(payload: dict) -> None:
+    """Apply a completed import on the Streamlit thread and schedule its refresh."""
+    from services.ibkr_activity_parser import ImportIssueLevel
+    from services.next_best_action import ReconciliationStatus
+    from services.portfolio_onboarding import LAST_IMPORT_SUMMARY_KEY
+    from services.portfolio_session import invalidate_holdings_cache
+    from ui.user_guidance import persist_import_apply_guidance
+
+    result = payload.get("result")
+    meta = payload.get("meta")
+    issues = result.issues if result is not None else []
+    warnings = sum(1 for issue in issues if issue.level == ImportIssueLevel.WARNING)
+    errors = sum(1 for issue in issues if issue.level == ImportIssueLevel.ERROR)
+    success = bool(result is not None and result.accepted)
+    rejected = int(result.dividend_rows_rejected or 0) if result is not None else 0
+    error = payload.get("error")
+    if not success:
+        error = error or (
+            "Import blocked by validation errors."
+            if errors
+            else "Import did not write any portfolio data."
+        )
+        st.session_state["pm_ibkr_import_error"] = f"Import failed: {error}"
+    else:
+        st.session_state.pop("pm_ibkr_import_error", None)
         st.session_state.pop("pm_ibkr_file_content", None)
         st.session_state.pop("pm_ibkr_file_name", None)
-        warning_count = sum(1 for issue in result.issues if issue.level == ImportIssueLevel.WARNING)
-        rejected = int(result.dividend_rows_rejected or 0)
-        reconciliation = (
-            ReconciliationStatus.WARNING
-            if warning_count or rejected
-            else ReconciliationStatus.SUCCESS
-        )
-        imported_records = (
+
+    summary = persist_import_apply_guidance(
+        successful=success,
+        failed=not success,
+        imported_records=(
             result.holdings_upserted
             + result.trades_imported
             + result.dividends_imported
             + result.deposits_imported
         )
-        summary = persist_import_apply_guidance(
-            successful=True,
-            failed=False,
-            imported_records=imported_records,
-            skipped_duplicates=result.dividend_rows_duplicates,
-            updated_records=result.dividend_rows_updated,
-            warning_count=warning_count + rejected,
-            blocking_error_count=0,
-            reconciliation_status=reconciliation,
-            date_range=meta.period,
-            currencies=[meta.base_currency] if meta.base_currency else [],
-            broker_account_masked=_mask_broker_account(meta.account),
-        )
-        msg = (
-            f"IBKR import ({result.mode.value}): {result.holdings_upserted} holdings, "
-            f"{result.trades_imported} stock trades, {result.dividends_imported} dividends, "
-            f"{result.deposits_imported} deposit months."
-        )
-        if result.dividend_rows_processed:
-            msg += (
-                f" Dividend rows: {result.dividend_rows_processed} processed, "
-                f"{result.dividend_rows_inserted} inserted, "
-                f"{result.dividend_rows_updated} updated, "
-                f"{result.dividend_rows_duplicates} duplicates, "
-                f"{result.dividend_rows_rejected} rejected."
-            )
-        st.success(msg)
-        st.session_state[LAST_IMPORT_SUMMARY_KEY] = summary
-        st.rerun()
+        if success
+        else 0,
+        skipped_duplicates=(
+            result.trade_rows_duplicates + result.dividend_rows_duplicates
+            if result is not None
+            else 0
+        ),
+        updated_records=result.dividend_rows_updated if result is not None else 0,
+        warning_count=warnings + rejected,
+        blocking_error_count=errors or (1 if error else 0),
+        reconciliation_status=(
+            ReconciliationStatus.FAILED
+            if not success
+            else ReconciliationStatus.WARNING
+            if warnings or rejected
+            else ReconciliationStatus.SUCCESS
+        ),
+        date_range=getattr(meta, "period", None),
+        currencies=[meta.base_currency] if meta and meta.base_currency else [],
+        broker_account_masked=_mask_broker_account(getattr(meta, "account", None)),
+        issues=[
+            {
+                "level": issue.level.value,
+                "section": issue.section or "Import",
+                "message": issue.message,
+            }
+            for issue in issues
+        ],
+        excluded_dividends=list(result.excluded_dividends) if result is not None else [],
+        details_available=result is not None,
+    )
+    st.session_state[LAST_IMPORT_SUMMARY_KEY] = summary
+    invalidate_holdings_cache()
+    schedule_portfolio_reload(live_prices=False, sections=["all"])
+    if success:
+        st.toast("Import complete. Updating the portfolio in the background.")
+    else:
+        st.toast("Import failed. See Manage portfolio for details.")
 
 
 def render_tab_refresh_button(

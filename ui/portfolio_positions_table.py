@@ -20,7 +20,7 @@ from services.portfolio_position_table import (
     risk_hints_by_ticker,
     style_home_positions_dataframe,
 )
-from ui.design_system import close_table_container, render_section_header, wrap_table_container
+from ui.design_system import render_section_header
 from ui.session_keys import HOME_POSITIONS_TABLE_KEY
 
 
@@ -57,7 +57,6 @@ def render_positions_table(
         "Worst performers first · click a row to open dividend analysis. "
         "Red = loss · green = gain.",
     )
-    wrap_table_container()
 
     selection = st.dataframe(
         styled_df,
@@ -104,7 +103,6 @@ def render_positions_table(
             "Sector": st.column_config.TextColumn(width="small"),
         },
     )
-    close_table_container()
 
     selected_rows = getattr(getattr(selection, "selection", None), "rows", None)
     if selected_rows:

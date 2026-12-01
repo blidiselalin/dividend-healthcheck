@@ -923,23 +923,6 @@ def _default_yield_channel_service() -> YieldChannelService:
     return YieldChannelService()
 
 
-def fetch_yield_channel_data(symbol: str, years: int = 10) -> YieldChannelData | None:
-    """Convenience function for backward compatibility."""
-    service = YieldChannelService()
-    return service.fetch_yield_channel_data(symbol, years)
-
-
-def create_yield_channel_chart(data: YieldChannelData, height: int = 600) -> Any | None:
-    """Convenience function for backward compatibility."""
-    service = YieldChannelService()
-    return service.create_yield_channel_chart(data, height)
-
-
-def validate_yield_channel_data(data: Any) -> bool:
-    """Convenience function for backward compatibility."""
-    return data is not None
-
-
 def is_available() -> bool:
     """Check if yield channel charting is available."""
     return PLOTLY_AVAILABLE and DEPS_AVAILABLE

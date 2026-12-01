@@ -49,6 +49,38 @@ def test_set_holding_selection_rejects_blank_symbol(monkeypatch: pytest.MonkeyPa
     mock_st.rerun.assert_called_once()
 
 
+@pytest.mark.parametrize("research_mode", [False, True])
+def test_closed_ticker_is_excluded_from_holding_switcher(monkeypatch, research_mode) -> None:
+    from services.portfolio_analysis_preload import PortfolioAnalysisPreload
+    from ui.portfolio_details_view import PortfolioDetailsView
+
+    mock_st = MagicMock()
+    mock_st.session_state = {
+        "portfolio_research_mode": research_mode,
+        "portfolio_nav_tickers": ["AMCR"],
+        "portfolio_selected_symbol": "AMCR",
+        "portfolio_holding_nav_symbol": "AMCR",
+    }
+    mock_st.columns.return_value = [MagicMock() for _ in range(3)]
+    mock_st.button.return_value = False
+    mock_st.selectbox.side_effect = lambda label, *, options, index, **kwargs: options[index]
+    monkeypatch.setattr("ui.portfolio_details_view.st", mock_st)
+    monkeypatch.setattr(
+        "ui.portfolio_details_view._resolve_holding_analysis", lambda *_: (None,) * 3
+    )
+    monkeypatch.setattr(PortfolioDetailsView, "_render_sp500_research_analysis", lambda *_: None)
+
+    PortfolioDetailsView._render_holding_focus(
+        [SimpleNamespace(ticker="KO", company="Coca-Cola", shares=1)],
+        PortfolioAnalysisPreload.from_caches(),
+    )
+
+    expected = "AMCR" if research_mode else "KO"
+    assert mock_st.selectbox.call_args.kwargs["options"] == [expected]
+    assert mock_st.session_state["portfolio_selected_symbol"] == expected
+    assert ("portfolio_holding_nav_symbol" in mock_st.session_state) is research_mode
+
+
 def test_navigate_guidance_import_sets_focus_flags(monkeypatch: pytest.MonkeyPatch) -> None:
     state: dict = {}
     mock_st = MagicMock()

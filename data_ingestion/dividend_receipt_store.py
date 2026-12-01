@@ -79,16 +79,6 @@ class DividendReceipt:
     source_row_number: int | None = None
 
 
-@dataclass(frozen=True)
-class DividendImportStats:
-    rows_processed: int = 0
-    inserted: int = 0
-    updated: int = 0
-    duplicates_ignored: int = 0
-    rejected: int = 0
-    net_imported_usd: float = 0.0
-
-
 class DividendReceiptStore:
     """Record and query dividend payments received for portfolio holdings."""
 
@@ -824,28 +814,50 @@ class DividendReceiptStore:
 
         return [self._row_to_receipt(row) for row in rows]
 
-    def total_for_symbol(self, symbol: str) -> float:
-        symbol = symbol.strip().upper()
+    def preferred_gross_totals_by_symbol(
+        self, *, symbols: set[str] | None = None, through: date | None = None
+    ) -> dict[str, float]:
+        """Use posted broker cash per symbol; fall back to computed history when absent."""
+        normalized = sorted(
+            {symbol.strip().upper() for symbol in symbols or set() if symbol.strip()}
+        )
+        symbol_filter = ""
+        symbol_params: tuple[str, ...] = ()
+        if normalized:
+            symbol_filter = " AND symbol IN (" + ",".join("?" for _ in normalized) + ")"
+            symbol_params = tuple(normalized)
+        cutoff = (through or date.today()).isoformat()
         with self._connect() as connection:
+            user_filter = " AND user_id = ?" if connection.is_postgres else ""
+            params = (cutoff, *symbol_params)
             if connection.is_postgres:
-                row = connection.execute(
-                    """
-                    SELECT COALESCE(SUM(gross_usd), 0) AS total
-                    FROM dividend_receipts
-                    WHERE user_id = ? AND symbol = ?
-                    """,
-                    (connection.user_id, symbol),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    """
-                    SELECT COALESCE(SUM(gross_usd), 0) AS total
-                    FROM dividend_receipts
-                    WHERE symbol = ?
-                    """,
-                    (symbol,),
-                ).fetchone()
-        return round(float(row["total"]), 2) if row else 0.0
+                params += (connection.user_id,)
+            rows = connection.execute(
+                f"""
+                SELECT symbol,
+                    SUM(CASE WHEN COALESCE(dividend_type, 'actual') IN ('actual', 'payment_in_lieu')
+                             AND COALESCE(transaction_status, 'posted') = 'posted'
+                             THEN gross_usd ELSE NULL END) AS posted,
+                    SUM(CASE WHEN COALESCE(dividend_type, 'actual') = 'computed'
+                             AND COALESCE(transaction_status, 'posted') = 'posted'
+                             THEN gross_usd ELSE NULL END) AS computed
+                FROM dividend_receipts
+                WHERE pay_date <= ? AND {_NOT_EXCLUDED_SQL}{symbol_filter}{user_filter}
+                GROUP BY symbol
+                """,
+                params,
+            ).fetchall()
+        return {
+            str(row["symbol"]).upper(): round(
+                float(row["posted"] if row["posted"] is not None else row["computed"]), 2
+            )
+            for row in rows
+            if row["posted"] is not None or row["computed"] is not None
+        }
+
+    def total_for_symbol(self, symbol: str) -> float:
+        normalized = symbol.strip().upper()
+        return self.preferred_gross_totals_by_symbol(symbols={normalized}).get(normalized, 0.0)
 
     def monthly_gross_totals(
         self,
@@ -1092,7 +1104,7 @@ class DividendReceiptStore:
         symbols: set[str] | None = None,
     ) -> dict[tuple[int, int], float]:
         """Aggregate gross cash by (year, calendar quarter) of payment date."""
-        monthly = self.monthly_gross_totals(symbols=symbols)
+        monthly = self.monthly_gross_totals(symbols=symbols, through=date.today())
         totals: dict[tuple[int, int], float] = {}
         for (year, month), gross in monthly.items():
             quarter = (month - 1) // 3 + 1
@@ -1116,63 +1128,32 @@ class DividendReceiptStore:
         last_day = calendar.monthrange(year, month)[1]
         month_end = date(year, month, last_day)
         cutoff = month_end if (year, month) < (through.year, through.month) else through
-        start = date(year, month, 1).isoformat()
-        end = cutoff.isoformat()
+        return self.list_posted_between(date(year, month, 1), cutoff, symbols=symbols)
 
+    def list_posted_between(
+        self, start: date, end: date, *, symbols: set[str] | None = None
+    ) -> list[DividendReceipt]:
+        """Posted cash receipts with a payment date inside the inclusive range."""
+        params: tuple[str, ...] = (start.isoformat(), end.isoformat())
+        symbol_filter = ""
+        if symbols:
+            placeholders = ", ".join("?" for _ in symbols)
+            symbol_filter = f" AND symbol IN ({placeholders})"
+            params += tuple(sorted(symbols))
         with self._connect() as connection:
-            posted_filter = _POSTED_CASH_WHERE
+            user_filter = " AND user_id = ?" if connection.is_postgres else ""
             if connection.is_postgres:
-                if symbols:
-                    placeholders = ", ".join("?" for _ in symbols)
-                    rows = connection.execute(
-                        f"""
-                        {self._RECEIPT_SELECT}
-                        FROM dividend_receipts
-                        WHERE user_id = ?
-                          AND pay_date >= ?
-                          AND pay_date <= ?
-                          AND symbol IN ({placeholders}){posted_filter}
-                        ORDER BY pay_date, symbol, ex_date
-                        """,
-                        (connection.user_id, start, end, *sorted(symbols)),
-                    ).fetchall()
-                else:
-                    rows = connection.execute(
-                        f"""
-                        {self._RECEIPT_SELECT}
-                        FROM dividend_receipts
-                        WHERE user_id = ?
-                          AND pay_date >= ?
-                          AND pay_date <= ?{posted_filter}
-                        ORDER BY pay_date, symbol, ex_date
-                        """,
-                        (connection.user_id, start, end),
-                    ).fetchall()
-            elif symbols:
-                placeholders = ", ".join("?" for _ in symbols)
-                rows = connection.execute(
-                    f"""
-                    {self._RECEIPT_SELECT}
-                    FROM dividend_receipts
-                    WHERE pay_date >= ?
-                      AND pay_date <= ?
-                      AND symbol IN ({placeholders}){posted_filter}
-                    ORDER BY pay_date, symbol, ex_date
-                    """,
-                    (start, end, *sorted(symbols)),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    f"""
-                    {self._RECEIPT_SELECT}
-                    FROM dividend_receipts
-                    WHERE pay_date >= ?
-                      AND pay_date <= ?{posted_filter}
-                    ORDER BY pay_date, symbol, ex_date
-                    """,
-                    (start, end),
-                ).fetchall()
-
+                params += (connection.user_id,)
+            rows = connection.execute(
+                f"""
+                {self._RECEIPT_SELECT}
+                FROM dividend_receipts
+                WHERE pay_date >= ? AND pay_date <= ?
+                    {symbol_filter}{user_filter}{_POSTED_CASH_WHERE}
+                ORDER BY pay_date, symbol, ex_date
+                """,
+                params,
+            ).fetchall()
         return [self._row_to_receipt(row) for row in rows]
 
     def delete_for_symbol(self, symbol: str, *, source: str | None = None) -> int:

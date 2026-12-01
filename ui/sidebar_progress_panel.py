@@ -14,8 +14,12 @@ import streamlit as st
 from auth.user_context import is_app_admin
 from services.background_jobs import has_active_jobs
 from services.deferred_startup import (
+    JOB_ENSURE_SP500,
+    JOB_FX_HISTORY,
+    JOB_IBKR_IMPORT,
     JOB_LIVE_RELOAD,
     JOB_PORTFOLIO_DB_REFRESH,
+    JOB_RESEARCH_SCREEN,
     JOB_WARM_PORTFOLIO,
     JOB_YIELD_PRELOAD,
     apply_background_results,
@@ -24,6 +28,10 @@ from services.deferred_startup import (
 )
 
 _RERUN_KINDS = {
+    JOB_ENSURE_SP500,
+    JOB_FX_HISTORY,
+    JOB_RESEARCH_SCREEN,
+    JOB_IBKR_IMPORT,
     JOB_YIELD_PRELOAD,
     JOB_WARM_PORTFOLIO,
     JOB_LIVE_RELOAD,
@@ -36,13 +44,20 @@ def _render_job_rows(jobs: list) -> None:
         label = job.label
         if job.message:
             label = f"{job.label} — {job.message}"
-        if job.status == "error":
-            st.error(f"{job.label}: {job.error or 'failed'}")
-            continue
-        if job.status in ("queued", "running"):
+        import_failed = False
+        if job.kind == JOB_IBKR_IMPORT and job.status == "done" and isinstance(job.result, dict):
+            result = job.result.get("result")
+            import_failed = bool(job.result.get("error") or result is None or not result.accepted)
+        if job.status == "error" or import_failed:
+            error = job.error or (job.result.get("error") if import_failed else None) or "failed"
+            st.error(f"{job.label}: {error}")
+        elif job.status in ("queued", "running"):
             st.progress(job.progress, text=label)
         elif job.status == "done":
             st.success(f"{label} ✓")
+        if job.recent_activity:
+            st.caption("Recent activity")
+            st.text("\n".join(job.recent_activity))
 
 
 def render_inline_background_progress(*, poll: bool = False) -> bool:
@@ -69,20 +84,23 @@ def render_inline_background_progress(*, poll: bool = False) -> bool:
 def _background_progress_poll_fragment() -> None:
     applied_kinds = apply_background_results()
     jobs = visible_jobs(admin=is_app_admin())
-    if not jobs:
-        return
+    if jobs:
+        st.markdown("**Progress**")
+        _render_job_rows(jobs)
 
-    st.markdown("**Progress**")
-    _render_job_rows(jobs)
-
-    if applied_kinds and any(kind in _RERUN_KINDS for kind in applied_kinds):
+    if (applied_kinds and any(kind in _RERUN_KINDS for kind in applied_kinds)) or (
+        not jobs and not has_active_jobs()
+    ):
         st.rerun()
 
 
 @st.fragment(run_every=timedelta(seconds=30))
 def _scheduled_price_ui_sync_fragment() -> None:
     """Keep portfolio session in sync with the backend price-refresh schedule."""
-    schedule_scheduled_price_ui_sync_if_needed()
+    from services.deferred_startup import _job_running
+
+    if not _job_running(JOB_IBKR_IMPORT):
+        schedule_scheduled_price_ui_sync_if_needed()
     applied_kinds = apply_background_results()
     if applied_kinds and any(kind in _RERUN_KINDS for kind in applied_kinds):
         st.rerun()

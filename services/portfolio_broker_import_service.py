@@ -7,15 +7,17 @@ from __future__ import annotations
 import logging
 from collections import defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 from pathlib import Path
 
+from data_ingestion.purchase_journal_store import BrokerFill
 from services.ibkr_activity_parser import (
     IBKRActivityStatement,
     IBKRStatementMeta,
     ImportIssue,
+    ImportIssueLevel,
     build_canonical_dividends,
     build_monthly_deposits,
     deposit_months_with_inflows,
@@ -31,6 +33,7 @@ from services.portfolio_context import create_portfolio_context
 from services.portfolio_import_pipeline import (
     prepare_statement,
     run_post_import_checks,
+    trade_execution_key,
 )
 from services.portfolio_timeline_service import sync_monthly_portfolio_timeline
 
@@ -59,10 +62,18 @@ class ImportPreview:
     symbols: list[str]
     issues: list[ImportIssue]
     forex_trades_skipped: int = 0
+    excluded_dividends: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def blocking(self) -> bool:
         return has_blocking_errors(self.issues)
+
+    @property
+    def can_reconcile_positions(self) -> bool:
+        return self.position_count > 0 and not any(
+            issue.section == "Open Positions" and issue.level != ImportIssueLevel.INFO
+            for issue in self.issues
+        )
 
 
 @dataclass(frozen=True)
@@ -76,12 +87,14 @@ class ImportApplyResult:
     issues: list[ImportIssue]
     cleared: int | None = None
     months_filled: int = 0
+    trade_rows_duplicates: int = 0
     dividend_rows_processed: int = 0
     dividend_rows_inserted: int = 0
     dividend_rows_updated: int = 0
     dividend_rows_duplicates: int = 0
     dividend_rows_rejected: int = 0
     dividend_net_imported_usd: float = 0.0
+    excluded_dividends: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def wrote_data(self) -> bool:
@@ -92,11 +105,25 @@ class ImportApplyResult:
             or self.deposits_imported > 0
         )
 
+    @property
+    def accepted(self) -> bool:
+        return (self.wrote_data or self.trade_rows_duplicates > 0) and not has_blocking_errors(
+            self.issues
+        )
+
 
 def preview_import(content: str | bytes) -> ImportPreview:
     statement, issues, _fingerprint = prepare_statement(content)
     symbols = sorted(statement_symbol_scope(statement))
     monthly_deposits = build_monthly_deposits(statement)
+    excluded_dividends: list[dict[str, str]] = []
+    from services.ibkr_activity_parser import _statement_eur_per_usd
+
+    build_canonical_dividends(
+        statement,
+        eur_per_usd=_statement_eur_per_usd(statement),
+        rejected_details=excluded_dividends,
+    )
     return ImportPreview(
         meta=statement.meta,
         position_count=len(statement.open_positions),
@@ -106,6 +133,7 @@ def preview_import(content: str | bytes) -> ImportPreview:
         symbols=symbols,
         issues=issues,
         forex_trades_skipped=statement.forex_trades_skipped,
+        excluded_dividends=excluded_dividends,
     )
 
 
@@ -115,10 +143,26 @@ def apply_import(
     mode: ImportMode,
     db_path: Path | None = None,
     progress: ImportProgressCallback | None = None,
+    reconcile_positions: bool = False,
 ) -> ImportApplyResult:
     _report(progress, "Parsing activity statement…", 0.05)
     statement, issues, _fingerprint = prepare_statement(content)
     _report(progress, "Validating statement…", 0.10)
+    if reconcile_positions and (
+        mode != ImportMode.MERGE
+        or not statement.open_positions
+        or any(
+            issue.section == "Open Positions" and issue.level != ImportIssueLevel.INFO
+            for issue in issues
+        )
+    ):
+        issues.append(
+            ImportIssue(
+                ImportIssueLevel.ERROR,
+                "Use Merge with a complete, valid Open Positions section to reconcile holdings.",
+                section="Open Positions",
+            )
+        )
     if has_blocking_errors(issues):
         return ImportApplyResult(
             mode=mode,
@@ -147,6 +191,7 @@ def apply_import(
         mode=mode,
         db_path=db_path,
         progress=progress,
+        reconcile_positions=reconcile_positions,
     )
 
 
@@ -158,6 +203,7 @@ def _apply_import_body(  # noqa: C901
     mode: ImportMode,
     db_path: Path | None = None,
     progress: ImportProgressCallback | None = None,
+    reconcile_positions: bool = False,
 ) -> ImportApplyResult:
     cleared: int | None = None
     if mode == ImportMode.REPLACE:
@@ -175,6 +221,7 @@ def _apply_import_body(  # noqa: C901
     trades_imported = 0
     dividends_imported = 0
     deposits_imported = 0
+    deposit_conflicts: set[str] = set()
     dividend_stats = {
         "processed": 0,
         "inserted": 0,
@@ -185,7 +232,7 @@ def _apply_import_body(  # noqa: C901
     }
 
     positions = statement.open_positions
-    _report(progress, "Importing open positions…", 0.25)
+    _report(progress, "Importing open positions…", 0.20)
     for index, position in enumerate(positions, start=1):
         symbol = position.symbol
         existing = next(
@@ -203,60 +250,60 @@ def _apply_import_body(  # noqa: C901
         )
         holdings_upserted += 1
         if positions:
-            fraction = 0.25 + (0.20 * index / len(positions))
-            _report(progress, f"Importing positions ({index}/{len(positions)})…", fraction)
+            fraction = 0.20 + (0.15 * index / len(positions))
+            _report(progress, f"Imported position {symbol} ({index}/{len(positions)})", fraction)
 
-    if mode == ImportMode.MERGE:
-        for symbol in sorted(scope_symbols - open_symbols):
-            ctx.portfolio.drop_holding(symbol)
+    trades_by_lot: dict[tuple[str, date, float, str], dict[str, BrokerFill]] = defaultdict(dict)
+    for trade in statement.trades:
+        lot = (trade.symbol, trade.trade_date, trade.price_usd, trade.side)
+        trades_by_lot[lot][trade_execution_key(trade)] = (
+            trade.quantity,
+            trade.commission_usd,
+            trade.realized_pnl_usd,
+        )
 
-    trades = statement.trades
-    _report(progress, "Importing stock trades…", 0.48)
-    for index, trade in enumerate(trades, start=1):
-        if mode == ImportMode.MERGE and trade.symbol not in scope_symbols:
-            continue
-        if mode == ImportMode.MERGE:
-            outcome = ctx.journal.sync_purchase(
-                trade.symbol,
-                trade.trade_date,
-                trade.price_usd,
-                shares=trade.quantity,
-                commission_usd=trade.commission_usd,
-                side=trade.side,
-                source="ibkr",
+    trade_rows_duplicates = statement.duplicate_trade_rows
+    processed_trades = 0
+    _report(progress, "Importing stock trades…", 0.38)
+    for (symbol, trade_date, price, side), fills in trades_by_lot.items():
+        added, conflict = ctx.journal.sync_broker_fills(
+            symbol, trade_date, price, side=side, fills=fills
+        )
+        trades_imported += added
+        if conflict:
+            issues.append(
+                ImportIssue(
+                    ImportIssueLevel.WARNING,
+                    f"{symbol} {trade_date.isoformat()} {side} at ${price:,.2f} may overlap "
+                    "a journal lot already on file. Review the saved lot and the executions.",
+                    section="Trades",
+                )
             )
-            if outcome in {"added", "updated"}:
-                trades_imported += 1
         else:
-            ctx.journal.add_purchase(
-                trade.symbol,
-                trade.trade_date,
-                trade.price_usd,
-                shares=trade.quantity,
-                commission_usd=trade.commission_usd,
-                side=trade.side,
-                source="ibkr",
-            )
-            trades_imported += 1
-        if trades:
-            fraction = 0.48 + (0.15 * index / len(trades))
-            _report(progress, f"Importing trades ({index}/{len(trades)})…", fraction)
+            trade_rows_duplicates += len(fills) - added
+        processed_trades += len(fills)
+        count = len(statement.trades)
+        _report(
+            progress,
+            f"Processed trade {symbol} ({processed_trades}/{count})",
+            0.38 + (0.11 * processed_trades / count),
+        )
 
     _sync_opening_balance_lots(ctx, statement)
 
-    _report(progress, "Importing dividends…", 0.65)
+    _report(progress, "Importing dividends…", 0.51)
+    from services.ibkr_activity_parser import _statement_eur_per_usd
     from services.portfolio_import_pipeline import content_fingerprint
 
-    base_currency = (statement.meta.base_currency or "USD").strip().upper()
-    dividend_fx = statement.deposits_fx_eur_per_usd
-    if not dividend_fx and base_currency == "USD":
-        dividend_fx = statement.fx_rates.get("EUR")
+    dividend_fx = _statement_eur_per_usd(statement)
 
     source_file_hash = content_fingerprint(content)
 
+    excluded_dividends: list[dict[str, str]] = []
     canonical_dividends, rejected_rows = build_canonical_dividends(
         statement,
         eur_per_usd=dividend_fx,
+        rejected_details=excluded_dividends,
     )
     dividend_stats["rejected"] = rejected_rows
 
@@ -292,10 +339,10 @@ def _apply_import_body(  # noqa: C901
         elif outcome == "duplicate":
             dividend_stats["duplicates"] += 1
         if canonical_dividends:
-            fraction = 0.65 + (0.10 * index / len(canonical_dividends))
+            fraction = 0.51 + (0.07 * index / len(canonical_dividends))
             _report(
                 progress,
-                f"Importing dividends ({index}/{len(canonical_dividends)})…",
+                f"Processed dividend {dividend.symbol} ({index}/{len(canonical_dividends)})",
                 fraction,
             )
 
@@ -303,7 +350,7 @@ def _apply_import_body(  # noqa: C901
 
     reconcile_dividend_receipts(ctx.receipts)
 
-    _report(progress, "Updating dividend totals on holdings…", 0.78)
+    _report(progress, "Updating dividend totals on holdings…", 0.60)
     for symbol in open_symbols:
         total = ctx.receipts.total_for_symbol(symbol)
         ctx.portfolio.set_dividends_paid(symbol, total)
@@ -318,7 +365,9 @@ def _apply_import_body(  # noqa: C901
         statement_fx = statement.fx_rates.get("EUR")
     if mode == ImportMode.MERGE:
         issues.extend(_deposit_overlap_issues(ctx, monthly_deposits))
-    _report(progress, "Importing monthly deposits…", 0.82)
+    deposits_start = 0.63
+    timeline_start, timeline_end = 0.70, 0.92
+    _report(progress, "Importing monthly deposits…", deposits_start)
     if monthly_deposits:
         for index, month_deposit in enumerate(monthly_deposits, start=1):
             if mode == ImportMode.MERGE:
@@ -335,6 +384,17 @@ def _apply_import_body(  # noqa: C901
                 )
                 if outcome in {"added", "updated"}:
                     deposits_imported += 1
+                elif outcome == "conflict":
+                    deposit_conflicts.add(f"{month_deposit.year:04d}-{month_deposit.month:02d}")
+                    issues.append(
+                        ImportIssue(
+                            ImportIssueLevel.WARNING,
+                            f"{month_deposit.label}: the existing and imported deposit amounts "
+                            "conflict across currencies. Existing deposit amounts were preserved; "
+                            "compare the original statements before changing them.",
+                            section="Deposits & Withdrawals",
+                        )
+                    )
             else:
                 ctx.deposits.upsert_deposit(
                     year=month_deposit.year,
@@ -345,7 +405,9 @@ def _apply_import_body(  # noqa: C901
                     portfolio_eur=month_deposit.portfolio_eur,
                 )
                 deposits_imported += 1
-            fraction = 0.82 + (0.08 * index / len(monthly_deposits))
+            fraction = deposits_start + (timeline_start - deposits_start) * (
+                index / len(monthly_deposits)
+            )
             _report(
                 progress,
                 f"Importing deposits ({index}/{len(monthly_deposits)})…",
@@ -353,21 +415,50 @@ def _apply_import_body(  # noqa: C901
             )
         ctx.deposits.resequence_sort_order()
 
-    months_filled = 0
-    _report(progress, "Building continuous monthly timeline…", 0.90)
+    def report_timeline(message: str, fraction: float) -> None:
+        _report(progress, message, timeline_start + (timeline_end - timeline_start) * fraction)
+
     months_filled, _portfolio_updates, timeline_issues = sync_monthly_portfolio_timeline(
         ctx,
         db_path=db_path,
+        progress=report_timeline if progress is not None else None,
     )
     issues.extend(timeline_issues)
 
-    _report(progress, "Syncing monthly dividend totals…", 0.92)
+    _report(progress, "Syncing monthly dividend totals…", timeline_end)
     _sync_monthly_net_from_receipts(ctx)
-    from services.portfolio_open_holdings import reconcile_closed_holdings
+    if reconcile_positions:
+        missing_broker_symbols = {
+            row.symbol
+            for row in ctx.journal.list_purchases(portfolio_only=False)
+            if row.source in {"ibkr", "ibkr-open"}
+        } - open_symbols
+        closed = []
+        for holding in ctx.portfolio.list_open_holdings():
+            if holding.symbol in missing_broker_symbols and ctx.portfolio.drop_holding(
+                holding.symbol
+            ):
+                closed.append(holding.symbol)
+        if closed:
+            issues.append(
+                ImportIssue(
+                    ImportIssueLevel.INFO,
+                    "Removed from open holdings using the current IBKR snapshot: "
+                    + ", ".join(sorted(closed)),
+                    section="Holdings reconciliation",
+                )
+            )
+    elif mode == ImportMode.MERGE and open_symbols:
+        from services.portfolio_open_holdings import reconcile_closed_holdings
 
-    reconcile_closed_holdings(db_path=db_path)
+        sold_symbols = {trade.symbol for trade in statement.trades if trade.side == "sell"}
+        closure_candidates = sold_symbols - open_symbols
+        if closure_candidates:
+            reconcile_closed_holdings(db_path=ctx.db_path, symbols=closure_candidates)
     issues.extend(_holdings_journal_consistency_issues(ctx, open_symbols))
-    issues.extend(run_post_import_checks(ctx, statement, import_mode=mode))
+    issues.extend(
+        run_post_import_checks(ctx, statement, import_mode=mode, conflict_periods=deposit_conflicts)
+    )
     _report(progress, "Finalizing import…", 0.96)
     _finalize_broker_import(ctx, db_path=db_path)
     _report(progress, "Import complete", 1.0)
@@ -379,7 +470,7 @@ def _apply_import_body(  # noqa: C901
         trades_imported,
         dividends_imported,
         deposits_imported,
-        len(open_symbols),
+        len(scope_symbols),
     )
     return ImportApplyResult(
         mode=mode,
@@ -391,12 +482,14 @@ def _apply_import_body(  # noqa: C901
         issues=issues,
         cleared=cleared,
         months_filled=months_filled,
+        trade_rows_duplicates=trade_rows_duplicates,
         dividend_rows_processed=dividend_stats["processed"],
         dividend_rows_inserted=dividend_stats["inserted"],
         dividend_rows_updated=dividend_stats["updated"],
         dividend_rows_duplicates=dividend_stats["duplicates"],
         dividend_rows_rejected=dividend_stats["rejected"],
         dividend_net_imported_usd=round(dividend_stats["net_usd"], 2),
+        excluded_dividends=excluded_dividends,
     )
 
 
@@ -440,7 +533,8 @@ def _deposit_overlap_issues(
         ImportIssue(
             ImportIssueLevel.INFO,
             (
-                f"Deposit months already on file ({months}) will be merged — not duplicated."
+                f"Deposit months already on file ({months}) will be checked for overlap; "
+                "conflicting amounts require review."
                 f"{year_hint}"
             ),
             section="Deposits & Withdrawals",
@@ -472,8 +566,16 @@ def _sync_opening_balance_lots(ctx: object, statement: IBKRActivityStatement) ->
     if journal is None:
         return
 
-    scope_symbols = statement_symbol_scope(statement)
-    for symbol in scope_symbols:
+    existing_opening_dates: dict[str, date] = {}
+    for row in journal.list_purchases(portfolio_only=False):
+        if row.source == "ibkr-open":
+            existing_opening_dates[row.symbol] = min(
+                existing_opening_dates.get(row.symbol, row.purchase_date), row.purchase_date
+            )
+
+    # A statement with no open position for a symbol cannot tell us its earlier
+    # opening balance; retain those lots for its historical valuation.
+    for symbol in {position.symbol for position in statement.open_positions}:
         journal.delete_for_symbol(symbol, source="ibkr-open")
 
     if not statement.open_positions:
@@ -490,7 +592,7 @@ def _sync_opening_balance_lots(ctx: object, statement: IBKRActivityStatement) ->
             continue
         journal.add_purchase(
             symbol,
-            lot_date,
+            min(lot_date, existing_opening_dates.get(symbol, lot_date)),
             position.cost_price,
             shares=diff,
             commission_usd=0.0,
@@ -500,7 +602,7 @@ def _sync_opening_balance_lots(ctx: object, statement: IBKRActivityStatement) ->
 
 
 def _holdings_journal_consistency_issues(ctx: object, open_symbols: set[str]) -> list[ImportIssue]:
-    """Warn when IBKR open positions disagree with net shares from imported trades."""
+    """Explain estimated opening shares and warn when the effective ledger still differs."""
     from services.ibkr_activity_parser import ImportIssue, ImportIssueLevel
 
     portfolio = getattr(ctx, "portfolio", None)
@@ -508,23 +610,42 @@ def _holdings_journal_consistency_issues(ctx: object, open_symbols: set[str]) ->
     if portfolio is None or journal_service is None or not open_symbols:
         return []
 
-    net_by_symbol: dict[str, float] = {}
-    for symbol in open_symbols:
-        net_by_symbol[symbol] = _journal_net_shares(journal_service.journal, symbol)
+    journal = journal_service.journal
+    records = journal.list_purchases(portfolio_only=False)
+    holdings = {holding.symbol: holding for holding in portfolio.list_holdings()}
 
     issues: list[ImportIssue] = []
     for symbol in sorted(open_symbols):
-        holding = next((h for h in portfolio.list_holdings() if h.symbol == symbol), None)
+        holding = holdings.get(symbol)
         if holding is None:
             continue
-        net = net_by_symbol.get(symbol, 0.0)
-        if abs(holding.shares - net) > 0.05:
+        net = _journal_net_shares(journal, symbol)
+        opening = [row for row in records if row.symbol == symbol and row.source == "ibkr-open"]
+        opening_shares = sum(float(row.shares or 0.0) for row in opening)
+        effective_net = round(net + opening_shares, 4)
+        if abs(holding.shares - effective_net) > 0.05:
             issues.append(
                 ImportIssue(
                     ImportIssueLevel.WARNING,
                     (
                         f"{symbol}: open position shows {holding.shares:g} shares but "
-                        f"imported trades net to {net:g} — evolution valuation uses trades."
+                        f"the valuation ledger including estimated opening shares nets to "
+                        f"{effective_net:g}. Review the statement and transaction history."
+                    ),
+                    section="Open Positions",
+                )
+            )
+        elif opening_shares > 0.01:
+            first_date = min(row.purchase_date for row in opening).isoformat()
+            issues.append(
+                ImportIssue(
+                    ImportIssueLevel.WARNING if net < -0.05 else ImportIssueLevel.INFO,
+                    (
+                        f"{symbol}: imported trades net to {net:g} shares; "
+                        f"the valuation includes {opening_shares:g} estimated opening shares "
+                        f"from {first_date} to match the {holding.shares:g}-share position. "
+                        "Their acquisition date is unverified; review missing trades "
+                        "or corporate actions."
                     ),
                     section="Open Positions",
                 )
@@ -552,13 +673,6 @@ def _finalize_broker_import(ctx: object, *, db_path: Path | None) -> None:
 
         invalidate_holdings_cache()
     except ImportError:
-        pass
-
-    try:
-        import streamlit as st
-
-        st.session_state.pop("portfolio_timeline_synced", None)
-    except Exception:  # noqa: S110
         pass
 
     try:

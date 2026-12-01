@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import contextlib
 import logging
-import time
 from datetime import datetime
 from typing import Any, cast
 
+from .base import wait_for_request_slot
 from .models import DataSource, DividendRecord, PriceHistory, StockDocument
+from .sp500_universe import yahoo_ticker
 
 logger = logging.getLogger(__name__)
 
@@ -46,10 +47,7 @@ class YFinanceEnricher:
 
     def _rate_limit(self) -> None:
         """Apply rate limiting between requests."""
-        elapsed = time.time() - self._last_request_time
-        if elapsed < self.request_delay:
-            time.sleep(self.request_delay - elapsed)
-        self._last_request_time = time.time()
+        self._last_request_time = wait_for_request_slot(self._last_request_time, self.request_delay)
 
     def enrich_document(self, doc: StockDocument) -> StockDocument:  # noqa: C901
         """
@@ -70,7 +68,7 @@ class YFinanceEnricher:
 
         try:
             self._rate_limit()
-            ticker = yf.Ticker(doc.symbol)
+            ticker = yf.Ticker(yahoo_ticker(doc.symbol))
             info = self._get_info_safe(ticker)
 
             if not info:

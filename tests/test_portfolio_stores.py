@@ -205,3 +205,25 @@ def test_merge_deposit_replaces_with_fuller_restatement(deposits_store: Deposits
     assert may.deposit_eur == pytest.approx(17452.07)
     assert may.deposit_usd == pytest.approx(17452.07 / fx)
     assert may.portfolio_eur == pytest.approx(120000.0)
+
+
+def test_merge_deposit_preserves_recorded_usd_pair_instead_of_revaluing_it(
+    deposits_store: DepositsStore,
+) -> None:
+    deposits_store.upsert_deposit(
+        year=2025, month=1, label="Jan", deposit_eur=1000, deposit_usd=1200, portfolio_eur=0
+    )
+    result = deposits_store.merge_deposit(
+        year=2025,
+        month=1,
+        label="Jan",
+        deposit_eur=900,
+        deposit_usd=1300,
+        portfolio_eur=0,
+        native_usd=1300,
+        eur_per_usd=0.8,
+    )
+    month = deposits_store.list_deposits()[0]
+    assert result == "conflict"
+    assert month.deposit_eur == pytest.approx(1000)
+    assert month.deposit_usd == pytest.approx(1200)

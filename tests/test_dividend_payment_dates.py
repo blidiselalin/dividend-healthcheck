@@ -7,6 +7,8 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from data_ingestion.dividend_receipt_store import DividendReceiptStore
 from data_ingestion.models import DividendRecord, StockDocument
 from data_ingestion.portfolio_store import PortfolioStore
@@ -60,7 +62,13 @@ def test_enrich_document_applies_local_csv_payment_dates(tmp_path: Path) -> None
     assert enriched.dividend_history[0].payment_date == date(2026, 6, 27)
 
 
-def test_enrich_document_uses_median_lag_when_only_ex_matches(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("reference", "expected_pay"),
+    [(date(2026, 6, 19), None), (date(2026, 6, 28), date(2026, 6, 27))],
+)
+def test_enrich_document_uses_median_lag_for_past_cash_dates(
+    tmp_path: Path, reference: date, expected_pay: date | None
+) -> None:
     csv_path = tmp_path / "KO_dividends.csv"
     csv_path.write_text(
         "ex_date,payment_date,amount\n"
@@ -87,12 +95,12 @@ def test_enrich_document_uses_median_lag_when_only_ex_matches(tmp_path: Path) ->
             "KO",
             doc,
             fetch_nasdaq=False,
-            reference_date=date(2026, 6, 19),
+            reference_date=reference,
         )
 
     assert enriched is not None
     # Median lag from CSV samples is 17 days (28-10, 27-10, 26-10 → 17).
-    assert enriched.dividend_history[0].payment_date == date(2026, 6, 27)
+    assert enriched.dividend_history[0].payment_date == expected_pay
 
 
 def test_enrich_document_applies_nasdaq_payment_dates() -> None:

@@ -46,20 +46,27 @@ def test_build_rows_without_live_prices_has_no_previous_close_without_history(
     )
     service = PortfolioDetailsService(store=portfolio_store)
 
+    progress: list[tuple[float, str]] = []
     with (
         patch.object(service, "_load_documents", return_value=({}, {})),
         patch(
             "services.portfolio_details_service.load_portfolio_statistics_stock",
             return_value=_stats(),
         ),
-        patch.object(service, "_get_price_snapshot", return_value=_empty_snapshot()),
+        patch.object(
+            service,
+            "_fetch_price_snapshot",
+            side_effect=AssertionError("Library-only loading requested remote history"),
+        ),
         patch.object(service, "_get_market_extras", return_value=(None, None, None)),
     ):
         rows, _ = service.build_rows_with_cache(
             use_live_prices=False,
             preload_analysis=False,
+            progress_callback=lambda value, text: progress.append((value, text)),
         )
 
+    assert any("Processed statistics KO" in message for _, message in progress)
     assert len(rows) == 1
     assert rows[0].previous_close is None
     assert rows[0].current_price == 62.0

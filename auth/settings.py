@@ -22,12 +22,13 @@ def _auth_section() -> dict:
         return {}
 
 
-def auth_disabled() -> bool:
+def _auth_disable_requested() -> bool:
     flag = os.environ.get("DIVIDENDSCOPE_AUTH_DISABLE", "").strip().lower()
-    if flag in ("1", "true", "yes"):
-        return True
-    section = _auth_section()
-    return bool(section.get("disable"))
+    return flag in ("1", "true", "yes")
+
+
+def auth_disabled() -> bool:
+    return _auth_disable_requested() or bool(_auth_section().get("disable"))
 
 
 def _valid_oauth_value(value: object) -> bool:
@@ -45,21 +46,27 @@ def auth_configured() -> bool:
     if auth_disabled():
         return False
     section = _auth_section()
-    return bool(
-        _valid_oauth_value(section.get("client_id"))
-        and _valid_oauth_value(section.get("client_secret"))
+    return all(
+        _valid_oauth_value(section.get(key))
+        for key in (
+            "client_id",
+            "client_secret",
+            "redirect_uri",
+            "cookie_secret",
+            "server_metadata_url",
+        )
     )
 
 
 def auth_required() -> bool:
     """App should show the login screen before any portfolio data."""
+    if _auth_disable_requested():
+        return False
     required = os.environ.get("DIVIDENDSCOPE_AUTH_REQUIRED", "").strip().lower()
     if required in ("1", "true", "yes", "on"):
         return True
-    if auth_disabled():
-        return False
     section = _auth_section()
-    if section.get("require_login") is False:
+    if section.get("disable") or section.get("require_login") is False:
         return False
     return auth_configured()
 

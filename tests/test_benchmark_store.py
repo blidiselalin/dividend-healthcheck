@@ -1,5 +1,5 @@
 """
-Unit tests for db.benchmark_store.BenchmarkPriceStore.
+Unit tests for benchmark price storage and comparison.
 
 All tests run in SQLite mode (PYTEST_USE_SQLITE=1 set by conftest autouse fixture).
 """
@@ -9,7 +9,12 @@ from __future__ import annotations
 from datetime import date
 from pathlib import Path
 
+import pandas as pd
+import pytest
+
+from data_ingestion.deposits_store import DepositsStore
 from db.benchmark_store import BENCHMARK_ETF_SEED, BenchmarkPriceStore
+from services.portfolio_benchmark_service import PortfolioBenchmarkService
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -18,6 +23,87 @@ from db.benchmark_store import BENCHMARK_ETF_SEED, BenchmarkPriceStore
 
 def _store(tmp_path: Path) -> BenchmarkPriceStore:
     return BenchmarkPriceStore(db_path=tmp_path / "benchmark.db")
+
+
+@pytest.mark.parametrize("column_order", ["flat", "price-first", "ticker-first"])
+def test_benchmark_comparison_persists_downloaded_closes(
+    tmp_path: Path,
+    deposits_store: DepositsStore,
+    monkeypatch: pytest.MonkeyPatch,
+    column_order: str,
+) -> None:
+    price_store = _store(tmp_path)
+    monkeypatch.setattr(
+        "services.portfolio_benchmark_service.BenchmarkPriceStore", lambda: price_store
+    )
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+
+    def download(symbol: str, **_kwargs: object) -> pd.DataFrame:
+        frame = pd.DataFrame(
+            {"Open": [4700.0, 4800.0], "Close": [4850.0, 4900.0]},
+            index=pd.to_datetime(["2024-01-30", "2024-01-31"]),
+        )
+        if column_order != "flat":
+            frame.columns = pd.MultiIndex.from_product([frame.columns, [symbol]])
+            if column_order == "ticker-first":
+                frame.columns = frame.columns.swaplevel()
+        return frame
+
+    monkeypatch.setattr("services.portfolio_benchmark_service.yf.download", download)
+    deposits_store.upsert_deposit(
+        year=2024,
+        month=1,
+        label="January 2024",
+        deposit_eur=90.0,
+        deposit_usd=100.0,
+        portfolio_eur=92.0,
+    )
+    service = PortfolioBenchmarkService(deposits_store=deposits_store)
+
+    comparison = service.build_comparison_dataframe()
+
+    assert comparison.loc[0, "S&P 500 $"] == pytest.approx(100.0)
+    assert price_store.load_prices("^GSPC", date(2024, 1, 1), date(2024, 1, 31)) == {
+        date(2024, 1, 30): 4850.0,
+        date(2024, 1, 31): 4900.0,
+    }
+    assert service.refresh_benchmark_prices()["^GSPC"] == 2
+
+
+def test_benchmark_uses_current_deposits_and_recovers_after_missing_price(
+    tmp_path: Path, deposits_store: DepositsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    price_store = _store(tmp_path)
+    monkeypatch.setattr(
+        "services.portfolio_benchmark_service.BenchmarkPriceStore", lambda: price_store
+    )
+
+    def unexpected_download(*_args, **_kwargs):
+        raise AssertionError("Reading stored benchmarks must not download prices")
+
+    monkeypatch.setattr("services.portfolio_benchmark_service.yf.download", unexpected_download)
+    for month, cash in [(6, 100.0), (7, 200.0), (8, 0.0)]:
+        deposits_store.upsert_deposit(
+            year=2026,
+            month=month,
+            label=str(month),
+            deposit_eur=cash * 0.9,
+            deposit_usd=cash,
+            portfolio_eur=0.0,
+        )
+    deposits = list(reversed(deposits_store.list_deposits()))
+    price_store.upsert_prices("^GSPC", {date(2026, 6, 30): 100.0, date(2026, 8, 28): 300.0})
+    service = PortfolioBenchmarkService(deposits_store=deposits_store)
+    partial = service.build_comparison_dataframe(deposits, fetch_remote=False)
+    assert partial.loc[0, "S&P 500 $"] == pytest.approx(100.0)
+    assert partial.loc[1:, "S&P 500 $"].isna().all()
+
+    price_store.upsert_prices("^GSPC", {date(2026, 7, 31): 200.0})
+    complete = service.build_comparison_dataframe(
+        deposits, deposit_usd_by_period={"2026-07": 400.0}, fetch_remote=False
+    )
+    assert complete["S&P 500 shares"].tolist() == [1.0, 3.0, 3.0]
+    assert complete["S&P 500 $"].tolist() == [100.0, 600.0, 900.0]
 
 
 # ---------------------------------------------------------------------------

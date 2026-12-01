@@ -223,12 +223,13 @@ def load_independent_stock_analysis(
     include_yield_channel: bool = True,
     fetch_realtime_prices: bool = False,
     document: StockDocument | None = None,
+    library_only: bool = False,
 ) -> IndependentStockAnalysis | None:
     """
     Build a complete analysis bundle for one ticker (portfolio holding or S&P research).
 
-    Uses analysed-library historical data first; falls back to live API only when
-    no library document exists.
+    Read the shared library first. Library-only callers never fetch market data
+    from an external provider.
     """
     sym = (symbol or "").strip().upper()
     if not sym:
@@ -236,8 +237,12 @@ def load_independent_stock_analysis(
 
     doc = document or load_library_document(sym)
     if doc is not None:
-        stock = stock_data_from_document(doc, apply_live_price=apply_live_price)
+        stock = stock_data_from_document(
+            doc, apply_live_price=apply_live_price and not library_only
+        )
         yield_source = getattr(stock, "_yield_source", "history")
+    elif library_only:
+        return None
     else:
         fallback_stock = _fallback_stock_data(
             sym,

@@ -148,10 +148,17 @@ def _merge_deposit_totals(
         return round(deposit_eur, 2), round(deposit_usd, 2)
 
     if existing_has_eur and existing_has_usd and deposit_eur > 0.01 and deposit_usd > 0.01:
-        return (
-            round(max(existing.deposit_eur, deposit_eur), 2),
-            round(max(existing.deposit_usd, deposit_usd), 2),
+        # Keep both amounts from the same observation; independent maxima can
+        # manufacture a pair that neither statement reported.
+        chosen = (
+            (deposit_eur, deposit_usd)
+            if deposit_usd > existing.deposit_usd
+            else (
+                existing.deposit_eur,
+                existing.deposit_usd,
+            )
         )
+        return round(chosen[0], 2), round(chosen[1], 2)
 
     return (
         round(existing.deposit_eur + deposit_eur, 2),
@@ -279,6 +286,44 @@ class DepositsStore:
             )
             for row in rows
         ]
+
+    def save_portfolio_valuation(
+        self, deposit: MonthlyDeposit, portfolio_eur: float, *, new_month: bool
+    ) -> bool:
+        """Update a valuation without overwriting or recreating an edited deposit row."""
+        with self._connect() as connection:
+            user_values = (connection.user_id,) if connection.is_postgres else ()
+            if new_month:
+                user_column = "user_id, " if connection.is_postgres else ""
+                user_placeholder = "?, " if connection.is_postgres else ""
+                cursor = connection.execute(
+                    f"""
+                    INSERT INTO monthly_deposits (
+                        {user_column}period_key, year, month, label,
+                        deposit_eur, deposit_usd, portfolio_eur, sort_order
+                    ) VALUES ({user_placeholder}?, ?, ?, ?, 0, 0, ?, ?)
+                    ON CONFLICT ({user_column}period_key) DO NOTHING
+                    """,
+                    (
+                        *user_values,
+                        deposit.period_key,
+                        deposit.period.year,
+                        deposit.period.month,
+                        deposit.label,
+                        portfolio_eur,
+                        deposit.sort_order,
+                    ),
+                )
+            else:
+                user_filter = "user_id = ? AND " if connection.is_postgres else ""
+                cursor = connection.execute(
+                    f"""
+                    UPDATE monthly_deposits SET portfolio_eur = ?
+                    WHERE {user_filter}period_key = ? AND portfolio_eur = ?
+                    """,
+                    (portfolio_eur, *user_values, deposit.period_key, deposit.portfolio_eur),
+                )
+            return bool(cursor.rowcount)
 
     def upsert_deposit(
         self,
@@ -532,6 +577,28 @@ class DepositsStore:
                 return "updated"
             return "unchanged"
 
+        full_restatement = native_eur > 0.01 and native_usd > 0.01
+        crossed = (
+            deposit_eur > existing.deposit_eur + 0.01 and deposit_usd < existing.deposit_usd - 0.01
+        ) or (
+            deposit_eur < existing.deposit_eur - 0.01 and deposit_usd > existing.deposit_usd + 0.01
+        )
+        if (
+            crossed
+            and not full_restatement
+            and min(existing.deposit_eur, existing.deposit_usd, deposit_eur, deposit_usd) > 0.01
+        ):
+            if abs(existing.portfolio_eur - portfolio_out) >= 0.01:
+                self.upsert_deposit(
+                    year=year,
+                    month=month,
+                    label=existing.label,
+                    deposit_eur=existing.deposit_eur,
+                    deposit_usd=existing.deposit_usd,
+                    portfolio_eur=portfolio_out,
+                )
+            return "conflict"
+
         combined_eur, combined_usd = _merge_deposit_totals(
             existing,
             deposit_eur=deposit_eur,
@@ -539,11 +606,21 @@ class DepositsStore:
             native_eur=native_eur,
             native_usd=native_usd,
         )
-        combined_eur, combined_usd = _align_deposit_currency_pair(
-            combined_eur,
-            combined_usd,
-            eur_per_usd=eur_per_usd,
+        complementary = (
+            native_usd > 0.01
+            and native_eur <= 0.01
+            and existing.deposit_eur > 0.01
+            and existing.deposit_usd <= 0.01
+        ) or (
+            native_eur > 0.01
+            and native_usd <= 0.01
+            and existing.deposit_usd > 0.01
+            and existing.deposit_eur <= 0.01
         )
+        if complementary:
+            combined_eur, combined_usd = _align_deposit_currency_pair(
+                combined_eur, combined_usd, eur_per_usd=eur_per_usd
+            )
 
         if (
             abs(existing.deposit_eur - combined_eur) < 0.01

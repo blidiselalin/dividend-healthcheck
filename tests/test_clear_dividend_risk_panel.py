@@ -108,6 +108,92 @@ def test_primary_signals_and_evidence_rows() -> None:
     assert "does not recommend buying, selling, or holding" in DISCLAIMER.lower()
 
 
+def test_dividend_alerts_group_all_alerts_and_rank_by_impact() -> None:
+    from ui.clear_dividend_risk_panel import build_portfolio_clear_dividend_risk
+
+    dates = [date(2025, 8, 1), date(2025, 11, 1), *(date(2026, m, 1) for m in (2, 5, 8))]
+    amounts = {
+        "ZCUT": [1.0, 0.75, 0.75, 0.75, 0.75],
+        "ACUT": [1.0, 0.9, 0.9, 0.9, 0.9],
+        "OVERDUE": [1.0, 1.0],
+        "FROZEN": [1.0] * 5,
+        "SOLD": [1.0, 0.75, 0.75, 0.75, 0.75],
+    }
+    docs = {
+        symbol: SimpleNamespace(
+            symbol=symbol,
+            dividend_history=[
+                SimpleNamespace(ex_date=day, amount=amount)
+                for day, amount in zip(dates, rates, strict=False)
+            ],
+        )
+        for symbol, rates in amounts.items()
+    }
+    docs["SLOWING"] = SimpleNamespace(
+        symbol="SLOWING",
+        dividend_history=[
+            SimpleNamespace(ex_date=date(year, month, 1), amount=amount)
+            for year, amount in [(2023, 1.00), (2024, 1.20), (2025, 1.26), (2026, 1.30)]
+            for month in (2, 5, 8, 11)
+        ],
+    )
+    view = build_portfolio_clear_dividend_risk(
+        [SimpleNamespace(ticker=symbol, shares=5) for symbol in (*docs, "  zcut ")],
+        vector_docs=docs,
+        open_symbols=set(docs) - {"SOLD"},
+        today=date(2026, 8, 6),
+    )
+    assert [(row.symbol, [alert.title for alert in row.alerts]) for row in view.history_alerts] == [
+        ("ZCUT", ["Dividend cut", "No dividend increase in 12 months"]),
+        ("ACUT", ["Dividend cut", "No dividend increase in 12 months"]),
+        ("OVERDUE", ["Dividend update overdue"]),
+        ("FROZEN", ["No dividend increase in 12 months"]),
+        ("SLOWING", ["Dividend growth slowed"]),
+    ]
+    assert {row.symbol for row in view.table_rows} == set(docs) - {"SOLD"}
+
+
+def test_render_dividend_alerts_checks_live_holdings_even_with_stale_rows(
+    tmp_path, monkeypatch
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_open_holdings import open_portfolio_symbols
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    for symbol in ("OPEN", "SOLD"):
+        ctx.portfolio.upsert_holding(symbol, shares=5.0, avg_cost_per_share=50.0)
+    ctx.portfolio.drop_holding("SOLD")
+    monkeypatch.setattr(
+        "services.portfolio_open_holdings.open_portfolio_symbols",
+        lambda: open_portfolio_symbols(db_path=ctx.db_path),
+    )
+
+    app = AppTest.from_string(
+        """
+from datetime import date, timedelta
+from types import SimpleNamespace
+from ui.clear_dividend_risk_panel import render_portfolio_clear_dividend_risk
+
+history = [
+    SimpleNamespace(ex_date=date.today() - timedelta(days=days), amount=amount)
+    for days, amount in ((370, 1.0), (279, 0.75), (188, 0.75), (97, 0.75), (6, 0.75))
+]
+rows = [SimpleNamespace(ticker=symbol, shares=5) for symbol in ("OPEN", "SOLD")]
+docs = {row.ticker: SimpleNamespace(symbol=row.ticker, dividend_history=history) for row in rows}
+render_portfolio_clear_dividend_risk(rows, vector_docs=docs, stock_by_symbol={}, yield_channels={})
+"""
+    ).run()
+    assert not app.exception
+    markup = next(node.value for node in app.get("html") if "Ranked dividend alerts" in node.value)
+    assert markup.count('scope="row"') == 1
+    assert '<td>1</td><th scope="row">OPEN</th>' in markup
+    assert "SOLD" not in markup
+    assert "<strong>Dividend cut</strong>" in markup
+    assert "<strong>No dividend increase in 12 months</strong>" in markup
+
+
 def test_build_portfolio_clear_dividend_risk_summary() -> None:
     from types import SimpleNamespace
 

@@ -126,7 +126,21 @@ class PortfolioHoldingDetailService:
         return rows
 
     def stored_dividend_history(self, symbol: str) -> list[HoldingDividendRow]:
-        receipts = self._receipt_store().list_for_symbol(symbol)
+        receipts = [
+            receipt
+            for receipt in self._receipt_store().list_for_symbol(symbol)
+            if not receipt.is_excluded
+            and receipt.transaction_status == "posted"
+            and receipt.pay_date <= date.today()
+        ]
+        posted = [
+            receipt
+            for receipt in receipts
+            if receipt.dividend_type in ("actual", "payment_in_lieu")
+        ]
+        receipts = posted or [
+            receipt for receipt in receipts if receipt.dividend_type == "computed"
+        ]
         return [
             HoldingDividendRow(
                 ex_date=receipt.ex_date,

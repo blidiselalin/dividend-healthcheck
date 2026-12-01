@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -502,6 +503,7 @@ def _load_price_series(
     symbols: list[str],
     *,
     fetch_remote: bool = False,
+    progress: Callable[[str, float], None] | None = None,
 ) -> tuple[dict[str, list[tuple[date, float]]], dict[str, float], dict[str, str]]:
     """
     Load month-end mark histories.
@@ -516,11 +518,18 @@ def _load_price_series(
     except ImportError:
         return {}, {}, {}
 
+    if progress is not None:
+        progress("Loading price history from the library…", 0.0)
     documents = _attach_and_hydrate_documents(load_documents(symbols))
     series_out: dict[str, list[tuple[date, float]]] = {}
     snapshot_out: dict[str, float] = {}
     source_out: dict[str, str] = {}
-    for symbol in symbols:
+    for index, symbol in enumerate(symbols, start=1):
+        if progress is not None:
+            progress(
+                f"Loading price history ({index}/{len(symbols)}) — {symbol}…",
+                (index - 1) / len(symbols),
+            )
         series, source, snapshot = _resolve_symbol_series(
             symbol,
             documents,
@@ -732,6 +741,7 @@ def compute_monthly_portfolio_valuations(
     db_path: Path | None = None,
     journal_service: PortfolioPurchaseJournalService | None = None,
     fetch_remote: bool = False,
+    progress: Callable[[str, float], None] | None = None,
 ) -> dict[str, MonthPortfolioValuation]:
     """
     Estimate end-of-month portfolio value from journal share counts and market closes.
@@ -742,6 +752,9 @@ def compute_monthly_portfolio_valuations(
     """
     if not deposits:
         return {}
+
+    if progress is not None:
+        progress("Preparing monthly valuations…", 0.0)
 
     if journal_service is not None:
         js = journal_service
@@ -766,12 +779,19 @@ def compute_monthly_portfolio_valuations(
         sym = record.symbol.strip().upper()
         records_by_symbol.setdefault(sym, []).append(record)
 
+    def report_price_history(message: str, fraction: float) -> None:
+        if progress is not None:
+            progress(message, 0.70 * fraction)
+
     all_symbols = sorted(set(records_by_symbol) | set(open_holdings))
     price_series, snapshot_prices, series_sources = _load_price_series(
         all_symbols,
         fetch_remote=fetch_remote,
+        progress=report_price_history if progress is not None else None,
     )
     today = date.today()
+    if progress is not None:
+        progress("Loading exchange rates for monthly valuations…", 0.70)
     fx_by_month = fx_eur_per_usd_by_month(deposits, reference=today)
     values: dict[str, MonthPortfolioValuation] = {}
 
@@ -781,7 +801,12 @@ def compute_monthly_portfolio_valuations(
             validation_target = deposit.period_key
             break
 
-    for deposit in deposits:
+    for index, deposit in enumerate(deposits, start=1):
+        if progress is not None:
+            progress(
+                f"Valuing month ({index}/{len(deposits)}) — {deposit.period_key}…",
+                0.75 + 0.25 * (index - 1) / len(deposits),
+            )
         valued = _value_one_month(
             deposit=deposit,
             all_symbols=all_symbols,

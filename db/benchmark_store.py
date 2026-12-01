@@ -28,7 +28,7 @@ from db.parsing import parse_date, parse_optional_date
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
-# Seed metadata — one entry per yfinance symbol used in benchmark_purchases_seed
+# Seed metadata for the symbols used by the benchmark service
 # ---------------------------------------------------------------------------
 
 BENCHMARK_ETF_SEED: dict[str, dict[str, Any]] = {

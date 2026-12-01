@@ -511,8 +511,11 @@ def record_import_guidance_summary(
     date_range: str | None = None,
     currencies: list[str] | None = None,
     broker_account_masked: str | None = None,
+    issues: list[dict[str, str]] | None = None,
+    excluded_dividends: list[dict[str, str]] | None = None,
+    details_available: bool = False,
 ) -> None:
-    """Persist a non-sensitive import summary for checklist / NBA derivation."""
+    """Store the import summary in this session for the checklist and review."""
     session[LAST_IMPORT_SUMMARY_KEY] = {
         "successful": successful,
         "failed": failed,
@@ -525,4 +528,7 @@ def record_import_guidance_summary(
         "date_range": date_range or "",
         "currencies": list(currencies or []),
         "broker_account_masked": broker_account_masked or "",
+        "issues": list(issues or []),
+        "excluded_dividends": list(excluded_dividends or []),
+        "details_available": details_available,
     }

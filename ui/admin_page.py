@@ -68,11 +68,6 @@ def render_admin_options_entry(*, key_prefix: str = "options") -> None:
         st.rerun()
 
 
-def render_admin_sidebar_entry() -> None:
-    """Backward-compatible alias — admin entry lives in Options now."""
-    render_admin_options_entry(key_prefix="options_legacy")
-
-
 def render_admin_page_if_active() -> bool:
     """Render the admin console in the main panel. Returns True when shown."""
     if not is_admin_console_active():

@@ -39,6 +39,12 @@ def test_resolve_portfolio_section_label_defaults_and_normalizes() -> None:
     assert resolve_portfolio_section_label("Dividend income") == "Dividend income"
 
 
+def test_deposits_section_opens_without_deposit_rows() -> None:
+    from ui.theme import portfolio_section_ready
+
+    assert portfolio_section_ready("deposits") is True
+
+
 def test_portfolio_section_key_from_label() -> None:
     assert portfolio_section_key_from_label(None) == "dashboard"
     assert portfolio_section_key_from_label("Holdings") == "holdings"

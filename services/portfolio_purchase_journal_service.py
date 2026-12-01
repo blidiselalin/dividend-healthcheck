@@ -4,7 +4,7 @@ Purchase journal views: timeline, tables, and charts.
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
@@ -14,6 +14,7 @@ import pandas as pd
 from data_ingestion.portfolio_store import PortfolioStore
 from data_ingestion.purchase_journal_store import PurchaseJournalStore, PurchaseRecord
 from utils.chart_theme import PALETTE, bottom_legend, style_figure
+from utils.import_money import round_money
 
 try:
     import plotly.graph_objects as go
@@ -30,6 +31,39 @@ class PurchaseJournalSummary:
     first_purchase: str
     last_purchase: str
     symbols_in_portfolio: int
+
+
+@dataclass(frozen=True)
+class RealizedSalesSummary:
+    pnl_usd: float | None
+    reported_lots: int
+    estimated_lots: int
+    incomplete_lots: int
+    estimates_using_opening_balance: int
+
+
+def _consume_sale_basis(
+    inventory: deque[tuple[float, float, bool]], shares: float | None
+) -> tuple[float | None, bool]:
+    """Consume the oldest shares and return cost basis when the full lot is covered."""
+    if shares is None or shares <= 0:
+        inventory.clear()
+        return None, False
+
+    remaining = shares
+    cost = 0.0
+    uses_opening_balance = False
+    while inventory and remaining > 1e-9:
+        available, cost_per_share, estimated_opening = inventory[0]
+        matched = min(available, remaining)
+        cost += matched * cost_per_share
+        uses_opening_balance |= estimated_opening
+        remaining -= matched
+        if matched == available:
+            inventory.popleft()
+        else:
+            inventory[0] = (available - matched, cost_per_share, estimated_opening)
+    return (cost if remaining <= 1e-9 else None), uses_opening_balance
 
 
 @dataclass(frozen=True)
@@ -89,6 +123,45 @@ class PortfolioPurchaseJournalService:
             first_purchase=items[0].label,
             last_purchase=items[-1].label,
             symbols_in_portfolio=len(holdings),
+        )
+
+    def summarize_realized_sales(self) -> RealizedSalesSummary:
+        """Prefer IBKR sale P/L and estimate uncovered lots with recorded FIFO basis."""
+        records = self.journal.list_purchases(portfolio_only=False, broker_only=True)
+        records.sort(key=lambda row: (row.purchase_date, row.source != "ibkr-open", row.id or 0))
+        inventory: dict[str, deque[tuple[float, float, bool]]] = defaultdict(deque)
+        pnl: list[float] = []
+        reported = estimated = incomplete = estimates_with_opening = 0
+        today = date.today()
+        for row in records:
+            if row.purchase_date > today:
+                break
+            lots = inventory[row.symbol]
+            shares = row.shares
+            if row.side == "buy":
+                if shares is not None and shares > 0 and row.price_usd > 0:
+                    cost_per_share = row.price_usd + row.commission_usd / shares
+                    lots.append((shares, cost_per_share, row.source == "ibkr-open"))
+                continue
+
+            basis, uses_opening_balance = _consume_sale_basis(lots, shares)
+            if row.reported_pnl_usd is not None:
+                pnl.append(row.reported_pnl_usd)
+                reported += int(row.pnl_fully_reported)
+                incomplete += int(not row.pnl_fully_reported)
+            elif basis is not None and shares is not None and row.price_usd > 0:
+                pnl.append(shares * row.price_usd - row.commission_usd - basis)
+                estimated += 1
+                estimates_with_opening += int(uses_opening_balance)
+            else:
+                incomplete += 1
+
+        return RealizedSalesSummary(
+            pnl_usd=round_money(sum(pnl)) if pnl else None,
+            reported_lots=reported,
+            estimated_lots=estimated,
+            incomplete_lots=incomplete,
+            estimates_using_opening_balance=estimates_with_opening,
         )
 
     def chronological_dataframe(self, records: list[PurchaseRecord] | None = None) -> pd.DataFrame:

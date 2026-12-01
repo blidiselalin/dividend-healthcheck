@@ -66,11 +66,6 @@ def render_account_options(*, key_prefix: str = "options") -> None:
         _render_admin_users(key_prefix=key_prefix)
 
 
-def render_account_sidebar() -> None:
-    """Backward-compatible alias — account lives in Options now."""
-    render_account_options(key_prefix="options_legacy")
-
-
 def _render_admin_users(*, key_prefix: str = "options") -> None:
     st.markdown("**Users**")
     store = UserStore()

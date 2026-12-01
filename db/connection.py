@@ -332,6 +332,7 @@ def migrate_portfolio_user_id(old_user_id: str, new_user_id: str) -> bool:
         "monthly_deposits",
         "net_dividends",
         "dividend_receipts",
+        "growth_screen_snapshots",
     )
     moved = False
     with get_connection() as conn:

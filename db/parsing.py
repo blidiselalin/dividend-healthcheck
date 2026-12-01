@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 
@@ -31,3 +31,12 @@ def parse_optional_date(value: Any) -> date | None:
     if not text:
         return None
     return parse_date(value)
+
+
+def parse_datetime(value: Any) -> datetime:
+    """Read a timestamp from PostgreSQL or its SQLite ISO representation."""
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))

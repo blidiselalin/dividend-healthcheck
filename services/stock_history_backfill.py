@@ -168,11 +168,6 @@ def backfill_thin_history(
     for index, document in enumerate(batch, start=1):
         stats["processed"] += 1
         symbol = document.symbol.upper()
-        if progress_callback:
-            progress_callback(
-                index / total,
-                f"symbol {index}/{total}: {symbol}",
-            )
         try:
             updated = enricher.enrich_document(document)
             enriched.append(updated)
@@ -180,10 +175,14 @@ def backfill_thin_history(
             stats["symbols"].append(symbol)
             if yield_channel_ready(updated):
                 stats["ready_after"] += 1
+            if progress_callback:
+                progress_callback(index / total, f"Updated history {symbol} ({index}/{total})")
         except requests.exceptions.RequestException as exc:
             logger.warning("History backfill failed for %s: %s", symbol, exc)
             stats["errors"] += 1
             stats["failed_symbols"].append(symbol)
+            if progress_callback:
+                progress_callback(index / total, f"History failed for {symbol} ({index}/{total})")
 
     if enriched:
         store.add_documents(enriched)

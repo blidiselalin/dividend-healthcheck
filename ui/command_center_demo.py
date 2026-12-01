@@ -46,6 +46,7 @@ from ui.command_center_home import (
     navigate_to_auth,
     render_public_button,
     set_public_feedback,
+    track_public_event_once,
 )
 from ui.design_system import (
     render_action_card,
@@ -70,7 +71,6 @@ _CC_TOUR_INCOME = "cc_tour_income_opened"
 _CC_TOUR_RISK = "cc_tour_risk_opened"
 _CC_TOUR_RESEARCH = "cc_tour_research_opened"
 _CC_TOUR_IMPORT = "cc_tour_import_opened"
-_ANALYTICS_LAST_KEY = "command_center_last_analytics"
 
 _PRIMARY_NAV = (DemoPage.OVERVIEW, DemoPage.INCOME, DemoPage.RISK)
 _PRIMARY_NAV_LABELS = ("Overview", "Income", "Risk")
@@ -87,17 +87,6 @@ class DemoStep:
     description: str
     action_label: str
     target_page: DemoPage | None  # None → create portfolio
-
-
-def _track_once(event_name: str, *, dedupe_key: str, properties: dict | None = None) -> None:
-    last = st.session_state.setdefault(_ANALYTICS_LAST_KEY, {})
-    if not isinstance(last, dict):
-        last = {}
-        st.session_state[_ANALYTICS_LAST_KEY] = last
-    if last.get(event_name) == dedupe_key:
-        return
-    last[event_name] = dedupe_key
-    track_guidance_event(event_name, session=st.session_state, properties=properties)
 
 
 def _mark_tour(key: str, *, step_id: str) -> None:
@@ -766,8 +755,7 @@ def _render_research(dashboard: GuestDashboard) -> None:
         analysis = load_independent_stock_analysis(
             spotlight,
             include_yield_channel=True,
-            apply_live_price=False,
-            fetch_realtime_prices=False,
+            library_only=True,
         )
 
     if not analysis:
@@ -990,12 +978,12 @@ def _render_import() -> None:
 def render_public_demo(*, route: PublicRoute, dashboard: GuestDashboard) -> None:
     """Render the active demo page only (expensive research loads on Research)."""
     page = route.demo_page
-    _track_once(
+    track_public_event_once(
         "public_demo_started",
         dedupe_key="started",
         properties={"source_section": "demo"},
     )
-    _track_once(
+    track_public_event_once(
         "public_demo_page_viewed",
         dedupe_key=page.value,
         properties={"demo_page": page.value},

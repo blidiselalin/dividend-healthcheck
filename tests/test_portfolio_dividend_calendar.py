@@ -232,65 +232,200 @@ def test_enrich_calendar_overlays_imported_receipts(tmp_path: Path) -> None:
     assert calendar.current_month.received_cash == 0.0
 
 
-def test_merge_last_month_keeps_library_symbols_without_receipts() -> None:
-    from services.portfolio_dividend_calendar import (
-        HoldingMonthDividend,
-        MonthDividendExposure,
-        merge_last_month_with_receipts,
-        month_start,
+def test_previous_month_uses_posted_cash_for_open_holdings_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_dividend_calendar import enrich_calendar_with_receipts
+    from services.portfolio_purchase_journal_service import EstimatedPurchaseLot
+
+    monkeypatch.setattr(
+        "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.estimated_lots_for_symbol",
+        lambda self, symbol: [EstimatedPurchaseLot(symbol, date(2025, 1, 1), "Buy", 50, 10, 500)],
+    )
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("O", shares=10.0, avg_cost_per_share=50.0)
+    ctx.portfolio.upsert_holding("KO", shares=10.0, avg_cost_per_share=50.0)
+    ctx.portfolio.drop_holding("KO")
+    holdings = ctx.portfolio.list_open_holdings()
+    doc = StockDocument(symbol="O", name="Realty Income", dividend_history=_monthly_records())
+    calendar = build_portfolio_dividend_calendar(
+        holdings,
+        vector_docs={"O": doc},
+        stock_data={},
+        reference_date=date(2026, 6, 19),
+    )
+    assert calendar.last_month.total_cash == pytest.approx(2.70)
+    for day in (10, 25):
+        ctx.receipts.upsert_broker_receipt(
+            symbol="KO",
+            ex_date=date(2026, 4, day),
+            pay_date=date(2026, 5, day),
+            per_share_usd=0.5,
+            shares_held=10,
+            gross_usd=5,
+            withholding_usd=0.5,
+            net_usd=4.5,
+            dedup_key=f"ko-{day}",
+        )
+
+    enrich_calendar_with_receipts(calendar, holdings, receipt_store=ctx.receipts)
+
+    assert [item.symbol for item in calendar.last_month.holdings] == ["O"]
+    assert calendar.last_month.total_cash == pytest.approx(2.70)
+    assert calendar.last_month.posted_net_cash is None
+    for day in (10, 25):
+        ctx.receipts.upsert_broker_receipt(
+            symbol="O",
+            ex_date=date(2026, 4, day),
+            pay_date=date(2026, 5, day),
+            per_share_usd=0.3,
+            shares_held=10,
+            gross_usd=3,
+            withholding_usd=0.3,
+            net_usd=2.7,
+            dedup_key=f"o-{day}",
+        )
+
+    enrich_calendar_with_receipts(calendar, holdings, receipt_store=ctx.receipts)
+
+    assert [item.symbol for item in calendar.last_month.holdings] == ["O", "O"]
+    assert calendar.last_month.total_cash == pytest.approx(6.0)
+    assert calendar.last_month.payer_count == 1
+    assert calendar.last_month.posted_net_cash == pytest.approx(5.4)
+    assert ctx.receipts.monthly_gross_totals()[(2026, 5)] == pytest.approx(16.0)
+
+
+def test_future_ex_date_uses_the_current_position_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_purchase_journal_service import EstimatedPurchaseLot
+
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("O", shares=4.0, avg_cost_per_share=50.0)
+    monkeypatch.setattr(
+        "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.estimated_lots_for_symbol",
+        lambda self, symbol: [EstimatedPurchaseLot(symbol, date(2025, 1, 1), "Buy", 50, 10, 500)],
+    )
+    doc = StockDocument(
+        symbol="O",
+        name="Realty Income",
+        payment_frequency=12,
+        dividend_history=_monthly_records(0.50),
+    )
+    calendar = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs={"O": doc},
+        stock_data={},
+        reference_date=date(2026, 6, 19),
     )
 
-    month = month_start(date(2026, 5, 1))
-    library = MonthDividendExposure(
-        month_start=month,
-        label="May 2026",
-        total_cash=15.0,
-        holdings=[
-            HoldingMonthDividend(
-                symbol="KO",
-                company="Coca-Cola",
-                shares=10.0,
-                expected_cash=5.0,
-                per_share=0.5,
-                payment_date=date(2026, 5, 10),
-                ex_date=date(2026, 4, 28),
-                status="received",
-            ),
-            HoldingMonthDividend(
-                symbol="PEP",
-                company="Pepsi",
-                shares=8.0,
-                expected_cash=10.0,
-                per_share=1.25,
-                payment_date=date(2026, 5, 25),
-                ex_date=date(2026, 5, 12),
-                status="received",
-            ),
-        ],
-    )
-    receipts = MonthDividendExposure(
-        month_start=month,
-        label="May 2026",
-        total_cash=5.25,
-        holdings=[
-            HoldingMonthDividend(
-                symbol="KO",
-                company="Coca-Cola",
-                shares=10.0,
-                expected_cash=5.25,
-                per_share=0.525,
-                payment_date=date(2026, 5, 10),
-                ex_date=date(2026, 4, 28),
-                status="received",
-            ),
-        ],
+    assert calendar.last_month.total_cash == pytest.approx(5.0)
+    assert calendar.next_month.projected_cash == pytest.approx(2.0)
+    assert calendar.next_month.holdings[0].shares == 4
+
+
+def test_forecast_uses_posted_cash_months_and_latest_regular_dividend(tmp_path: Path) -> None:
+    from services.portfolio_context import create_portfolio_context
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("PEP", shares=10, avg_cost_per_share=100)
+    holdings = ctx.portfolio.list_open_holdings()
+    history = [
+        DividendRecord(date(2025, 12, 5), None, 1.4225),
+        DividendRecord(date(2026, 3, 6), None, 1.4225),
+        DividendRecord(date(2026, 6, 5), None, 1.48),
+        DividendRecord(date(2026, 9, 4), None, 1.48),
+    ]
+    docs = {"PEP": StockDocument(symbol="PEP", name="PepsiCo", dividend_history=history)}
+    paid_dates = [date(2026, 1, 6), date(2026, 3, 31), date(2026, 6, 30), date(2026, 9, 30)]
+    for day, record in zip(paid_dates, history, strict=True):
+        ctx.receipts.upsert_broker_receipt(
+            symbol="PEP",
+            ex_date=record.ex_date,
+            pay_date=day,
+            per_share_usd=record.amount,
+            shares_held=10,
+            gross_usd=record.amount * 10,
+            withholding_usd=0,
+            net_usd=record.amount * 10,
+            dedup_key=f"pep-{day}",
+        )
+    ctx.receipts.upsert_broker_receipt(
+        symbol="PEP",
+        ex_date=date(2026, 11, 9),
+        pay_date=date(2026, 11, 25),
+        per_share_usd=3.50,
+        shares_held=10,
+        gross_usd=35.0,
+        withholding_usd=0,
+        net_usd=35.0,
+        dedup_key="pep-one-off",
     )
 
-    merged = merge_last_month_with_receipts(library, receipts)
-    assert {item.symbol for item in merged.holdings} == {"KO", "PEP"}
-    assert merged.received_cash == pytest.approx(15.25)
-    ko = next(item for item in merged.holdings if item.symbol == "KO")
-    assert ko.expected_cash == pytest.approx(5.25)
+    december = build_portfolio_dividend_calendar(
+        holdings,
+        vector_docs=docs,
+        stock_data={},
+        reference_date=date(2026, 11, 27),
+        receipt_store=ctx.receipts,
+    ).next_month
+    january = build_portfolio_dividend_calendar(
+        holdings,
+        vector_docs=docs,
+        stock_data={},
+        reference_date=date(2026, 12, 27),
+        receipt_store=ctx.receipts,
+    ).next_month
+
+    assert december.total_cash == 0.0
+    assert january.projected_cash == pytest.approx(14.80)
+    assert january.holdings[0].payment_date == date(2027, 1, 6)
+
+
+def test_announced_payment_precedes_history_and_missed_cycles_stop_projection(
+    tmp_path: Path,
+) -> None:
+    from services.portfolio_context import create_portfolio_context
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    for ticker in ("SCHED", "STALE"):
+        ctx.portfolio.upsert_holding(ticker, shares=10, avg_cost_per_share=100)
+    stale_history = _quarterly_records(0.71)
+    docs = {
+        "STALE": StockDocument(symbol="STALE", name="Stale", dividend_history=stale_history),
+        "SCHED": StockDocument(
+            symbol="SCHED",
+            name="Scheduled",
+            dividend_history=[
+                *stale_history,
+                DividendRecord(date(2026, 9, 10), date(2026, 9, 25), 0.71),
+                DividendRecord(date(2026, 12, 15), date(2027, 1, 5), 0.76),
+                DividendRecord(date(2026, 12, 28), date(2027, 1, 15), 2.00, "special"),
+            ],
+        ),
+    }
+
+    december = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs=docs,
+        stock_data={},
+        reference_date=date(2026, 11, 27),
+        receipt_store=ctx.receipts,
+    ).next_month
+    january = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs=docs,
+        stock_data={},
+        reference_date=date(2026, 12, 10),
+        receipt_store=ctx.receipts,
+    ).next_month
+
+    assert december.total_cash == 0.0
+    assert january.scheduled_cash == pytest.approx(27.60)
+    assert january.projected_cash == 0.0
+    assert {row.payment_date for row in january.holdings} == {date(2027, 1, 5), date(2027, 1, 15)}
 
 
 def test_build_month_exposure_from_receipts_skips_sold_symbols() -> None:

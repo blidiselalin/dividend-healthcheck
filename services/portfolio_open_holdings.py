@@ -9,6 +9,8 @@ from datetime import date
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from data_ingestion.portfolio_store import open_portfolio_symbols as open_portfolio_symbols
+
 if TYPE_CHECKING:
     from data_ingestion.purchase_journal_store import PurchaseRecord
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
@@ -36,12 +38,10 @@ def net_shares_for_symbol(records: Sequence[PurchaseRecord], symbol: str) -> flo
     return shares_from_records(list(symbol_records), date.max)
 
 
-def reconcile_closed_holdings(*, db_path: Path | None = None) -> list[str]:
-    """
-    Drop holdings with zero shares or a fully sold share-aware journal balance.
-
-    Journal rows are kept for historical views.
-    """
+def reconcile_closed_holdings(
+    *, db_path: Path | None = None, symbols: set[str] | None = None
+) -> list[str]:
+    """Drop fully closed holdings, optionally restricted to the supplied symbols."""
     from services.portfolio_context import create_portfolio_context
 
     ctx = create_portfolio_context(db_path=db_path)
@@ -49,6 +49,8 @@ def reconcile_closed_holdings(*, db_path: Path | None = None) -> list[str]:
     dropped: list[str] = []
     for holding in list(ctx.portfolio.list_holdings()):
         symbol = holding.symbol
+        if symbols is not None and symbol not in symbols:
+            continue
         if holding.shares <= 0:
             ctx.portfolio.drop_holding(symbol)
             dropped.append(symbol)
@@ -58,14 +60,6 @@ def reconcile_closed_holdings(*, db_path: Path | None = None) -> list[str]:
             ctx.portfolio.drop_holding(symbol)
             dropped.append(symbol)
     return dropped
-
-
-def open_portfolio_symbols(*, db_path: Path | None = None) -> set[str]:
-    """Tickers with an open row in the holdings table."""
-    from data_ingestion.portfolio_store import PortfolioStore
-
-    store = PortfolioStore(db_path=db_path, seed=False) if db_path else PortfolioStore(seed=False)
-    return {holding.symbol for holding in store.list_holdings() if holding.shares > 0}
 
 
 def filter_open_portfolio_rows(

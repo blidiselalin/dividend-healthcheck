@@ -88,9 +88,22 @@ def test_reversal_and_forecast_rows_excluded(tmp_path: Path) -> None:
         'Dividends,Data,USD,2025-04-15,"KO(US123) Forecast Dividend USD 0.50 per Share",5.00',
     )
     db = tmp_path / "portfolio.db"
+    from services.portfolio_broker_import_service import preview_import
+
+    preview = preview_import(csv_text)
     result = apply_import(csv_text, mode=ImportMode.REPLACE, db_path=db)
     assert result.dividend_rows_inserted == 1
-    assert result.dividend_rows_rejected >= 2
+    assert result.dividend_rows_rejected == 2
+    assert preview.excluded_dividends == result.excluded_dividends
+    assert {entry["symbol"] for entry in result.excluded_dividends} == {"KO"}
+    assert any(
+        "Reversal" in entry["reason"] and entry["date"] == "2025-03-16"
+        for entry in result.excluded_dividends
+    )
+    assert any(
+        "Forecast" in entry["reason"] and entry["date"] == "2025-04-15"
+        for entry in result.excluded_dividends
+    )
 
     store = DividendReceiptStore(db)
     assert store.monthly_net_totals()[(2025, 3)] == pytest.approx(5.0)
@@ -200,3 +213,93 @@ def test_build_canonical_dividends_from_parser() -> None:
     assert rejected == 0
     assert len(rows) == 1
     assert rows[0].net_usd == 5.0
+
+
+def test_received_totals_do_not_add_computed_excluded_or_future_receipts(tmp_path: Path) -> None:
+    from datetime import timedelta
+    from unittest.mock import patch
+
+    from data_ingestion.portfolio_store import PortfolioStore
+    from services.portfolio_details_service import PortfolioDetailsService, PriceSnapshot
+    from services.portfolio_holding_detail_service import PortfolioHoldingDetailService
+    from services.portfolio_month_dividends import receipt_totals_for_month
+
+    db = tmp_path / "portfolio.db"
+    holdings = PortfolioStore(db_path=db, seed=False)
+    holdings.upsert_holding("KO", shares=10, avg_cost_per_share=50, dividends_paid=99)
+    receipts = DividendReceiptStore(db)
+    paid = date(2025, 3, 15)
+    for gross, source, kind, key in (
+        (5.0, "ibkr", "actual", "posted-regular"),
+        (3.0, "ibkr", "payment_in_lieu", "posted-extra"),
+        (5.0, "computed", "computed", "same-payment-estimate"),
+        (20.0, "ibkr", "forecast", "forecast"),
+        (30.0, "ibkr", "actual", "excluded"),
+    ):
+        assert receipts._insert_receipt(
+            "KO",
+            ex_date=paid - timedelta(days=1) if source == "computed" else paid,
+            pay_date=paid,
+            per_share_usd=gross / 10,
+            shares_held=10,
+            gross_usd=gross,
+            source=source,
+            dedup_key=key,
+            dividend_type=kind,
+            withholding_usd=1.0 if key == "posted-regular" else 0.0,
+        )
+    with receipts._connect() as conn:
+        conn.execute(
+            "UPDATE dividend_receipts SET is_excluded = 1 WHERE dedup_key = ?", ("excluded",)
+        )
+    future = date.today() + timedelta(days=30)
+    assert receipts._insert_receipt(
+        "KO",
+        ex_date=future,
+        pay_date=future,
+        per_share_usd=1,
+        shares_held=10,
+        gross_usd=10,
+        source="ibkr",
+        dedup_key="future",
+    )
+
+    assert receipt_totals_for_month(2025, 3, through=paid, store=receipts) == (8.0, 1, 7.0)
+    assert receipts.total_for_symbol("KO") == 8.0
+    detail = PortfolioHoldingDetailService(portfolio=holdings, receipts=receipts)
+    assert sum(row.cash_usd for row in detail.stored_dividend_history("KO")) == 8.0
+    assert len(detail.stored_dividend_history("KO")) == 2
+
+    service = PortfolioDetailsService(store=holdings)
+    snapshot = PriceSnapshot(None, None, None, None, None)
+    with (
+        patch.object(service, "_load_documents", return_value=({}, {})),
+        patch(
+            "services.portfolio_details_service.load_portfolio_statistics_stock", return_value=None
+        ),
+        patch.object(service, "_get_price_snapshot", return_value=snapshot),
+        patch.object(service, "_get_market_extras", return_value=(None, None, None)),
+    ):
+        rows, _ = service.build_rows_with_cache(use_live_prices=False, preload_analysis=False)
+    assert rows[0].dividends_paid == 8.0
+    assert holdings.get_holding("KO").dividends_paid == 99
+
+
+def test_computed_only_history_is_an_estimated_fallback(tmp_path: Path) -> None:
+    from data_ingestion.portfolio_store import PortfolioStore
+    from services.portfolio_holding_detail_service import PortfolioHoldingDetailService
+
+    db = tmp_path / "portfolio.db"
+    store = DividendReceiptStore(db)
+    store.sync_receipt(
+        "KO",
+        ex_date=date(2025, 3, 1),
+        pay_date=date(2025, 3, 15),
+        per_share_usd=0.5,
+        shares_held=10,
+        gross_usd=5,
+        source="computed",
+    )
+    assert store.total_for_symbol("KO") == 5.0
+    detail = PortfolioHoldingDetailService(portfolio=PortfolioStore(db_path=db), receipts=store)
+    assert sum(row.cash_usd for row in detail.stored_dividend_history("KO")) == 5.0

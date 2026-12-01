@@ -65,7 +65,7 @@ def _detail_row(**overrides: Any) -> PortfolioDetailRow:
 def _sample_bundle(*, saved_at: datetime | None = None) -> dict:
     saved = saved_at or datetime.now()
     return {
-        "version": 1,
+        "version": 3,
         "saved_at": saved.isoformat(),
         "rows": [_row_to_dict(_detail_row())],
         "portfolio_details_time": saved.isoformat(),
@@ -129,6 +129,33 @@ def test_hydrate_uses_stale_cache_as_fallback(
         assert hydrate_session_from_disk() is True
     assert len(session.get("portfolio_details_rows") or []) == 1
     assert session.get("_portfolio_stale_cache_loaded") is True
+
+
+def test_hydrate_reloads_mismatched_cache_even_when_auto_tasks_are_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache_path = tmp_path / "portfolio_ui_session.json"
+    bundle = _sample_bundle()
+    bundle["db_fingerprint"] = "previous-database"
+    cache_path.write_text(json.dumps(bundle), encoding="utf-8")
+    session: dict[str, Any] = {}
+
+    monkeypatch.setattr("services.portfolio_ui_cache._cache_path", lambda: cache_path)
+    monkeypatch.setattr("services.portfolio_session.user_has_holdings_in_db", lambda: True)
+    monkeypatch.setattr("services.portfolio_session.is_demo_session", lambda: False)
+    monkeypatch.setattr("streamlit.session_state", session, raising=False)
+    monkeypatch.setattr(
+        "utils.portfolio_db.compute_portfolio_db_fingerprint", lambda **_: "current"
+    )
+    monkeypatch.setattr(
+        "services.background_task_prefs.auto_background_tasks_enabled", lambda: False
+    )
+    reload_job = MagicMock(return_value="refresh-job")
+    monkeypatch.setattr("services.deferred_startup.schedule_portfolio_refresh", reload_job)
+
+    assert hydrate_session_from_disk() is False
+    assert "portfolio_details_rows" not in session
+    reload_job.assert_called_once_with(live_prices=False)
 
 
 def test_hydrate_does_not_sync_load_from_db_when_no_cache(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -238,3 +265,21 @@ def test_compute_yield_preload_payload_loads_statuses_with_cached_docs(
     mock_load_documents.assert_called_once_with(["KO"])
     assert payload["dividend_statuses"] == {"KO": status}
     assert payload["vector_docs"] == {"KO": doc}
+
+
+def test_old_dividend_cache_is_reloaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_path = tmp_path / "portfolio_ui_session.json"
+    bundle = _sample_bundle()
+    bundle["version"] = 2
+    cache_path.write_text(json.dumps(bundle), encoding="utf-8")
+    session: dict[str, Any] = {}
+    monkeypatch.setattr("services.portfolio_ui_cache._cache_path", lambda: cache_path)
+    monkeypatch.setattr("services.portfolio_session.user_has_holdings_in_db", lambda: True)
+    monkeypatch.setattr("services.portfolio_session.is_demo_session", lambda: False)
+    monkeypatch.setattr("streamlit.session_state", session, raising=False)
+    reload_job = MagicMock(return_value="refresh-job")
+    monkeypatch.setattr("services.deferred_startup.schedule_portfolio_refresh", reload_job)
+
+    assert hydrate_session_from_disk() is False
+    assert "portfolio_details_rows" not in session
+    reload_job.assert_called_once_with(live_prices=False)

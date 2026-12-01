@@ -80,8 +80,11 @@ _FALLBACK_SYMBOLS: list[str] = [
 
 
 def yahoo_ticker(symbol: str) -> str:
-    """Normalize tickers for yfinance (BRK.B → BRK-B)."""
-    return str(symbol.strip().upper().replace(".", "-"))
+    """Map portfolio symbols to their Yahoo Finance listings."""
+    symbol = symbol.strip().upper()
+    if symbol in {"VWRA", "VWRA.L"}:
+        return "VWRA.L"  # Vanguard's USD listing on the London Stock Exchange.
+    return symbol.replace(".", "-")
 
 
 def _normalize_sector_key(sector: str) -> str:

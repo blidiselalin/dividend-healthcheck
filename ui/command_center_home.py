@@ -266,7 +266,7 @@ def apply_public_route(route: PublicRoute) -> None:
     st.query_params["page"] = route.demo_page.value
 
 
-def _track_once(
+def track_public_event_once(
     event_name: str, *, dedupe_key: str, properties: dict[str, Any] | None = None
 ) -> None:
     last = st.session_state.setdefault(_ANALYTICS_LAST_KEY, {})
@@ -302,7 +302,7 @@ def navigate_public(
             props["source_section"] = source_section
         if route.view == PublicView.DEMO:
             props["demo_page"] = route.demo_page.value
-        _track_once(
+        track_public_event_once(
             analytics_event,
             dedupe_key=analytics_dedupe_key or f"{route.view.value}:{route.demo_page.value}",
             properties=props or None,
@@ -333,11 +333,6 @@ def return_from_auth() -> None:
     if route.view == PublicView.AUTH:
         route = PublicRoute(PublicView.DEMO, DemoPage.OVERVIEW)
     apply_public_route(route)
-
-
-# Back-compat alias used by older call sites / tests.
-def request_auth_panel(*, source_section: str) -> None:
-    navigate_to_auth(source_section=source_section)
 
 
 def set_public_feedback(kind: str, message: str, source: str) -> None:
@@ -594,7 +589,7 @@ def _render_hero(dashboard: GuestDashboard) -> None:
 
 
 def render_public_product_page(*, dashboard: GuestDashboard) -> None:
-    _track_once(
+    track_public_event_once(
         "public_product_viewed",
         dedupe_key="product",
         properties={"source_section": "product"},
@@ -790,7 +785,7 @@ def render_public_product_page(*, dashboard: GuestDashboard) -> None:
 
 def render_public_auth_page(*, auth_block: Callable[[], None]) -> None:
     """Dedicated Create portfolio / sign-up route — guest holdings stay in session."""
-    _track_once(
+    track_public_event_once(
         "public_auth_viewed",
         dedupe_key="auth",
         properties={"source_section": "auth"},
@@ -806,13 +801,8 @@ def render_public_auth_page(*, auth_block: Callable[[], None]) -> None:
         variant=PublicButtonVariant.GHOST,
         on_click=return_from_auth,
     )
-    with st.container(border=True):
-        st.info(
-            "Create an account here — Google sign-up and the demo portfolio stay available. "
-            "Guest holdings are not written to the database until you sign up."
-        )
-        with st.container(key="cc_auth_providers"):
-            auth_block()
+    with st.container(border=True, key="cc_auth_providers"):
+        auth_block()
     render_public_button(
         "View project on GitHub",
         key="cc_auth_github",

@@ -13,8 +13,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from enum import Enum
+from itertools import pairwise
+from math import isfinite
+from statistics import median
 from typing import Any, Final
 
 METHODOLOGY_VERSION: Final[str] = "1.2"
@@ -103,7 +106,6 @@ SIGNAL_REIT_MISSING_AFFO_FFO = "REIT_MISSING_AFFO_FFO"
 SIGNAL_MISSING_CORE = "MISSING_CORE_EVIDENCE"
 SIGNAL_DIVIDEND_CUT_MAJOR = "DIVIDEND_CUT_MAJOR"
 SIGNAL_DIVIDEND_CUT_MINOR = "DIVIDEND_CUT_MINOR"
-SIGNAL_DIVIDEND_SUSPENSION = "DIVIDEND_SUSPENSION"
 SIGNAL_FCF_NEGATIVE = "FCF_NEGATIVE_WHILE_PAYING"
 SIGNAL_FCF_PAYOUT_CRITICAL = "FCF_PAYOUT_CRITICAL"
 SIGNAL_FCF_PAYOUT_ELEVATED = "FCF_PAYOUT_ELEVATED"
@@ -153,7 +155,6 @@ HARD_MONITOR_CODES: Final[frozenset[str]] = frozenset(
 )
 
 # High-value portfolio alert codes (PR 4)
-ALERT_DIVIDEND_SUSPENSION = "ALERT_DIVIDEND_SUSPENSION"
 ALERT_DIVIDEND_CUT_MAJOR = "ALERT_DIVIDEND_CUT_MAJOR"
 ALERT_FCF_NEGATIVE = "ALERT_FCF_NEGATIVE"
 ALERT_COMPANY_INCOME_CONCENTRATION = "ALERT_COMPANY_INCOME_CONCENTRATION"
@@ -275,7 +276,7 @@ class PortfolioDividendIncomeRisk:
 
 @dataclass(frozen=True)
 class DividendRiskAlert:
-    """High-value portfolio alert — educational, not a trade recommendation."""
+    """Portfolio alert backed by dividend or sustainability evidence."""
 
     code: str
     severity: str  # high | monitor
@@ -526,77 +527,218 @@ def _looks_like_split_adjustment(prior: float, current: float) -> bool:
     return False
 
 
+def _dividend_alert_payments(
+    payments: Sequence[DividendPaymentEvidence], today: date
+) -> list[DividendPaymentEvidence]:
+    by_date: dict[date, DividendPaymentEvidence] = {}
+    for payment in _regular_payments(payments):
+        if payment.ex_date > today or not isfinite(payment.amount):
+            continue
+        existing = by_date.get(payment.ex_date)
+        if existing is None or payment.amount < existing.amount:
+            by_date[payment.ex_date] = payment
+    ordered = list(by_date.values())
+    # An isolated large spike between similar payments may be an unlabelled special.
+    spikes = {
+        current.ex_date
+        for prior, current, following in zip(ordered, ordered[1:], ordered[2:], strict=False)
+        if current.amount > 1.25 * max(prior.amount, following.amount)
+        and min(prior.amount, following.amount) >= 0.9 * max(prior.amount, following.amount)
+    }
+    return [payment for payment in ordered if payment.ex_date not in spikes]
+
+
+def _annual_growth_alert(
+    symbol: str, regular: Sequence[DividendPaymentEvidence], frequency: int
+) -> DividendRiskAlert | None:
+    # Compare three full payment cycles ending at the latest ex-date. Require
+    # matching year-over-year dates so skipped or extra payments don't skew growth.
+    window = regular[-3 * frequency :]
+    if len(window) < 3 * frequency:
+        return None
+    if any(
+        abs((current.ex_date - prior.ex_date).days - 365) > 40
+        for prior, current in zip(window, window[frequency:], strict=False)
+    ):
+        return None
+    oldest, prior, current = (
+        sum(payment.amount for payment in window[start : start + frequency])
+        for start in range(0, len(window), frequency)
+    )
+    prior_growth = (prior / oldest - 1) * 100
+    current_growth = (current / prior - 1) * 100
+    if prior_growth - current_growth < 0.1:
+        return None
+    return DividendRiskAlert(
+        code="ALERT_DIVIDEND_GROWTH_SLOWED",
+        severity="monitor",
+        title="Dividend growth slowed",
+        message=(
+            f"Year-over-year growth fell from {prior_growth:.1f}% to {current_growth:.1f}% "
+            f"through {regular[-1].ex_date:%d %b %Y}."
+        ),
+        symbols=(symbol,),
+        observed_value=round(current_growth, 2),
+    )
+
+
+def dividend_history_alerts(
+    evidence: DividendRiskEvidence, *, today: date | None = None
+) -> tuple[DividendRiskAlert, ...]:
+    """Flag recent payout changes and overdue data for one ticker's regular dividends."""
+    today = today or date.today()
+    regular = _dividend_alert_payments(evidence.dividend_payments, today)
+    if len(regular) < 2:
+        return ()
+    cutoff = today - timedelta(days=365)
+    latest = regular[-1]
+    typical_gap = median(
+        (current.ex_date - prior.ex_date).days for prior, current in pairwise(regular[-9:])
+    )
+    frequency = min((12, 4, 2, 1), key=lambda count: abs(typical_gap * count / 365 - 1))
+    cadence = 365 / frequency
+    alerts: list[DividendRiskAlert] = []
+
+    # Semiannual payers can alternate between interim and final distributions.
+    lag = 2 if frequency == 2 else 1
+    comparable = [
+        (prior, current)
+        for prior, current in zip(regular, regular[lag:], strict=False)
+        if abs((current.ex_date - prior.ex_date).days - cadence * lag) <= cadence * 0.5
+    ]
+    # Allow for provider rounding in reported cash-per-share rates.
+    reductions = [
+        (prior, current)
+        for prior, current in comparable
+        if current.ex_date >= cutoff and current.amount < prior.amount * 0.999
+    ]
+    if reductions:
+        prior, current = reductions[-1]
+        change = (current.amount / prior.amount - 1) * 100
+        possible_split = _looks_like_split_adjustment(prior.amount, current.amount)
+        split_note = (
+            " Check whether a stock split affected the comparison." if possible_split else ""
+        )
+        severity = "monitor" if possible_split or change > -DIVIDEND_CUT_MAJOR_PCT else "high"
+        alerts.append(
+            DividendRiskAlert(
+                code="ALERT_DIVIDEND_REDUCTION",
+                severity=severity,
+                title="Dividend decrease to review" if possible_split else "Dividend cut",
+                message=(
+                    f"Regular payout fell {abs(change):.1f}% from {prior.amount:.6g} "
+                    f"to {current.amount:.6g} per share on {current.ex_date:%d %b %Y}.{split_note}"
+                ),
+                symbols=(evidence.symbol,),
+                observed_value=round(change, 2),
+            )
+        )
+
+    if (today - latest.ex_date).days > cadence * 1.5:
+        alerts.append(
+            DividendRiskAlert(
+                code="ALERT_DIVIDEND_HISTORY_OVERDUE",
+                severity="monitor",
+                title="Dividend update overdue",
+                message=(
+                    f"Last recorded regular ex-date was {latest.ex_date:%d %b %Y}. "
+                    "Check for a missed payment or a gap in market data."
+                ),
+                symbols=(evidence.symbol,),
+            )
+        )
+        return tuple(alerts)
+
+    growth = _annual_growth_alert(evidence.symbol, regular, frequency)
+    if growth is not None and not any(
+        _looks_like_split_adjustment(prior.amount, current.amount)
+        for prior, current in comparable[-3 * frequency :]
+    ):
+        alerts.append(growth)
+
+    last_raise = max(
+        (current.ex_date for prior, current in comparable if current.amount > prior.amount * 1.001),
+        default=None,
+    )
+    history_covers_year = regular[0].ex_date <= cutoff and all(
+        (current.ex_date - prior.ex_date).days <= cadence * 1.5
+        for prior, current in pairwise(regular)
+        if current.ex_date >= cutoff
+    )
+    if history_covers_year and comparable and (last_raise is None or last_raise <= cutoff):
+        message = (
+            f"Last observed increase was {last_raise:%d %b %Y}."
+            if last_raise
+            else f"No increase observed since {regular[0].ex_date:%d %b %Y}."
+        )
+        alerts.append(
+            DividendRiskAlert(
+                code="ALERT_DIVIDEND_NO_ANNUAL_INCREASE",
+                severity="monitor",
+                title="No dividend increase in 12 months",
+                message=f"{message} Latest regular ex-date was {latest.ex_date:%d %b %Y}.",
+                symbols=(evidence.symbol,),
+            )
+        )
+    return tuple(alerts)
+
+
 def _detect_dividend_cut_signals(
     payments: Sequence[DividendPaymentEvidence],
     sources: tuple[str, ...],
+    *,
+    today: date,
 ) -> list[RiskSignal]:
-    regular = _regular_payments(payments)
+    regular = _dividend_alert_payments(payments, today)
     if len(regular) < 2:
         return []
 
     # Compare last complete run-rate window vs prior window (payment count heuristic).
-    recent_year = regular[-1].ex_date.year
-    this_year = date.today().year
     by_year: dict[int, list[float]] = {}
     for payment in regular:
         by_year.setdefault(payment.ex_date.year, []).append(payment.amount)
 
-    complete_years = sorted(year for year in by_year if year < recent_year or year < this_year)
+    complete_years = sorted(year for year in by_year if year < today.year)
     if len(complete_years) >= 2:
         y_prev, y_curr = complete_years[-2], complete_years[-1]
-        # Prefer comparable annual totals when both years have payments.
-        prior_total = sum(by_year[y_prev])
-        curr_total = sum(by_year[y_curr])
-        if prior_total > 0 and curr_total >= 0:
-            if curr_total == 0:
-                return [
-                    RiskSignal(
-                        code=SIGNAL_DIVIDEND_SUSPENSION,
-                        severity="high",
-                        message="Regular dividend appears suspended after a prior paying year.",
-                        observed_value=0.0,
-                        threshold_description="Any suspension of the regular dividend",
-                        source_names=sources,
-                    )
-                ]
-            # Normalize for payment-count differences using per-payment medians.
-            prior_med = sorted(by_year[y_prev])[len(by_year[y_prev]) // 2]
-            curr_med = sorted(by_year[y_curr])[len(by_year[y_curr]) // 2]
-            if _looks_like_split_adjustment(prior_med, curr_med):
-                return []
-            change_pct = ((curr_med - prior_med) / prior_med) * 100.0
-            if change_pct <= -DIVIDEND_CUT_MAJOR_PCT:
-                return [
-                    RiskSignal(
-                        code=SIGNAL_DIVIDEND_CUT_MAJOR,
-                        severity="high",
-                        message=(
-                            f"Regular dividend reduced by {abs(change_pct):.1f}% "
-                            f"versus the prior year."
-                        ),
-                        observed_value=round(change_pct, 2),
-                        threshold_description=(
-                            f"Regular dividend reduced by {DIVIDEND_CUT_MAJOR_PCT:.0f}% or more"
-                        ),
-                        source_names=sources,
-                    )
-                ]
-            if change_pct < 0:
-                return [
-                    RiskSignal(
-                        code=SIGNAL_DIVIDEND_CUT_MINOR,
-                        severity="monitor",
-                        message=(
-                            f"Regular dividend reduced by {abs(change_pct):.1f}% "
-                            f"versus the prior year."
-                        ),
-                        observed_value=round(change_pct, 2),
-                        threshold_description=(
-                            f"Regular dividend reduced by less than {DIVIDEND_CUT_MAJOR_PCT:.0f}%"
-                        ),
-                        source_names=sources,
-                    )
-                ]
+        # Normalize for payment-count differences using per-payment medians.
+        prior_med = sorted(by_year[y_prev])[len(by_year[y_prev]) // 2]
+        curr_med = sorted(by_year[y_curr])[len(by_year[y_curr]) // 2]
+        if _looks_like_split_adjustment(prior_med, curr_med):
+            return []
+        change_pct = ((curr_med - prior_med) / prior_med) * 100.0
+        if change_pct <= -DIVIDEND_CUT_MAJOR_PCT:
+            return [
+                RiskSignal(
+                    code=SIGNAL_DIVIDEND_CUT_MAJOR,
+                    severity="high",
+                    message=(
+                        f"Regular dividend reduced by {abs(change_pct):.1f}% "
+                        f"versus the prior year."
+                    ),
+                    observed_value=round(change_pct, 2),
+                    threshold_description=(
+                        f"Regular dividend reduced by {DIVIDEND_CUT_MAJOR_PCT:.0f}% or more"
+                    ),
+                    source_names=sources,
+                )
+            ]
+        if change_pct < 0:
+            return [
+                RiskSignal(
+                    code=SIGNAL_DIVIDEND_CUT_MINOR,
+                    severity="monitor",
+                    message=(
+                        f"Regular dividend reduced by {abs(change_pct):.1f}% "
+                        f"versus the prior year."
+                    ),
+                    observed_value=round(change_pct, 2),
+                    threshold_description=(
+                        f"Regular dividend reduced by less than {DIVIDEND_CUT_MAJOR_PCT:.0f}%"
+                    ),
+                    source_names=sources,
+                )
+            ]
 
     # Fallback: consecutive regular per-share step-down.
     latest = regular[-1].amount
@@ -989,7 +1131,6 @@ def _coverage_stress_codes(signals: Sequence[RiskSignal]) -> set[str]:
             SIGNAL_EARNINGS_PAYOUT_ELEVATED,
             SIGNAL_DIVIDEND_CUT_MAJOR,
             SIGNAL_DIVIDEND_CUT_MINOR,
-            SIGNAL_DIVIDEND_SUSPENSION,
         }
     }
 
@@ -1272,7 +1413,6 @@ def _finalize_status(
     }
     cut_codes = {
         SIGNAL_DIVIDEND_CUT_MAJOR,
-        SIGNAL_DIVIDEND_SUSPENSION,
     }
 
     # 3–5. Cuts / critical coverage
@@ -1525,10 +1665,8 @@ def assess_holding_dividend_risk(
 
     coverage_count = _coverage_metric_count(evidence)
     has_coverage = coverage_count >= 1
-    cut_signals = _detect_dividend_cut_signals(evidence.dividend_payments, sources)
-    has_cut_evidence = any(
-        s.code in {SIGNAL_DIVIDEND_CUT_MAJOR, SIGNAL_DIVIDEND_SUSPENSION} for s in cut_signals
-    )
+    cut_signals = _detect_dividend_cut_signals(evidence.dividend_payments, sources, today=reference)
+    has_cut_evidence = any(s.code == SIGNAL_DIVIDEND_CUT_MAJOR for s in cut_signals)
     # Coverage required to assess; cuts may still elevate risk when incomplete.
     has_core = has_coverage or has_cut_evidence
     if not has_coverage and not has_cut_evidence:
@@ -1542,8 +1680,9 @@ def assess_holding_dividend_risk(
             )
         )
 
-    coverage_signals = _coverage_signals(evidence)
-    growth_signals = _growth_signals(evidence) if has_coverage else []
+    has_dividend = _paying_dividend(evidence)
+    coverage_signals = _coverage_signals(evidence) if has_dividend else []
+    growth_signals = _growth_signals(evidence) if has_dividend and has_coverage else []
     freshness_signals, confidence = _freshness_signals(evidence, today=reference)
 
     signals.extend(cut_signals)
@@ -1591,7 +1730,6 @@ def assess_holding_dividend_risk(
                 SIGNAL_EARNINGS_NEGATIVE,
                 SIGNAL_EARNINGS_PAYOUT_CRITICAL,
                 SIGNAL_DIVIDEND_CUT_MAJOR,
-                SIGNAL_DIVIDEND_SUSPENSION,
             }
             for s in signals
         )
@@ -2004,13 +2142,6 @@ def build_high_value_dividend_risk_alerts(
     alerts = [
         alert
         for alert in (
-            _signal_alert(
-                holdings,
-                signal_code=SIGNAL_DIVIDEND_SUSPENSION,
-                alert_code=ALERT_DIVIDEND_SUSPENSION,
-                title="Dividend suspension observed",
-                message_prefix="Regular dividend appears suspended for: ",
-            ),
             _signal_alert(
                 holdings,
                 signal_code=SIGNAL_DIVIDEND_CUT_MAJOR,

@@ -83,7 +83,7 @@ def test_migrate_portfolio_user_id_postgres(monkeypatch: pytest.MonkeyPatch) -> 
 
     with patch("db.connection.get_connection", return_value=mock_cm):
         assert migrate_portfolio_user_id("old", "new") is True
-    assert mock_conn.execute.call_count == 5
+    assert mock_conn.execute.call_count == 6
 
 
 def test_open_app_db_sqlite_roundtrip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

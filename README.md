@@ -70,7 +70,9 @@ Market and dividend information may be delayed or incomplete.
 | **Portfolio Tracking** | Holdings, purchase journal, monthly deposits, realized/unrealized P&L |
 | **Dividend Income** | Monthly income calendar, dividend receipt log, CAGR and growth trend |
 | **Risk & Allocation** | Clear Dividend Risk (coverage, cuts, Weiss yield-channel traps), company/sector concentration alerts (yield &gt; 6%), benchmark comparison |
-| **Benchmark Comparison** | Portfolio total-return vs S&P 500, SCHD, Dow Jones, Nasdaq — same monthly purchases |
+| **Benchmark Comparison** | Portfolio total-return vs S&P 500, SCHD, Dow Jones, Nasdaq — same monthly purchases, shown in USD |
+| **Growth screen** | S&P 500 pre-screen from the shared library, optional model review, and saved lists you can compare later |
+| **IBKR import** | Statement import for holdings, trades, dividends, and deposits, with FX checks and a continuous monthly timeline |
 | **PDF Reports** | One-click research reports with score card and investment thesis |
 | **Assistant** | In-app FAQ chatbot; optional Hugging Face LLM for broader replies |
 | **Admin Panel** | Database administration, market library sync, schema migrations |
@@ -143,6 +145,11 @@ After the in-process **price refresh scheduler** updates library quotes (default
 | `portfolio_db_refresh` | After edits, fingerprint drift, or scheduled price UI sync | Re-read holdings from DB (library prices) |
 | `dividend_sync` | Startup (≤ every 6h) | Sync received dividend receipts from market history |
 | `price_refresh` | Admin on-demand | Same pass as the backend price scheduler |
+| `ibkr_import` | Import IBKR apply | Holdings, journal, dividends, deposits, and the monthly timeline |
+| `fx_history` | Deposits page, or **Retry exchange rates** | ECB, then Yahoo, dated EUR/USD rates for USD display |
+| `deposit_valuations` | Deposits page | Month-end portfolio values |
+| `benchmark_prices` | Deposits page | Benchmark series for the comparison charts |
+| `research_screen` | Growth screen **Run screen** | Pre-screen, then one model request per selected stock |
 
 **Caching:** month-to-date dividends use `cached_current_month_paid_dividends()` (keyed by DB fingerprint + date). Section tabs use `@st.cache_data` where appropriate (e.g. dividend growth, benchmark comparison).
 
@@ -152,8 +159,9 @@ After the in-process **price refresh scheduler** updates library quotes (default
 
 | Goal | What you run | Where the app opens |
 |---|---|---|
-| Use the app on this machine | Docker Compose (Postgres 16) | http://localhost:8501 |
-| Change code and run tests | Python 3.11 or 3.12 virtualenv, then `streamlit run app.py` | http://localhost:8501 |
+| Develop locally without an account | Docker Compose with `DIVIDENDSCOPE_AUTH_DISABLE=1` | http://localhost:8501 |
+| Run the app with Google sign-in | Docker Compose (Postgres 16) | http://localhost:8501 |
+| Develop without Docker | Python 3.11 or 3.12 virtualenv | http://localhost:8501 |
 | Host it for other people | A GCP VM, Docker Compose, and Caddy | Your HTTPS domain |
 
 Postgres is the database whenever `DATABASE_URL` is set. That is the Docker and GCP path. A local virtualenv with no `DATABASE_URL` uses files under the data directory instead, which is only for development.
@@ -169,13 +177,13 @@ git clone https://github.com/blidiselalin/dividend-healthcheck.git
 cd dividend-healthcheck
 ```
 
-Create the Streamlit secrets file and configure Google OIDC before starting Compose:
+For Google sign-in, create the Streamlit secrets file before starting Compose:
 
 ```bash
 cp .streamlit/secrets.toml.example .streamlit/secrets.toml
 ```
 
-Fill in the OAuth client ID, client secret, cookie secret, redirect URI, and allowed/admin email lists. Compose mounts `.streamlit` read-only and requires authentication. If OAuth is missing or invalid, portfolio access stays locked.
+Fill in the OAuth client ID, client secret, cookie secret, redirect URI, and allowed/admin email lists. Compose mounts `.streamlit` read-only. With authentication enabled, missing or invalid OAuth credentials keep portfolio access locked.
 
 Start Postgres 16 and the app:
 
@@ -188,7 +196,7 @@ docker compose ps
 
 Wait until `dividendscope-postgres` is healthy. The app container then applies migrations and starts. Open **http://localhost:8501**. Compose publishes that port on `127.0.0.1` only, so it is reachable from this computer, not from other machines on the network.
 
-The Docker Compose deployment requires Google sign-in. Keep `.streamlit/secrets.toml` on the host; Compose mounts the directory into the container. Missing credentials produce a locked setup message rather than a development sign-in. The local non-Docker workflow below uses a single-user local workspace unless OAuth secrets are configured.
+Docker Compose requires Google sign-in by default. For the local single-user workspace, use the `.env` setting below.
 
 Load the shared market library once (this takes a while):
 
@@ -205,6 +213,35 @@ docker compose exec dividendscope python ingest_data.py --sync-history-tables
 Stop the app with `docker compose stop`. Start it again with `docker compose start`. Do not run `docker compose down -v`. The `-v` flag deletes the `dividendscope-persistent-data` volume, including the Postgres data.
 
 ---
+
+### Local Docker without Google sign-in
+
+Add the following line to the gitignored `.env` in the project root. Use this setting only on your local machine.
+
+```dotenv
+DIVIDENDSCOPE_AUTH_DISABLE=1
+```
+
+Start the app with `docker compose up -d --build`. If the stack is running, recreate the app container to apply changes to `.env`:
+
+```bash
+docker compose up -d --no-deps --force-recreate dividendscope
+```
+
+Open [http://localhost:8501](http://localhost:8501). Remove the line or set it to `0` and recreate the app to restore Google sign-in.
+
+Growth screen model settings belong in the same `.env`. See [Configuration Reference](#configuration-reference). Behavior of the screen, USD history, and IBKR import is described under [Portfolio Management](#portfolio-management).
+
+Rebuild and recreate the app after pulling new code so startup applies pending database migrations, including saved Growth lists and broker fill identities.
+
+Run the unit tests in an isolated container with temporary data after building the app image:
+
+```bash
+docker run --rm --network none --entrypoint python \
+  -e DIVIDENDSCOPE_DATA_DIR=/tmp/dividendscope-test -e PYTHONDONTWRITEBYTECODE=1 \
+  dividend-healthcheck-dividendscope -m pytest -o addopts='' -p no:cacheprovider \
+  tests/ -m "not integration" -q --tb=short
+```
 
 ## Load the app locally without Docker
 
@@ -270,7 +307,15 @@ Google sign-up is invite-only by default when OAuth is configured. Put initial a
 
 ### Demo / test mode
 
-Without Google OAuth configured, the login screen offers **Continue as test user** — a demo workspace with sample holdings (KO, JNJ, O) and a **Test mode — quick tour** on Home. Useful for evaluating the app before setting up OAuth.
+The public **Demo** works with sample holdings before OAuth is set up. If Compose reports that portfolio access is locked, check that the host checkout contains `.streamlit/secrets.toml` with all five non-placeholder settings in `[auth]`. For `http://localhost:8501`, use `http://localhost:8501/oauth2callback` in the file and in Google Cloud. Use the deployed HTTPS URL for a hosted app.
+
+To verify that the running Compose container sees a complete configuration, run this from the checkout:
+
+```bash
+docker compose exec dividendscope python -c 'from auth.settings import auth_configured; print("OAuth configured:", auth_configured())'
+```
+
+If the setup state persists after editing the file, restart just the app with `docker compose restart dividendscope`. The separate test workspace appears when its test user option is enabled and the sign-in configuration allows it.
 
 ---
 
@@ -302,7 +347,8 @@ This matches the product story: **past dividends → current safety → future i
 | **Dividend income** | Home → section button | Monthly calendar, cash received, upcoming ex-dates |
 | **Dividend growth** | Home → section button | Per-share growth and trends across your holdings |
 | **Purchase journal** | Home → section button | Buy dates, lots, share counts |
-| **Deposits & benchmarks** | Home → section button | Monthly deposits, portfolio € value, comparison vs S&P 500 / SCHD / Dow / Nasdaq |
+| **Deposits & benchmarks** | Home → section button | Monthly deposits and benchmark comparison in USD. An empty account still opens this page |
+| **Growth screen** | Home → section button | Library pre-screen and optional model review; saved lists stay on the account |
 | **Research** | Home (S&P picker) | Analyze any S&P 500 symbol before you buy |
 | **Risk & watchlists** | Home + Sidebar | Clear Dividend Risk on Home; sidebar attention / timing after live reload |
 | **Manage portfolio** | Sidebar expander | Add/edit holdings, log purchases, monthly deposits |
@@ -369,7 +415,7 @@ Statuses: Lower observed risk · Monitor · High observed risk · Insufficient d
 | **Manage portfolio** edits | Queues `portfolio_db_refresh` — views update in background after saves |
 | **Per-tab Update** | Dashboard/holdings/dividends tabs queue live reload; journal/deposits clear section cache only |
 
-The UI paints immediately from cache; numbers refresh when the background job completes (sidebar shows progress).
+The UI paints immediately from cache; numbers refresh when the background job completes. **Background tasks** polls about every 2 seconds while a job is queued or running, including IBKR import, exchange-rate history, and Growth screen review.
 
 ### Holdings & Purchase Journal
 
@@ -386,8 +432,34 @@ The UI paints immediately from cache; numbers refresh when the background job co
 
 ### Deposits & Benchmarks
 
-- Log monthly deposits to track invested capital separately from gains
-- Compare portfolio total return against S&P 500 benchmark
+- An account with no deposit rows still opens this page. It points to an IBKR statement with Deposits & Withdrawals, or **Manage portfolio → Monthly evolution**.
+- History, deposits, and benchmark comparisons display in USD. Original EUR amounts stay in storage.
+- EUR-only history uses the latest European Central Bank reference rate on or before that month, then Yahoo market history, then a rate implied by earlier broker deposits. Converted amounts are estimates. When no dated rate exists, the dependent USD value stays blank.
+- Exchange-rate history loads in the background. **Background tasks** shows the provider and recent progress. If both sources fail, **Retry exchange rates** starts another lookup.
+- Benchmark charts compare the same monthly purchases with S&P 500, SCHD, Dow Jones, and Nasdaq. They use the stored months, so they start once the first deposit month exists.
+- Importing the same deposits and trades again reuses stored month-end values for the rest of that day. Remote price history is fetched only for months that still have no stored value. A changed deposit or trade refreshes the timeline from library prices.
+
+### IBKR import
+
+- Apply reads holdings, trades, dividends, and deposits from the statement.
+- Deposit checks use a dated reference rate for each month, not one rate for the whole book. Large differences, missing USD values, and conflicting overlapping totals are reported. Missing FX history is reported as unchecked.
+- A partial statement does not replace amounts already stored when the two conflict.
+- When statement trades do not explain an open position, the result names the estimated opening shares and their unverified date.
+- Each import result describes the checks from that run. Earlier discrepancies are not rewritten automatically.
+- Repeated fills from overlapping statements are stored on the purchase journal so the same execution is not applied twice.
+
+### Growth screen
+
+The screen is a watchlist built from the shared library. It is not a valuation.
+
+- Each run refreshes the S&P 500 constituent list, pre-screens the names that have library data, and reports missing, stale, or excluded names. If the live constituent refresh fails, the run says whether it used a cached or bundled list. The downloadable snapshot is the list that run used.
+- The pre-screen can use dividend growth, coverage, current business-growth indicators, and financial strength where those fields exist. A missing field adds no points and is never treated as a negative result.
+- **Maximum model reviews** limits provider requests. **Maximum stocks in the shortlist** limits how many results are kept. Review runs in the background, one request per selected stock, and reports failures and rate-limit stops.
+- The library does not contain verified fair-value ranges or forward catalysts, so valuation, forward growth, and near-term upside are unscored.
+- **Save Growth list** stores a named snapshot on the signed-in account after at least one model review succeeds. **Saved Growth lists and comparisons** can open those lists later, including when no model is configured.
+- Compare against a selected earlier list, or the latest saved run at or before the previous UTC day, seven days earlier, or one calendar month earlier. Saving is manual. Comparisons do not start a new model run. Price changes in a comparison are not investment returns.
+- A local model URL (`DIVIDENDSCOPE_LOCAL_LLM_URL`) is used before the cloud URL. Setting a URL does not check that the key or provider is reachable. In Docker Desktop, a local server on the host is typically `http://host.docker.internal:11434/v1`.
+- An administrator can use **Load missing S&P data** to fetch library documents for that run's constituent list, then run the screen again.
 
 ---
 
@@ -637,7 +709,6 @@ dividend-healthcheck/
 │   ├── deposits_store.py           # Monthly deposit store
 │   ├── dividend_universe.py        # Dividend Kings/Aristocrats universe helpers
 │   ├── sp500_universe.py           # S&P 500 constituent list helpers
-│   ├── benchmark_purchases_seed.py # Benchmark ETF monthly share purchase seed data
 │   ├── providers/                  # Per-source adapters (Yahoo, SEC, Stooq, snapshot)
 │   └── ...                         # Downloaders, seed data, fetch utilities
 │
@@ -727,8 +798,16 @@ DIVIDENDSCOPE_DISABLE_PRICE_SCHEDULER=1  # Legacy: force-disable even when ENABL
 DIVIDENDSCOPE_PRICE_REFRESH_SECONDS=1800 # Price refresh interval in seconds (default: 1800 = 30 min)
 DIVIDENDSCOPE_PRICE_STALE_MINUTES=45     # UI stale threshold for cached prices (default: 45)
 
+# Optional: Growth screen (local URL is used first; the endpoint must return structured JSON)
+# DIVIDENDSCOPE_LOCAL_LLM_URL=http://host.docker.internal:11434/v1
+# DIVIDENDSCOPE_LOCAL_LLM_MODEL=llama3.1
+# DIVIDENDSCOPE_LOCAL_LLM_API_KEY=
+DIVIDENDSCOPE_LLM_API_URL=https://openrouter.ai/api/v1/chat/completions
+DIVIDENDSCOPE_LLM_MODEL=openrouter/free
+# DIVIDENDSCOPE_LLM_API_KEY=your_openrouter_api_key
+
 # Optional: Auth overrides (also configurable via .streamlit/secrets.toml)
-DIVIDENDSCOPE_AUTH_DISABLE=0             # Bypass auth for local dev (default: 0)
+DIVIDENDSCOPE_AUTH_DISABLE=0             # Local single-user workspace (default: 0). Do not set this on a public host.
 DIVIDENDSCOPE_DEV_EMAIL=you@example.com  # Auto-login email when auth is disabled
 DIVIDENDSCOPE_ADMIN_EMAILS=admin@x.com   # Comma-separated admin email allow-list
 DIVIDENDSCOPE_ALLOWED_EMAILS=            # Comma-separated email allow-list (empty = allow all)

@@ -1,5 +1,5 @@
 """
-Contextual help UI — next-best action, empty states, help drawer, term tooltips.
+Contextual help UI — next-best action, empty states, and the help drawer.
 
 Business rules live in services/; this module only renders and navigates.
 """
@@ -10,7 +10,7 @@ from typing import Any
 
 import streamlit as st
 
-from services.dividend_terminology import DIVIDEND_TERM_LABELS, DIVIDEND_TERMS, term_help
+from services.dividend_terminology import DIVIDEND_TERM_LABELS, DIVIDEND_TERMS
 from services.guidance_analytics import track_guidance_event
 from services.next_best_action import NextBestAction, resolve_next_best_action
 from services.portfolio_onboarding import (
@@ -212,15 +212,6 @@ def render_actionable_empty_state(
                 navigate_guidance_route(secondary_action_route)
 
 
-def render_dividend_term_tooltip(term_id: str, *, label: str | None = None) -> None:
-    """Accessible term definition via Streamlit help / expander."""
-    text = term_help(term_id)
-    if not text:
-        return
-    shown = label or DIVIDEND_TERM_LABELS.get(term_id, term_id)
-    st.caption(f"**{shown}** — {text}")
-
-
 def render_dividend_terms_help(*, expanded: bool = False) -> None:
     with st.expander("Dividend terms", expanded=expanded):
         for term_id, definition in DIVIDEND_TERMS.items():
@@ -382,34 +373,83 @@ def render_import_capabilities_caption() -> None:
 
 
 def render_import_result_guidance(summary: dict[str, Any]) -> None:
-    """Post-import result panel with optional Review issues action."""
+    """Show the outcome, warnings and excluded rows recorded for this import."""
     st.markdown("##### Import result")
+    if summary.get("failed"):
+        st.error("Import did not complete successfully. Review the details below.")
+    else:
+        st.success("Import saved. Review any warnings and excluded dividend entries below.")
     st.markdown(
         f"- **Imported records:** {summary.get('imported_records', 0)}\n"
-        f"- **Skipped duplicates:** {summary.get('skipped_duplicates', 0)}\n"
-        f"- **Updated records:** {summary.get('updated_records', 0)}\n"
-        f"- **Records with warnings:** {summary.get('warning_count', 0)}\n"
+        f"- **Skipped duplicate dividends:** {summary.get('skipped_duplicates', 0)}\n"
+        f"- **Updated dividend records:** {summary.get('updated_records', 0)}\n"
         f"- **Date range:** {summary.get('date_range') or '—'}\n"
         f"- **Broker account:** {summary.get('broker_account_masked') or '—'}\n"
-        f"- **Currencies found:** {', '.join(summary.get('currencies') or []) or '—'}"
+        f"- **Base currency:** {', '.join(summary.get('currencies') or []) or '—'}"
     )
+    issues = summary.get("issues") or []
+    excluded = summary.get("excluded_dividends") or []
+    warnings = [issue for issue in issues if issue.get("level") in ("warning", "error")]
+    opening_estimates = [
+        issue
+        for issue in issues
+        if issue.get("level") == "info" and issue.get("section") == "Open Positions"
+    ]
+    if opening_estimates:
+        st.caption("Estimated opening shares are included in portfolio history:")
+        for issue in opening_estimates:
+            st.write(issue.get("message") or "Opening shares require verification.")
+    fx_notes = [
+        issue
+        for issue in issues
+        if issue.get("level") == "info"
+        and issue.get("section") == "Deposits & Withdrawals"
+        and (
+            "Could not check" in issue.get("message", "")
+            or "without a stored USD amount" in issue.get("message", "")
+        )
+    ]
+    for issue in fx_notes:
+        st.info(issue.get("message") or "Some deposit FX rates could not be verified.")
+    if summary.get("details_available"):
+        st.caption("These are the checks recorded when this import ran.")
     needs_review = (
         int(summary.get("warning_count") or 0) > 0
         or int(summary.get("blocking_error_count") or 0) > 0
         or str(summary.get("reconciliation_status") or "") not in ("SUCCESS", "UNKNOWN", "")
     )
-    if needs_review:
-        render_actionable_empty_state(
-            title="Some records need attention",
-            description=(
-                "Your import was saved, but some transactions could not be matched " "or validated."
-            ),
-            icon="⚠️",
-            primary_action_label="Review import issues",
-            primary_action_route="manage:import_issues",
-            secondary_action_label="How reconciliation works",
-            secondary_action_route="help:reconciliation",
-            key_prefix="import_warnings",
+    if not needs_review:
+        return
+    st.warning(
+        "Import checks found items to review. A warning does not necessarily mean a transaction was rejected."
+    )
+    if not summary.get("details_available"):
+        st.caption(f"Reported attention items (combined count): {summary.get('warning_count', 0)}")
+        st.info(
+            "Details were not saved for this earlier import. Upload the same statement to preview "
+            "its checks and excluded dividend entries; you do not need to apply it again. "
+            "Checks performed after import cannot be recovered from the preview."
+        )
+        return
+    st.caption("Detailed results are available for this session.")
+    st.markdown(f"**Warnings or errors: {len(warnings)}**")
+    for issue in warnings:
+        st.write(
+            f"{issue.get('section') or 'Import'}: {issue.get('message') or 'No details provided.'}"
+        )
+    st.markdown(f"**Dividend entries excluded from paid receipts: {len(excluded)}**")
+    for entry in excluded:
+        st.write(
+            f"{entry.get('symbol') or 'Unknown ticker'} · {entry.get('date') or 'Unknown date'} — {entry.get('reason') or 'Reason unavailable.'}"
+        )
+    if warnings or excluded:
+        st.caption(
+            "Compare the affected entries with your IBKR statement, including dates, "
+            "amounts and share counts. Review reversals against the broker's corrections."
+        )
+    if not warnings and not excluded:
+        st.info(
+            "No detailed issue was recorded for this import. Review the statement and import error above."
         )
 
 
@@ -426,6 +466,9 @@ def persist_import_apply_guidance(
     date_range: str | None = None,
     currencies: list[str] | None = None,
     broker_account_masked: str | None = None,
+    issues: list[dict[str, str]] | None = None,
+    excluded_dividends: list[dict[str, str]] | None = None,
+    details_available: bool = False,
 ) -> dict[str, Any]:
     record_import_guidance_summary(
         st.session_state,
@@ -440,6 +483,9 @@ def persist_import_apply_guidance(
         date_range=date_range,
         currencies=currencies,
         broker_account_masked=broker_account_masked,
+        issues=issues,
+        excluded_dividends=excluded_dividends,
+        details_available=details_available,
     )
     summary = dict(st.session_state.get(LAST_IMPORT_SUMMARY_KEY) or {})
     if successful:

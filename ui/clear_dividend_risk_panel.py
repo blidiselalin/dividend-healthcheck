@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
+from html import escape
 from typing import Any
 
 from services.clear_dividend_risk import (
@@ -26,6 +27,7 @@ from services.clear_dividend_risk import (
     assess_holdings_dividend_risk,
     assess_portfolio_dividend_income_risk,
     build_high_value_dividend_risk_alerts,
+    dividend_history_alerts,
     evidence_from_stock_data,
     evidence_from_stock_document,
     load_risk_evidence_batch,
@@ -391,11 +393,31 @@ class PortfolioClearRiskTableRow:
 
 
 @dataclass(frozen=True)
+class HoldingDividendAlerts:
+    symbol: str
+    alerts: tuple[DividendRiskAlert, ...]
+
+
+@dataclass(frozen=True)
 class PortfolioClearRiskView:
     portfolio: PortfolioDividendIncomeRisk
     table_rows: tuple[PortfolioClearRiskTableRow, ...]
     assessments: dict[str, HoldingDividendRiskAssessment]
     alerts: tuple[DividendRiskAlert, ...] = ()
+    history_alerts: tuple[HoldingDividendAlerts, ...] = ()
+
+
+def _history_alert_priority(alert: DividendRiskAlert) -> tuple[int, float]:
+    if alert.code == "ALERT_DIVIDEND_REDUCTION":
+        return (0 if alert.severity == "high" else 1, alert.observed_value or 0.0)
+    return (
+        {
+            "ALERT_DIVIDEND_HISTORY_OVERDUE": 2,
+            "ALERT_DIVIDEND_NO_ANNUAL_INCREASE": 3,
+            "ALERT_DIVIDEND_GROWTH_SLOWED": 4,
+        }.get(alert.code, 5),
+        0.0,
+    )
 
 
 def concentration_label(level: ConcentrationLevel) -> str:
@@ -442,6 +464,7 @@ def build_portfolio_clear_dividend_risk(
     vector_docs: Mapping[str, Any] | None = None,
     stock_by_symbol: Mapping[str, Any] | None = None,
     yield_channels: Mapping[str, Any] | None = None,
+    open_symbols: set[str] | None = None,
     today: date | None = None,
 ) -> PortfolioClearRiskView:
     """
@@ -450,16 +473,15 @@ def build_portfolio_clear_dividend_risk(
     Prefer vector documents for dividend-history cut detection.
     Yield channels (Weiss) refine absolute yield into value vs trap context.
     """
-    company_by_symbol: dict[str, str] = {}
-    symbols: list[str] = []
+    row_by_symbol: dict[str, Any] = {}
     for row in rows:
-        symbol = str(getattr(row, "ticker", "") or "").upper()
-        if not symbol:
+        symbol = str(getattr(row, "ticker", "") or "").strip().upper()
+        if not symbol or (open_symbols is not None and symbol not in open_symbols):
             continue
         if getattr(row, "shares", None) is not None and float(row.shares) <= 0:
             continue
-        company_by_symbol[symbol] = str(getattr(row, "company", None) or symbol).strip()
-        symbols.append(symbol)
+        row_by_symbol[symbol] = row
+    symbols = list(row_by_symbol)
 
     # Prefer batch-loaded market documents — never reconstruct evidence from UI rows.
     cached_docs = {
@@ -480,14 +502,7 @@ def build_portfolio_clear_dividend_risk(
             evidence_by_symbol[symbol] = DividendRiskEvidence(
                 symbol=symbol,
                 security_type=SecurityType.UNKNOWN,
-                sector=next(
-                    (
-                        getattr(row, "sector", None)
-                        for row in rows
-                        if str(getattr(row, "ticker", "")).upper() == symbol
-                    ),
-                    None,
-                ),
+                sector=getattr(row_by_symbol[symbol], "sector", None),
             )
 
     assessments = assess_holdings_dividend_risk(
@@ -496,8 +511,7 @@ def build_portfolio_clear_dividend_risk(
         yield_channels=yield_channels,
     )
     inputs: list[PortfolioHoldingIncomeInput] = []
-    for row in rows:
-        symbol = str(getattr(row, "ticker", "") or "").upper()
+    for symbol, row in row_by_symbol.items():
         if symbol not in assessments:
             continue
         inputs.append(
@@ -522,7 +536,9 @@ def build_portfolio_clear_dividend_risk(
         table.append(
             PortfolioClearRiskTableRow(
                 symbol=item.symbol,
-                company=company_by_symbol.get(item.symbol, item.symbol),
+                company=str(
+                    getattr(row_by_symbol[item.symbol], "company", None) or item.symbol
+                ).strip(),
                 estimated_annual_income=income,
                 income_share_pct=round(share, 1),
                 sustainability_status=assessment.risk_label,
@@ -548,11 +564,20 @@ def build_portfolio_clear_dividend_risk(
         )
     )
     alerts = build_high_value_dividend_risk_alerts(portfolio)
+    history_alerts = [
+        HoldingDividendAlerts(symbol, tuple(sorted(holding_alerts, key=_history_alert_priority)))
+        for symbol, evidence in evidence_by_symbol.items()
+        if (holding_alerts := dividend_history_alerts(evidence, today=today))
+    ]
+    history_alerts.sort(
+        key=lambda holding: (*_history_alert_priority(holding.alerts[0]), holding.symbol)
+    )
     return PortfolioClearRiskView(
         portfolio=portfolio,
         table_rows=tuple(table),
         assessments=assessments,
         alerts=alerts,
+        history_alerts=tuple(history_alerts),
     )
 
 
@@ -754,6 +779,33 @@ def _render_concentration_summary(
         st.caption("High yield vs history ≈ value unless coverage is stressed")
 
 
+def _dividend_alert_table_markup(holdings: Sequence[HoldingDividendAlerts]) -> str:
+    rows = []
+    for rank, holding in enumerate(holdings, start=1):
+        details = "".join(
+            f"<li><strong>{escape(alert.title)}</strong> · {escape(alert.message)}</li>"
+            for alert in holding.alerts
+        )
+        rows.append(
+            f'<tr><td>{rank}</td><th scope="row">{escape(holding.symbol)}</th>'
+            f"<td><ul>{details}</ul></td></tr>"
+        )
+    return (
+        "<style>"
+        ".ds-dividend-alert-table { width: 100%; border-collapse: collapse; }"
+        ".ds-dividend-alert-table th, .ds-dividend-alert-table td {"
+        " padding: 0.5rem; text-align: left; vertical-align: top;"
+        " border-bottom: 1px solid var(--ds-border, #7d838b); }"
+        ".ds-dividend-alert-table ul { margin: 0; padding-inline-start: 1.2rem;"
+        " overflow-wrap: anywhere; }"
+        "</style>"
+        '<table class="ds-dividend-alert-table" aria-label="Ranked dividend alerts">'
+        '<thead><tr><th scope="col">Rank</th><th scope="col">Ticker</th>'
+        '<th scope="col">Alerts and evidence</th></tr></thead>'
+        f'<tbody>{"".join(rows)}</tbody></table>'
+    )
+
+
 def render_portfolio_clear_dividend_risk(
     rows: Sequence[Any],
     *,
@@ -768,13 +820,13 @@ def render_portfolio_clear_dividend_risk(
     import pandas as pd
     import streamlit as st
 
+    from services.portfolio_open_holdings import open_portfolio_symbols
+    from services.portfolio_session import is_demo_session
     from ui.design_system import (
-        close_table_container,
         render_disclaimer_banner,
         render_home_panel,
         render_html,
         render_section_header,
-        wrap_table_container,
     )
     from ui.session_keys import HOME_CLEAR_DIVIDEND_RISK_TABLE_KEY
 
@@ -799,9 +851,20 @@ def render_portfolio_clear_dividend_risk(
         vector_docs=vector_docs,
         stock_by_symbol=stock_by_symbol,
         yield_channels=yield_channels,
+        open_symbols=None if is_demo_session() else open_portfolio_symbols(),
     )
     portfolio = view.portfolio
     nav_tickers = [row.symbol for row in view.table_rows]
+
+    with st.expander("Dividend alerts", expanded=bool(view.history_alerts)):
+        if view.history_alerts:
+            st.caption(
+                "Payout decreases rank first, followed by overdue updates, "
+                "no increase in 12 months, and slower growth."
+            )
+            render_html(_dividend_alert_table_markup(view.history_alerts))
+        else:
+            st.caption("No alerts in the available dividend history.")
 
     render_home_panel(
         "Dividend income risk",
@@ -850,7 +913,6 @@ def render_portfolio_clear_dividend_risk(
 
     with st.expander("All holdings · income & evidence", expanded=bool(watch_items)):
         st.caption("Select a row to open holding evidence. Sorted by risk severity.")
-        wrap_table_container()
         frame = pd.DataFrame(portfolio_table_records(view.table_rows))
         selection = st.dataframe(
             frame,
@@ -876,7 +938,6 @@ def render_portfolio_clear_dividend_risk(
                 "Action": st.column_config.TextColumn(width="small"),
             },
         )
-        close_table_container()
 
         selected_rows = getattr(getattr(selection, "selection", None), "rows", None) or []
         if selected_rows:

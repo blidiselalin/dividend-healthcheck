@@ -199,7 +199,7 @@ def render_onboarding_checklist(*, expanded: bool | None = None) -> None:
         st.markdown(
             """
             - **Purchase** tab — log buy dates for cost-basis history
-            - **Monthly evolution** tab — record deposits and end-of-month portfolio value (€)
+            - **Monthly evolution** tab — record deposits and end-of-month portfolio value (USD)
             - **Assistant** in the sidebar — FAQ and app help
             - **S&P research** picker on Home — analyze a symbol before you buy
             """

@@ -68,12 +68,16 @@ def test_sync_records_paid_dividends_and_updates_holding(tmp_path: Path) -> None
     portfolio.upsert_holding("KO", shares=10, avg_cost_per_share=50.0)
     journal.add_purchase("KO", date(2024, 1, 1), 48.0)
 
+    progress: list[tuple[float, str]] = []
     with patch(
         "services.portfolio_dividend_sync_service._load_documents",
         return_value={"KO": _doc_with_dividends()},
     ):
-        stats = sync_received_dividends(db_path=db)
+        stats = sync_received_dividends(
+            db_path=db, progress_callback=lambda value, text: progress.append((value, text))
+        )
 
+    assert any("Checked dividends KO" in message for _, message in progress)
     assert stats.receipts_added == 2
     holding = portfolio.get_holding("KO")
     assert holding is not None

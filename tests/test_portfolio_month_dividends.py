@@ -21,10 +21,9 @@ from services.portfolio_dividend_sync_service import sync_received_dividends
 from services.portfolio_month_dividends import (
     CurrentMonthPaidDividends,
     current_month_paid_dividends,
-    gross_paid_in_calendar_month,
     month_label_for,
-    net_paid_in_calendar_month,
     net_received_through,
+    receipt_totals_for_month,
 )
 from ui.theme import PORTFOLIO_SECTION_LABELS, resolve_portfolio_section_label
 
@@ -140,7 +139,7 @@ def test_month_label_for_may_2026() -> None:
     assert month_label_for(date(2026, 5, 19)) == "May 2026"
 
 
-def test_gross_paid_in_calendar_month_empty_db(tmp_path: Path) -> None:
+def test_receipt_totals_for_month_empty_db(tmp_path: Path) -> None:
     import sqlite3
 
     from data_ingestion.dividend_receipt_store import DividendReceiptStore
@@ -149,7 +148,7 @@ def test_gross_paid_in_calendar_month_empty_db(tmp_path: Path) -> None:
     with sqlite3.connect(db) as connection:
         connection.execute("CREATE TABLE holdings (symbol TEXT PRIMARY KEY)")
 
-    gross, count = gross_paid_in_calendar_month(
+    gross, count, _net = receipt_totals_for_month(
         2026,
         5,
         through=date(2026, 5, 19),
@@ -159,7 +158,7 @@ def test_gross_paid_in_calendar_month_empty_db(tmp_path: Path) -> None:
     assert count == 0
 
 
-def test_gross_paid_in_calendar_month_filters_to_open_symbols(tmp_path: Path) -> None:
+def test_receipt_totals_for_month_filters_to_open_symbols(tmp_path: Path) -> None:
     from data_ingestion.dividend_receipt_store import DividendReceiptStore
 
     db = tmp_path / "portfolio.db"
@@ -183,13 +182,13 @@ def test_gross_paid_in_calendar_month_filters_to_open_symbols(tmp_path: Path) ->
         source="ibkr",
     )
 
-    gross_all, count_all = gross_paid_in_calendar_month(
+    gross_all, count_all, _net = receipt_totals_for_month(
         2026,
         5,
         through=date(2026, 5, 31),
         store=store,
     )
-    gross_open, count_open = gross_paid_in_calendar_month(
+    gross_open, count_open, _net = receipt_totals_for_month(
         2026,
         5,
         through=date(2026, 5, 31),
@@ -216,13 +215,10 @@ def test_current_month_card_uses_open_holdings_only(monkeypatch: pytest.MonkeyPa
     )
     seen: dict[str, set[str] | None] = {}
 
-    def _gross(*args: object, **kwargs: object) -> tuple[float, int]:
+    def _totals(*args: object, **kwargs: object) -> tuple[float, int, float]:
         symbols = kwargs.get("symbols")
         seen["symbols"] = symbols if isinstance(symbols, set) else None
-        return 10.0, 1
-
-    def _net(*args: object, **kwargs: object) -> float:
-        return 8.5
+        return 10.0, 1, 8.5
 
     monkeypatch.setattr(
         "services.portfolio_month_dividends.create_portfolio_context",
@@ -234,8 +230,7 @@ def test_current_month_card_uses_open_holdings_only(monkeypatch: pytest.MonkeyPa
         "services.portfolio_dividend_cash.resolve_dividend_documents",
         lambda *args, **kwargs: ({}, {}),
     )
-    monkeypatch.setattr("services.portfolio_month_dividends.gross_paid_in_calendar_month", _gross)
-    monkeypatch.setattr("services.portfolio_month_dividends.net_paid_from_receipts", _net)
+    monkeypatch.setattr("services.portfolio_month_dividends.receipt_totals_for_month", _totals)
 
     paid = current_month_paid_dividends(rows=[], reference_date=date(2026, 6, 10))
 
@@ -245,15 +240,6 @@ def test_current_month_card_uses_open_holdings_only(monkeypatch: pytest.MonkeyPa
     assert paid.net_usd == 8.5
     assert paid.net_is_estimate is False
     assert paid.scope == "open_holdings"
-
-
-def test_net_paid_in_calendar_month_from_seed(tmp_path: Path) -> None:
-    from data_ingestion.dividend_income_store import DividendIncomeStore
-
-    db = tmp_path / "portfolio.db"
-    store = DividendIncomeStore(db, seed=True)
-    assert net_paid_in_calendar_month(2026, 4, store=store) == 342.52
-    assert net_paid_in_calendar_month(2026, 5, store=store) is None
 
 
 def test_portfolio_section_labels_renamed() -> None:
@@ -333,7 +319,7 @@ def test_compute_month_received_uses_journal_shares_and_pay_date(
         {"KO": doc},
         reference_date=date(2026, 6, 19),
     )
-    assert count == 2
+    assert count == 1
     assert gross == pytest.approx(31.95, rel=0.01)
 
 
@@ -376,8 +362,8 @@ def test_current_month_paid_prefers_synced_receipts_over_compute(
         )(),
     )
     monkeypatch.setattr(
-        "services.portfolio_month_dividends.gross_paid_in_calendar_month",
-        lambda *args, **kwargs: (489.22, 12),
+        "services.portfolio_month_dividends.receipt_totals_for_month",
+        lambda *args, **kwargs: (489.22, 12, 430.0),
     )
     monkeypatch.setattr(
         "services.portfolio_month_dividends.compute_month_received_from_holdings",
@@ -447,41 +433,56 @@ def test_sync_stores_gross_and_net_monthly_totals(tmp_path: Path) -> None:
     assert april.net_usd == pytest.approx(4.31, rel=0.01)
 
 
-def test_current_month_paid_returns_zero_snapshot_for_rows(
+def test_current_month_paid_excludes_receipts_when_all_positions_are_closed(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
 
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_dividend_cash import resolve_month_dividend_cash
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("KO", shares=10, avg_cost_per_share=50.0)
+    ctx.receipts.upsert_broker_receipt(
+        symbol="KO",
+        ex_date=date(2026, 5, 28),
+        pay_date=date(2026, 6, 5),
+        per_share_usd=0.5,
+        shares_held=10,
+        gross_usd=5,
+        withholding_usd=0.5,
+        net_usd=4.5,
+        dedup_key="ko-jun",
+    )
+    ctx.portfolio.drop_holding("KO")
     monkeypatch.setattr(
         "services.portfolio_month_dividends.create_portfolio_context",
-        lambda: type(
-            "Ctx",
-            (),
-            {"portfolio": type("Store", (), {"list_open_holdings": lambda self: []})()},
-        )(),
-    )
-    monkeypatch.setattr(
-        "services.portfolio_month_dividends.gross_paid_in_calendar_month",
-        lambda *args, **kwargs: (0.0, 0),
-    )
-    monkeypatch.setattr(
-        "services.portfolio_month_dividends.net_paid_in_calendar_month",
-        lambda *args, **kwargs: None,
-    )
-    monkeypatch.setattr(
-        "services.portfolio_month_dividends.gross_paid_in_synced_month",
-        lambda *args, **kwargs: None,
+        lambda: ctx,
     )
 
+    today = date(2026, 6, 10)
     snapshot = current_month_paid_dividends(
         rows=[SimpleNamespace(ticker="KO", ex_dividend_date=None, dividend_pay_date=None)],
-        reference_date=date(2026, 6, 10),
+        reference_date=today,
     )
     assert snapshot is not None
     assert snapshot.gross_usd == 0.0
     assert snapshot.net_usd is None
-    assert snapshot.through_date == date(2026, 6, 10)
+    assert snapshot.through_date == today
     assert snapshot.through_label == "through 10 Jun"
+    assert snapshot.payer_count == 0
+    cash = resolve_month_dividend_cash(
+        year=2026,
+        month=6,
+        through=today,
+        holdings=ctx.portfolio.list_open_holdings(),
+        vector_docs={},
+        receipt_store=ctx.receipts,
+    )
+    assert cash.gross_usd == 0.0
+    assert cash.payer_count == 0
+    assert ctx.receipts.monthly_gross_totals()[(2026, 6)] == 5.0
 
 
 def test_current_month_paid_through_label() -> None:

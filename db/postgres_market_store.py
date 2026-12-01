@@ -32,6 +32,10 @@ _PORTFOLIO_JSON_KEYS = (
 )
 
 
+def _shared_market_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    return {key: value for key, value in payload.items() if key not in _PORTFOLIO_JSON_KEYS}
+
+
 class PostgresMarketStore:
     """Persist StockDocument payloads as JSONB in PostgreSQL."""
 
@@ -55,7 +59,7 @@ class PostgresMarketStore:
             for doc in documents:
                 if not isinstance(doc, StockDocument):
                     continue
-                payload = sanitize_for_json(doc.to_full_dict())
+                payload = sanitize_for_json(_shared_market_fields(doc.to_full_dict()))
                 symbol = doc.symbol.upper()
                 conn.execute(
                     """
@@ -89,10 +93,10 @@ class PostgresMarketStore:
 
     def patch_portfolio_metadata(self, documents: list[Any]) -> list[str]:
         """
-        Update portfolio overlay fields on stock_documents only.
+        Register market symbols referenced by portfolios in the shared library.
 
-        Does not write ``stock_price_history`` / ``stock_dividend_history`` — yield
-        channel data stays in the shared market library ingest pipeline.
+        Portfolio values stay in per-user tables. Price and dividend history
+        continue to use the market library ingest pipeline.
         """
         from data_ingestion.models import StockDocument
         from db.connection import ensure_schema, get_connection
@@ -107,11 +111,9 @@ class PostgresMarketStore:
                 if not isinstance(doc, StockDocument):
                     continue
                 symbol = doc.symbol.upper()
-                payload = doc.to_full_dict()
-                overlay = {key: payload[key] for key in _PORTFOLIO_JSON_KEYS if key in payload}
+                overlay = {"symbol": symbol}
                 if doc.name and doc.name.strip() and doc.name != symbol:
                     overlay["name"] = doc.name
-                overlay["symbol"] = symbol
                 if doc.source:
                     overlay["source"] = doc.source.value
                 conn.execute(
@@ -322,8 +324,8 @@ def _document_from_row(row: Any, *, conn: Any = None) -> Any:  # noqa: C901
     if not row:
         return None
 
-    # Portfolio overlays may precede enrichment and omit document identity fields.
-    payload = dict(row["document"] or {})
+    # Placeholder symbols may precede enrichment and omit document identity fields.
+    payload = _shared_market_fields(row["document"] or {})
     payload["symbol"] = payload.get("symbol") or row["symbol"]
     payload["name"] = payload.get("name") or payload["symbol"]
     doc = StockDocument.from_dict(payload)

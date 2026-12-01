@@ -10,7 +10,12 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from services.portfolio_analysis_preload import PortfolioAnalysisPreload
-from services.portfolio_attention_service import PortfolioAttentionService
+from services.portfolio_attention_service import (
+    AttentionItem,
+    AttentionSummary,
+    PortfolioAttentionService,
+)
+from services.portfolio_context import create_portfolio_context
 from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_risk_monitor_service import PortfolioRiskMonitorService
 from services.yield_channel_chart import YieldChannelData
@@ -19,6 +24,15 @@ from ui.portfolio_risk_panel import (
     get_cached_attention_summary,
     refresh_portfolio_risks,
 )
+
+
+@pytest.fixture(autouse=True)
+def risk_portfolio(tmp_path, monkeypatch):
+    path = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=path)
+    ctx.portfolio.upsert_holding("ARE", shares=10.0, avg_cost_per_share=120.0)
+    monkeypatch.setattr("auth.user_context.resolve_portfolio_db_path", lambda: path)
+    return ctx
 
 
 def _row(**overrides: Any) -> PortfolioDetailRow:
@@ -201,8 +215,6 @@ def test_apply_yield_preload_rebuilds_risk_watchlist(monkeypatch: pytest.MonkeyP
 def test_get_cached_attention_summary_accepts_attention_summary_object(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from services.portfolio_attention_service import AttentionSummary
-
     session = {
         SESSION_SUMMARY_KEY: AttentionSummary(reference_date=date(2026, 5, 13)),
         "portfolio_details_rows": [_row()],
@@ -213,6 +225,44 @@ def test_get_cached_attention_summary_accepts_attention_summary_object(
 
     assert cached is not None
     assert cached.reference_date == date(2026, 5, 13)
+
+
+def test_late_price_refresh_cannot_restore_a_closed_holding(risk_portfolio, monkeypatch) -> None:
+    from services.deferred_startup import _apply_live_reload
+    from ui.portfolio_risk_panel import store_portfolio_payload
+
+    risk_portfolio.portfolio.upsert_holding("AMCR", shares=10.0, avg_cost_per_share=10.0)
+    rows = [_row(), _row(ticker="AMCR")]
+    preload = PortfolioAnalysisPreload.from_caches(yield_channels={"AMCR": _yield_channel()})
+    previous = AttentionSummary(
+        risk_items=[
+            AttentionItem(
+                symbol="AMCR",
+                company="Amcor",
+                severity="high",
+                score=3,
+                categories=("Exposure",),
+                reasons=("Stale cached alert",),
+            )
+        ]
+    )
+    session: dict[str, Any] = {SESSION_SUMMARY_KEY: previous}
+    monkeypatch.setattr("streamlit.session_state", session)
+    monkeypatch.setattr("ui.portfolio_risk_panel.save_session_cache", lambda **_kwargs: None)
+    monkeypatch.setattr("services.portfolio_ui_cache.save_session_cache", lambda **_kwargs: None)
+    store_portfolio_payload(rows, preload)
+    assert {row.ticker for row in session["portfolio_details_rows"]} == {"ARE", "AMCR"}
+
+    risk_portfolio.portfolio.drop_holding("AMCR")
+    assert get_cached_attention_summary().risk_items == []
+
+    _apply_live_reload({"rows": rows, "preload": preload, "prices_only": True})
+    assert [row.ticker for row in session["portfolio_details_rows"]] == ["ARE"]
+    assert "AMCR" not in session["portfolio_yield_cache"]
+
+    risk_portfolio.portfolio.drop_holding("ARE")
+    summary = PortfolioAttentionService().build_summary(rows, preload)
+    assert summary.risk_items == summary.dividend_items == summary.opportunity_items == []
 
 
 def test_portfolio_details_view_imports_refresh_portfolio_risks() -> None:

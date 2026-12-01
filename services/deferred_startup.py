@@ -4,6 +4,7 @@ Defer heavy startup work to background threads so the UI paints immediately.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
 from typing import Any
 
@@ -24,6 +25,8 @@ from utils.logging_config import get_logger
 
 logger = get_logger("dividendscope.deferred")
 
+JOB_RESEARCH_SCREEN = "research_screen"
+JOB_IBKR_IMPORT = "ibkr_import"
 JOB_DIVIDEND_SYNC = "dividend_sync"
 JOB_YIELD_PRELOAD = "yield_preload"
 JOB_WARM_PORTFOLIO = "warm_portfolio"
@@ -36,6 +39,9 @@ JOB_ENSURE_SP500 = "ensure_sp500"
 JOB_ENSURE_TOP_DIVIDEND = "ensure_top_dividend"
 JOB_PRICE_REFRESH = "price_refresh"
 JOB_PORTFOLIO_DB_REFRESH = "portfolio_db_refresh"
+JOB_FX_HISTORY = "fx_history"
+JOB_DEPOSIT_VALUATIONS = "deposit_valuations"
+JOB_BENCHMARK_PRICES = "benchmark_prices"
 
 # Session markers: sync portfolio UI after the backend price-refresh schedule.
 _UI_APPLIED_LIBRARY_PRICE_REFRESH_AT = "_ui_applied_library_price_refresh_at"
@@ -46,7 +52,9 @@ def apply_background_results() -> list[str]:
     """Merge completed background jobs into Streamlit session state."""
     import streamlit as st
 
-    handlers = {
+    handlers: dict[str, Callable[[Any], None]] = {
+        JOB_RESEARCH_SCREEN: _apply_research_screen,
+        JOB_IBKR_IMPORT: _apply_ibkr_import,
         JOB_DIVIDEND_SYNC: _apply_dividend_sync,
         JOB_YIELD_PRELOAD: _apply_yield_preload,
         JOB_WARM_PORTFOLIO: _apply_warm_portfolio,
@@ -59,8 +67,11 @@ def apply_background_results() -> list[str]:
         JOB_ENSURE_TOP_DIVIDEND: _apply_ensure_top_dividend,
         JOB_PRICE_REFRESH: _apply_price_refresh,
         JOB_PORTFOLIO_DB_REFRESH: _apply_portfolio_db_refresh,
+        JOB_FX_HISTORY: _apply_fx_history,
+        JOB_DEPOSIT_VALUATIONS: _apply_deposits_history,
+        JOB_BENCHMARK_PRICES: _apply_deposits_history,
     }
-    applied_kinds = apply_completed_jobs(handlers)  # type: ignore[arg-type]
+    applied_kinds = apply_completed_jobs(handlers)
     if applied_kinds:
         st.session_state["_background_jobs_applied"] = True
     return applied_kinds
@@ -102,11 +113,65 @@ def _library_reload_needed() -> bool:
         return False
 
 
+def schedule_fx_history(*, force: bool = False) -> str | None:
+    """Fetch exchange-rate history without blocking a Streamlit rerun."""
+    from services.fx_rate_service import refresh_fx_history
+
+    def _worker(progress: ProgressCallback) -> dict[str, object]:
+        return refresh_fx_history(progress, force=force)
+
+    return start_job(JOB_FX_HISTORY, "Loading EUR/USD history", _worker)
+
+
+def _apply_fx_history(result: dict[str, object]) -> None:
+    # The immutable public rate series is cached by the worker process.
+    logger.info("FX history available: %s observations", result.get("count", 0))
+
+
+def schedule_deposits_history(*, force: bool = False) -> bool:
+    """Fill saved portfolio and benchmark history in separate workers."""
+    if _job_running(JOB_IBKR_IMPORT):
+        return False
+
+    def _value_portfolio(progress: ProgressCallback) -> int:
+        from services.portfolio_context import create_portfolio_context
+        from services.portfolio_timeline_service import backfill_monthly_portfolio_eur
+
+        ctx = create_portfolio_context()
+        updated, _issues = backfill_monthly_portfolio_eur(
+            ctx,
+            db_path=ctx.db_path,
+            preserve_history=True,
+            progress=lambda message, amount: progress(amount, message),
+        )
+        progress(1.0, f"Saved {updated} monthly portfolio values")
+        return updated
+
+    def _refresh_benchmarks(progress: ProgressCallback) -> int:
+        from services.portfolio_benchmark_service import PortfolioBenchmarkService
+
+        written = PortfolioBenchmarkService().refresh_benchmark_prices(
+            force=force, progress=progress
+        )
+        count = sum(written.values())
+        progress(1.0, f"Saved {count} benchmark prices")
+        return count
+
+    start_job(JOB_DEPOSIT_VALUATIONS, "Updating portfolio history", _value_portfolio)
+    start_job(JOB_BENCHMARK_PRICES, "Updating benchmark prices", _refresh_benchmarks)
+    return True
+
+
+def _apply_deposits_history(saved: int) -> None:
+    # Records are already committed by the worker and read on the next page render.
+    logger.info("Deposit history refresh saved %d records", saved)
+
+
 def schedule_startup_tasks(*, is_demo: bool, has_holdings: bool) -> None:
     """Queue startup jobs that should not block the first UI paint."""
     from services.background_task_prefs import auto_background_tasks_enabled
 
-    if not auto_background_tasks_enabled():
+    if not auto_background_tasks_enabled() or _job_running(JOB_IBKR_IMPORT):
         return
 
     if is_demo or not has_holdings:
@@ -259,7 +324,7 @@ def schedule_dividend_sync_if_needed() -> None:
             maybe_sync_received_dividends,
         )
 
-        stats = maybe_sync_received_dividends()
+        stats = maybe_sync_received_dividends(progress_callback=progress)
         progress(1.0, "Dividend sync complete")
         return stats
 
@@ -275,7 +340,7 @@ def schedule_forced_dividend_sync() -> None:
             maybe_sync_received_dividends,
         )
 
-        stats = maybe_sync_received_dividends(force=True)
+        stats = maybe_sync_received_dividends(force=True, progress_callback=progress)
         progress(1.0, "Dividend sync complete")
         return stats
 
@@ -442,12 +507,112 @@ def schedule_portfolio_warm_if_needed() -> None:
     start_job(JOB_WARM_PORTFOLIO, "Loading portfolio", _worker)
 
 
+def schedule_research_screen(
+    *, target: Any, review_limit: int, shortlist_size: int = 10
+) -> str | None:
+    """Refresh the S&P snapshot and review its eligible stocks without blocking the UI."""
+    import uuid
+
+    run_id = uuid.uuid4().hex
+
+    def _worker(progress: ProgressCallback) -> dict[str, Any]:
+        import hashlib
+
+        from services.research_screen import prepare_sp500_screen, run_screen, screen_prompt
+
+        prompt_fingerprint = hashlib.sha256(screen_prompt().encode("utf-8")).hexdigest()[:16]
+        candidates, report = prepare_sp500_screen(on_progress=progress)
+        selected = candidates[: max(0, review_limit)]
+        progress(
+            0.1, f"Pre-screened {len(candidates)} eligible S&P stocks; reviewing {len(selected)}…"
+        )
+        from datetime import date
+
+        rows, failures = run_screen(
+            selected,
+            target=target,
+            as_of=date.fromisoformat(report["as_of_date"]),
+            max_results=shortlist_size,
+            on_progress=lambda done, total, symbol: progress(
+                0.1 + 0.9 * done / max(total, 1), f"Reviewing {symbol} · {done}/{total} complete"
+            ),
+        )
+        not_attempted = sum(reason.startswith("Not reviewed:") for reason in failures.values())
+        attempted = len(selected) - not_attempted
+        report.update(
+            {
+                "run_id": run_id,
+                "shortlist_size": shortlist_size,
+                "selected_count": len(selected),
+                "attempted_count": attempted,
+                "successful_count": attempted - (len(failures) - not_attempted),
+                "failures": failures,
+                "rows": rows,
+                "model_kind": target.kind,
+                "model_name": target.model,
+                "prompt_fingerprint": prompt_fingerprint,
+                "prescreen_version": "1",
+            }
+        )
+        return report
+
+    return start_job(JOB_RESEARCH_SCREEN, "Screening S&P 500", _worker)
+
+
+def _apply_research_screen(result: dict[str, Any]) -> None:
+    import streamlit as st
+
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+
+    st.session_state["research_screen_report"] = result
+    if result.get("successful_count", 0) > 0:
+        st.session_state[RESEARCH_SCREEN_RESULT_KEY] = result.get("rows") or []
+        st.session_state["research_screen_result_report"] = result
+
+
+def schedule_ibkr_import(
+    content: str | bytes,
+    *,
+    mode: Any,
+    meta: Any,
+    reconcile_positions: bool = False,
+) -> str | None:
+    """Apply an uploaded statement off the UI thread, with per-user job progress."""
+    if has_active_jobs():
+        return None
+
+    def _worker(progress: ProgressCallback) -> dict[str, Any]:
+        from services.portfolio_broker_import_service import apply_import
+
+        try:
+            result = apply_import(
+                content,
+                mode=mode,
+                reconcile_positions=reconcile_positions,
+                progress=lambda message, value: progress(value, message),
+            )
+            return {"result": result, "meta": meta}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("IBKR import failed")
+            return {"error": str(exc), "meta": meta}
+
+    return start_job(JOB_IBKR_IMPORT, "Importing IBKR statement", _worker)
+
+
+def _apply_ibkr_import(result: dict[str, Any]) -> None:
+    from ui.portfolio_manage_panel import apply_ibkr_import_result
+
+    apply_ibkr_import_result(result)
+
+
 def schedule_portfolio_refresh(*, live_prices: bool = False) -> str | None:
     """
     Queue a portfolio reload after DB edits or fingerprint drift.
 
     Fast (library) reload by default; ``live_prices=True`` fetches live quotes + charts.
     """
+    if _job_running(JOB_IBKR_IMPORT):
+        return None
     if live_prices:
         if _job_running(JOB_PORTFOLIO_DB_REFRESH) or _job_running(JOB_WARM_PORTFOLIO):
             return None
@@ -628,7 +793,9 @@ def schedule_hourly_market_update(*, enrich_limit: int = 40) -> str | None:
     )
 
 
-def schedule_ensure_sp500(*, limit: int | None = None) -> str | None:
+def schedule_ensure_sp500(
+    *, limit: int | None = None, symbols: list[str] | None = None
+) -> str | None:
     """Admin-triggered ingest of missing S&P 500 symbols into analysed stocks."""
     from auth.user_context import is_app_admin
 
@@ -644,7 +811,7 @@ def schedule_ensure_sp500(*, limit: int | None = None) -> str | None:
         def _cb(msg: str, current: int, total: int) -> None:
             progress(current / total if total else 0.05, msg)
 
-        stats = ensure_sp500_in_vectordb(limit=limit, progress_callback=_cb)
+        stats = ensure_sp500_in_vectordb(limit=limit, symbols=symbols, progress_callback=_cb)
         stats["coverage"] = coverage_stats(force=True)
         progress(1.0, "S&P 500 ingest complete")
         return stats
@@ -710,7 +877,10 @@ def schedule_price_refresh() -> str | None:
 
 
 def visible_jobs(*, admin: bool) -> list[Any]:
+    from datetime import datetime, timedelta
+
     jobs = list_jobs(include_finished=True)
+    recent_cutoff = datetime.now() - timedelta(seconds=30)
     visible = []
     for job in jobs:
         if job.admin_only and not admin:
@@ -718,7 +888,7 @@ def visible_jobs(*, admin: bool) -> list[Any]:
         if (
             job.status in ("queued", "running")
             or job.status == "done"
-            and not job.applied
+            and (not job.applied or bool(job.finished_at and job.finished_at >= recent_cutoff))
             or job.status == "error"
             and job.finished_at
             and not job.applied
@@ -770,13 +940,20 @@ def _apply_dividend_sync(result: Any) -> None:
 def _apply_yield_preload(result: dict[str, Any]) -> None:
     import streamlit as st
 
+    from services.portfolio_analysis_preload import PortfolioAnalysisPreload
     from services.portfolio_ui_cache import save_session_cache
+    from ui.portfolio_risk_panel import store_portfolio_payload
 
-    st.session_state["portfolio_yield_cache"] = result.get("yield_channels") or {}
-    st.session_state["portfolio_stock_cache"] = result.get("stock_data") or {}
-    st.session_state["portfolio_vector_docs"] = result.get("vector_docs") or {}
-    st.session_state["portfolio_dividend_statuses"] = result.get("dividend_statuses") or {}
-    st.session_state["portfolio_analysis_ready"] = True
+    rows = st.session_state.get("portfolio_details_rows") or []
+    if not rows:
+        return
+    preload = PortfolioAnalysisPreload.from_caches(
+        result.get("stock_data") or {},
+        result.get("yield_channels") or {},
+        result.get("vector_docs") or {},
+        result.get("dividend_statuses") or {},
+    )
+    store_portfolio_payload(rows, preload, loaded_at=st.session_state.get("portfolio_details_time"))
     st.session_state.pop("portfolio_fast_loaded", None)
     save_session_cache(force=True)
     try:
@@ -858,8 +1035,6 @@ def _apply_live_reload(result: dict[str, Any]) -> None:
         return
 
     if result.get("prices_only"):
-        from datetime import datetime
-
         existing_yield = st.session_state.get("portfolio_yield_cache") or {}
         existing_docs = st.session_state.get("portfolio_vector_docs") or {}
         merged_preload = PortfolioAnalysisPreload(
@@ -874,12 +1049,12 @@ def _apply_live_reload(result: dict[str, Any]) -> None:
                 **dict(preload.dividend_statuses or {}),
             },
         )
-        st.session_state["portfolio_details_rows"] = rows
-        st.session_state["portfolio_stock_cache"] = merged_preload.stock_data
-        st.session_state["portfolio_vector_docs"] = merged_preload.vector_docs
-        st.session_state["portfolio_dividend_statuses"] = merged_preload.dividend_statuses or {}
-        st.session_state["portfolio_details_time"] = datetime.now()
-        refresh_portfolio_risks(force=False, rows=rows, preload=merged_preload)
+        store_portfolio_payload(
+            rows,
+            merged_preload,
+            analysis_ready=bool(st.session_state.get("portfolio_analysis_ready")),
+        )
+        refresh_portfolio_risks(force=False)
         save_session_cache(force=True)
         _mark_library_price_ui_synced()
         logger.info("Background price refresh: %d holdings", len(rows))

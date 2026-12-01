@@ -13,6 +13,7 @@ from pathlib import Path
 
 from config import DATA_DIR
 from db.connection import open_app_db, use_cloud_sql
+from db.parsing import parse_datetime
 
 REQUESTS_DB_PATH = DATA_DIR / "users.db"
 
@@ -38,16 +39,6 @@ class AccessRequest:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _parse_dt(value) -> datetime | None:
-    if not value:
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
 class AccessRequestStore:
@@ -96,8 +87,8 @@ class AccessRequestStore:
             name=row["name"],
             picture_url=row["picture_url"],
             status=AccessRequestStatus(row["status"]),
-            requested_at=_parse_dt(row["requested_at"]) or _utc_now(),
-            reviewed_at=_parse_dt(row["reviewed_at"]),
+            requested_at=parse_datetime(row["requested_at"]) if row["requested_at"] else _utc_now(),
+            reviewed_at=parse_datetime(row["reviewed_at"]) if row["reviewed_at"] else None,
             reviewed_by=row["reviewed_by"],
             message=row["message"],
         )

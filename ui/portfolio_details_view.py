@@ -4,7 +4,8 @@ Portfolio details page for the Streamlit application.
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -19,7 +20,7 @@ from services.portfolio_attention_service import (
     PortfolioAttentionService,
     normalize_attention_summary,
 )
-from services.portfolio_benchmark_service import PortfolioBenchmarkService
+from services.portfolio_benchmark_service import BENCHMARKS, PortfolioBenchmarkService
 from services.portfolio_dashboard_service import PortfolioDashboardService
 from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_dividend_calendar import (
@@ -62,7 +63,116 @@ from ui.theme import (
     render_portfolio_status_line,
 )
 from ui.views import SingleStockView
-from utils.formatting import format_large_number
+from utils.formatting import format_currency, format_large_number
+
+
+def _render_fx_progress_rows() -> None:
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import JOB_FX_HISTORY, schedule_fx_history
+    from services.fx_rate_service import cached_fx_history_status
+
+    jobs = [job for job in list_jobs() if job.kind == JOB_FX_HISTORY]
+    if not jobs:
+        source, _ = cached_fx_history_status()
+        if source == "unavailable":
+            st.warning("Exchange-rate history is unavailable from ECB and Yahoo.")
+            if st.button("Retry exchange rates", key="fx_history_retry"):
+                schedule_fx_history(force=True)
+                st.rerun()
+        return
+    job = jobs[-1]
+    if job.status in ("queued", "running"):
+        st.progress(job.progress, text=f"EUR/USD history — {job.message}")
+        if job.recent_activity:
+            st.caption("Exchange-rate activity")
+            st.text("\n".join(job.recent_activity))
+    elif job.status == "done":
+        st.success(f"Exchange-rate history ready — {job.message}")
+    elif job.status == "error":
+        st.warning(f"Exchange-rate lookup failed: {job.error or 'No rates returned.'}")
+        if st.button("Retry exchange rates", key="fx_history_retry"):
+            schedule_fx_history(force=True)
+            st.rerun()
+
+
+@st.fragment(run_every=timedelta(seconds=2))
+def _poll_fx_progress() -> None:
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import JOB_FX_HISTORY, apply_background_results
+    from ui.sidebar_progress_panel import _RERUN_KINDS
+
+    applied = apply_background_results()
+    if any(kind in _RERUN_KINDS for kind in applied):
+        st.rerun()
+    jobs = [job for job in list_jobs() if job.kind == JOB_FX_HISTORY]
+    if (
+        jobs
+        and jobs[-1].status == "error"
+        and st.session_state.get("_fx_history_error_seen") != jobs[-1].id
+    ):
+        st.session_state["_fx_history_error_seen"] = jobs[-1].id
+        st.rerun()
+    _render_fx_progress_rows()
+
+
+def _prepare_fx_history() -> tuple[bool, bool]:
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import JOB_FX_HISTORY, apply_background_results
+    from services.fx_rate_service import load_eur_usd_market_series
+    from ui.sidebar_progress_panel import _RERUN_KINDS
+
+    ready = bool(load_eur_usd_market_series())
+    jobs = [job for job in list_jobs() if job.kind == JOB_FX_HISTORY]
+    if (
+        jobs
+        and jobs[-1].status == "done"
+        and not jobs[-1].applied
+        and any(kind in _RERUN_KINDS for kind in apply_background_results())
+    ):
+        st.rerun()
+    loading = bool(jobs and jobs[-1].status in ("queued", "running"))
+    if loading:
+        _poll_fx_progress()
+    else:
+        _render_fx_progress_rows()
+    return ready, loading
+
+
+def _deposit_history_jobs() -> list:
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import (
+        JOB_BENCHMARK_PRICES,
+        JOB_DEPOSIT_VALUATIONS,
+        JOB_FX_HISTORY,
+    )
+
+    kinds = {JOB_BENCHMARK_PRICES, JOB_DEPOSIT_VALUATIONS, JOB_FX_HISTORY}
+    latest = {job.kind: job for job in list_jobs() if job.kind in kinds}
+    return list(latest.values())
+
+
+def _describe_usd_history(evolution: pd.DataFrame, *, loading: bool = False) -> None:
+    if evolution.empty:
+        return
+    missing = evolution[
+        evolution["deposit_usd"].isna()
+        | (evolution["portfolio_eur"].notna() & evolution["portfolio_usd"].isna())
+    ]
+    if not missing.empty and loading:
+        st.info("Some USD history will update when the exchange-rate lookup finishes.")
+    elif not missing.empty:
+        labels = [str(label) for label in missing["label"].tolist()]
+        months = ", ".join(labels[:6])
+        if len(labels) > 6:
+            months += f" and {len(labels) - 6} more"
+        st.warning(
+            f"USD history is unavailable for {months}: no dated EUR/USD rate was found. "
+            "Check the app's internet access or review a broker statement with USD amounts."
+        )
+    st.caption(
+        "EUR history uses dated ECB reference rates when available, then market or "
+        "broker-implied rates. Converted amounts are estimates, not broker transaction rates."
+    )
 
 
 def _row_status_badge(row: PortfolioDetailRow) -> str:
@@ -76,9 +186,9 @@ def _row_status_badge(row: PortfolioDetailRow) -> str:
     parts: list[str] = []
     if getattr(row, "price_stale", False):
         parts.append("⏳")
-    if getattr(row, "history_thin", False):
+    if row.yield_history_thin:
         parts.append("📉")
-    dividend_status = getattr(row, "dividend_data_status", None) or ""
+    dividend_status = row.dividend_data_warning
     if "No dividend history found" in dividend_status:
         parts.append("⚠️")
     elif "annual dividend estimate" in dividend_status.lower():
@@ -93,14 +203,15 @@ def _set_holding_selection(symbol: str, nav_tickers: list[str] | None = None) ->
     set_holding_selection(symbol, nav_tickers=nav_tickers)
 
 
-@st.cache_data(ttl=3600, show_spinner="Loading benchmark index prices…")
-def _load_benchmark_comparison() -> pd.DataFrame:
-    return PortfolioBenchmarkService().build_comparison_dataframe()
-
-
 @st.cache_data(ttl=3600, show_spinner="Loading dividend history for portfolio…")
-def _load_dividend_growth():
-    return PortfolioDividendGrowthService().build_symbol_growth()
+def _load_dividend_growth(portfolio_key: tuple[Path, str | None, str]):
+    from services.portfolio_context import create_portfolio_context
+
+    db_path, _user_id, _fingerprint = portfolio_key
+    ctx = create_portfolio_context(db_path=db_path)
+    return PortfolioDividendGrowthService(
+        portfolio_store=ctx.portfolio, journal_store=ctx.journal
+    ).build_symbol_growth()
 
 
 def _preload_from_session() -> PortfolioAnalysisPreload:
@@ -305,7 +416,10 @@ class PortfolioDetailsView:
             )
         with col5:
             st.metric("Annual income", f"${total_income:,.2f}")
-        st.caption(f"Lifetime dividends received: ${total_dividends_paid:,.2f}")
+        st.caption(
+            f"Lifetime dividends: ${total_dividends_paid:,.2f} "
+            "(broker payments when available; otherwise estimated history)."
+        )
 
     @staticmethod
     def _render_filters(df: pd.DataFrame) -> pd.DataFrame:
@@ -323,8 +437,8 @@ class PortfolioDetailsView:
         if search:
             needle = search.strip().lower()
             filtered = filtered[
-                filtered["Company"].str.lower().str.contains(needle, na=False)
-                | filtered["Ticker"].str.lower().str.contains(needle, na=False)
+                filtered["Company"].str.lower().str.contains(needle, regex=False, na=False)
+                | filtered["Ticker"].str.lower().str.contains(needle, regex=False, na=False)
             ]
         return filtered
 
@@ -341,7 +455,7 @@ class PortfolioDetailsView:
         rows: list[PortfolioDetailRow],
         preload: PortfolioAnalysisPreload,
     ) -> None:
-        """Warn when holdings lack dividend history from exposed data sources."""
+        """Show payment history gaps for holdings with dividend income."""
         from services.portfolio_context import create_portfolio_context
         from services.portfolio_dividend_cash import (
             collect_dividend_data_warnings,
@@ -359,41 +473,7 @@ class PortfolioDetailsView:
             statuses,
             rows=rows,
         )
-        if warnings:
-            render_dividend_data_warnings_streamlit(warnings)
-            return
-
-        not_found: list[tuple[str, str]] = []
-        metadata_only: list[tuple[str, str]] = []
-        for row in rows:
-            message = row.dividend_data_status
-            if not message:
-                status = (preload.dividend_statuses or {}).get(row.ticker)
-                message = getattr(status, "missing_message", None) if status else None
-            if not message:
-                continue
-            if "annual dividend estimate" in message.lower():
-                metadata_only.append((row.ticker, message))
-            elif "No dividend history found" in message or "No dividend payment history" in message:
-                not_found.append((row.ticker, message))
-
-        if not_found:
-            tickers = ", ".join(ticker for ticker, _ in not_found[:8])
-            suffix = "…" if len(not_found) > 8 else ""
-            st.warning(
-                f"**{tickers}{suffix}** — no dividend payment history found in exposed sources "
-                "(market library, Postgres history, local CSV, Nasdaq, Yahoo Finance). "
-                "Monthly exposure and income projections may be incomplete.",
-                icon="⚠️",
-            )
-        if metadata_only:
-            tickers = ", ".join(ticker for ticker, _ in metadata_only[:8])
-            suffix = "…" if len(metadata_only) > 8 else ""
-            st.info(
-                f"**{tickers}{suffix}** — no payment history in exposed sources; "
-                "annual dividend estimates come from stock metadata only.",
-                icon="ℹ️",
-            )
+        render_dividend_data_warnings_streamlit(warnings)
 
     @classmethod
     def _render_monthly_dividend_exposure(
@@ -417,6 +497,7 @@ class PortfolioDetailsView:
             vector_docs=vector_docs,
             stock_data=preload.stock_data,
             row_dates=row_dates,
+            receipt_store=ctx.receipts,
         )
 
         enrich_calendar_with_receipts(
@@ -430,19 +511,19 @@ class PortfolioDetailsView:
         next_month = calendar.next_month
 
         st.caption(
-            "Previous / current / next show **estimated** month totals "
-            "(scheduled + projected + already paid). "
-            "**Paid so far** is the only paid figure — from imported broker receipts when available."
+            "Amounts are in USD before withholding. Last month uses posted IBKR payments "
+            "when available. Next month includes scheduled payments and projections."
         )
 
         this_month_estimate = current.total_cash
-        last_month_estimate = last.total_cash
+        last_month_cash = last.total_cash
+        last_month_posted = last.posted_net_cash is not None
         next_month_estimate = next_month.total_cash
         delta_paid_vs_last = None
-        if last_month_estimate > 0:
+        if last_month_cash > 0:
             delta_paid_vs_last = month_comparison_change_pct(
                 current.received_cash,
-                last_month_estimate,
+                last_month_cash,
             )
         delta_vs_next = next_month_estimate - this_month_estimate
 
@@ -468,7 +549,7 @@ class PortfolioDetailsView:
             st.metric(
                 "Paid so far",
                 f"${current.received_cash:,.2f}",
-                f"{delta_paid_vs_last:+.1f}% of last month est."
+                f"{delta_paid_vs_last:+.1f}% vs last month"
                 if delta_paid_vs_last is not None
                 else f"{current.received_payer_count} received",
                 delta_color="normal" if (delta_paid_vs_last or 0) >= 0 else "inverse",
@@ -476,17 +557,26 @@ class PortfolioDetailsView:
             )
         with col3:
             st.metric(
-                "Last month (est.)",
-                f"${last_month_estimate:,.2f}",
-                f"{last.payer_count} payers · {last.label}",
-                help="Full-month estimated cash (receipts when imported, else library history)",
+                "Last month (gross paid)" if last_month_posted else "Last month (est.)",
+                f"${last_month_cash:,.2f}",
+                f"${last.posted_net_cash:,.2f} net after withholding"
+                if last.posted_net_cash is not None
+                else f"{last.payer_count} payers · {last.label}",
+                delta_color="off",
+                help=(
+                    "Posted dividend payments from IBKR statements on file."
+                    if last_month_posted
+                    else "Estimated from dividend history and recorded shares."
+                ),
             )
         with col4:
             st.metric(
                 "Next month (est.)",
                 f"${next_month_estimate:,.2f}",
-                f"{next_month.payer_count} payers · {next_month.label}",
-                help="Estimated cash from scheduled and projected payments",
+                f"${next_month.scheduled_cash:,.2f} scheduled · "
+                f"${next_month.projected_cash:,.2f} projected",
+                delta_color="off",
+                help=f"Estimated gross dividends for {next_month.label}",
             )
         with col5:
             monthly_income = sum(row.annual_income or 0.0 for row in rows) / 12.0
@@ -546,7 +636,8 @@ class PortfolioDetailsView:
                     nav_tickers=[item.symbol for item in current.holdings],
                 )
 
-        with st.expander(f"Last month detail — {last.label} (estimated)"):
+        last_month_basis = "IBKR payments" if last_month_posted else "estimated"
+        with st.expander(f"Last month detail — {last.label} ({last_month_basis})"):
             if not last.holdings:
                 st.write("No dividend payments estimated for this month.")
             else:
@@ -564,7 +655,9 @@ class PortfolioDetailsView:
                             "Pay Date": item.payment_date,
                             "Per Share": item.per_share,
                             "Shares": item.shares,
-                            "Expected Cash": item.expected_cash,
+                            (
+                                "Received" if last_month_posted else "Expected Cash"
+                            ): item.expected_cash,
                         }
                         for item in last.holdings
                     ]
@@ -584,12 +677,16 @@ class PortfolioDetailsView:
                         {
                             "Ticker": item.symbol,
                             "Company": item.company,
-                            "Timing": classify_dividend_timing(
+                            "Timing": "Projected (estimated)"
+                            if item.status == "projected"
+                            else classify_dividend_timing(
                                 today=calendar.reference_date,
                                 ex_date=item.ex_date,
                                 pay_date=item.payment_date,
                                 status=item.status,
                             ),
+                            "Per Share": item.per_share,
+                            "Shares": item.shares,
                             "Expected Cash": item.expected_cash,
                             "Ex-Date": item.ex_date,
                             "Pay Date": item.payment_date,
@@ -774,9 +871,12 @@ class PortfolioDetailsView:
     ) -> None:
         """Full-page dividend analysis for one holding or S&P research pick."""
         research_mode = bool(st.session_state.get("portfolio_research_mode"))
-        nav_tickers: list[str] = st.session_state.get("portfolio_nav_tickers") or [
-            row.ticker for row in rows
-        ]
+        current_tickers = [row.ticker for row in rows if row.shares > 0]
+        nav_tickers: list[str] = st.session_state.get("portfolio_nav_tickers") or current_tickers
+        if not research_mode:
+            current = set(current_tickers)
+            nav_tickers = [ticker for ticker in nav_tickers if ticker in current] or current_tickers
+            st.session_state["portfolio_nav_tickers"] = nav_tickers
         if not nav_tickers:
             st.session_state["portfolio_view_mode"] = PORTFOLIO_VIEW_OVERVIEW
             st.session_state.pop("portfolio_research_mode", None)
@@ -786,6 +886,8 @@ class PortfolioDetailsView:
         if selected_symbol not in nav_tickers:
             selected_symbol = nav_tickers[0].upper()
             st.session_state["portfolio_selected_symbol"] = selected_symbol
+        if st.session_state.get("portfolio_holding_nav_symbol") not in nav_tickers:
+            st.session_state.pop("portfolio_holding_nav_symbol", None)
 
         nav_bar = st.columns([1, 5, 2])
         with nav_bar[0]:
@@ -793,20 +895,6 @@ class PortfolioDetailsView:
                 from ui.portfolio_home import navigate_to_portfolio_home
 
                 navigate_to_portfolio_home()
-        with nav_bar[1]:
-            if research_mode:
-                st.subheader(f"S&P research · {selected_symbol}")
-                st.caption(
-                    "Decision analysis from the shared market library — "
-                    "add the ticker under **Manage portfolio** to track a position."
-                )
-            else:
-                st.subheader(cls._label_for_symbol(rows, selected_symbol))
-                charts_ready = len(preload.yield_channels)
-                st.caption(
-                    f"Full holding analysis · {charts_ready} of {len(preload.stock_data)} "
-                    "holdings with preloaded charts"
-                )
         with nav_bar[2]:
             nav_label = "Switch S&P ticker" if research_mode else "Switch holding"
             selected_symbol = st.selectbox(
@@ -821,6 +909,20 @@ class PortfolioDetailsView:
                 key="portfolio_holding_nav_symbol",
             )
             st.session_state["portfolio_selected_symbol"] = selected_symbol.upper()
+        with nav_bar[1]:
+            if research_mode:
+                st.subheader(f"S&P research · {selected_symbol}")
+                st.caption(
+                    "Decision analysis from the shared market library — "
+                    "add the ticker under **Manage portfolio** to track a position."
+                )
+            else:
+                st.subheader(cls._label_for_symbol(rows, selected_symbol))
+                charts_ready = len(preload.yield_channels)
+                st.caption(
+                    f"Full holding analysis · {charts_ready} of {len(preload.stock_data)} "
+                    "holdings with preloaded charts"
+                )
 
         if research_mode:
             cls._render_sp500_research_analysis(selected_symbol, preload)
@@ -1350,46 +1452,30 @@ class PortfolioDetailsView:
                     )
             st.divider()
 
-        try:
-            from services.portfolio_management_service import PortfolioManagementService
-
-            if not st.session_state.get("portfolio_timeline_synced"):
-                PortfolioManagementService().sync_monthly_portfolio_timeline()
-                st.session_state["portfolio_timeline_synced"] = True
-        except Exception:  # noqa: S110
-            pass
-
+        _, fx_loading = _prepare_fx_history()
         service = PortfolioDashboardService()
         deposits = service.list_deposits()
-        if any(item.portfolio_eur <= 0 for item in deposits):
-            try:
-                from services.portfolio_management_service import PortfolioManagementService
-
-                PortfolioManagementService().sync_monthly_portfolio_timeline()
-                deposits = service.list_deposits()
-                st.session_state["portfolio_timeline_synced"] = True
-            except Exception:  # noqa: S110
-                pass
         holdings_snapshot = PortfolioDashboardService.holdings_from_rows(rows) if rows else None
-        metrics = service.build_metrics(deposits, holdings=holdings_snapshot)
-        summary = metrics.deposits
         evolution = service.evolution_dataframe(deposits)
+        metrics = service.build_metrics(deposits, holdings=holdings_snapshot, evolution=evolution)
+        summary = metrics.deposits
+        _describe_usd_history(evolution, loading=fx_loading)
 
-        st.markdown("##### Capital & performance (€)")
+        st.markdown("##### Capital & performance (USD)")
         row1_a, row1_b, row1_c = st.columns(3)
         with row1_a:
-            st.metric("Total deposits", f"€{summary.total_deposits_eur:,.0f}")
+            st.metric("Total deposits", format_currency(metrics.total_deposits_usd, 0))
         with row1_b:
             st.metric(
                 "Portfolio",
-                f"€{summary.latest_portfolio_eur:,.0f}",
-                help=summary.latest_label,
+                format_currency(metrics.latest_portfolio_usd, 0),
+                help=metrics.latest_portfolio_usd_label,
             )
         with row1_c:
             st.metric(
                 "Gain",
-                f"€{summary.gain_eur:+,.0f}",
-                f"{summary.gain_pct:+.1f}%" if summary.gain_pct is not None else None,
+                f"${metrics.gain_usd:+,.0f}" if metrics.gain_usd is not None else "—",
+                f"{metrics.gain_usd_pct:+.1f}%" if metrics.gain_usd_pct is not None else None,
                 help="Gain vs cumulative deposits",
             )
 
@@ -1403,7 +1489,7 @@ class PortfolioDetailsView:
         with row2_b:
             st.metric(
                 "Avg deposit",
-                f"€{metrics.avg_monthly_deposit_eur:,.0f}",
+                format_currency(metrics.avg_monthly_deposit_usd, 0),
                 help="Average monthly deposit",
             )
         with row2_c:
@@ -1447,13 +1533,12 @@ class PortfolioDetailsView:
             st.divider()
             cls._render_attention_watchlist(rows, preload)
 
-        st.markdown("##### Portfolio evolution (€)")
+        st.markdown("##### Portfolio evolution (USD)")
         st.caption(
             "Green line = month-end stock value (journal shares × library month-end closes, "
-            "converted at market FX). Computed marks are preferred over IBKR/manual Portfolio € "
-            "when every held symbol is priced; broker NAV is used only as fallback."
+            "in USD). Stored EUR snapshots use a dated reference or broker-implied exchange rate."
         )
-        evolution_chart = service.create_evolution_chart(deposits)
+        evolution_chart = service.create_evolution_chart(evolution=evolution)
         if evolution_chart:
             show_chart(
                 evolution_chart,
@@ -1461,7 +1546,7 @@ class PortfolioDetailsView:
                 key="portfolio_dashboard_evolution",
             )
 
-        flow_chart = service.create_monthly_flow_chart(deposits)
+        flow_chart = service.create_monthly_flow_chart(evolution=evolution)
         if flow_chart:
             st.markdown("###### Monthly deposits & MoM change")
             show_chart(
@@ -1470,7 +1555,7 @@ class PortfolioDetailsView:
                 key="portfolio_dashboard_flow",
             )
 
-        gain_chart = service.create_gain_chart(deposits)
+        gain_chart = service.create_gain_chart(evolution=evolution)
         if gain_chart:
             st.markdown("###### Gain vs deposits by month")
             show_chart(
@@ -1493,11 +1578,11 @@ class PortfolioDetailsView:
             display = display.rename(
                 columns={
                     "label": "Month",
-                    "deposit_eur": "Deposit",
-                    "portfolio_eur": "Portfolio",
-                    "cumulative_deposits_eur": "Cumul. deposits",
-                    "gain_vs_deposits_eur": "Gain",
-                    "mom_change_pct": "MoM %",
+                    "deposit_usd": "Deposit",
+                    "portfolio_usd": "Portfolio",
+                    "cumulative_deposits_usd": "Cumul. deposits",
+                    "gain_vs_deposits_usd": "Gain",
+                    "mom_change_usd_pct": "MoM %",
                 }
             )
             show_cols = [
@@ -1513,10 +1598,10 @@ class PortfolioDetailsView:
                 width="stretch",
                 hide_index=True,
                 column_config={
-                    "Deposit": st.column_config.NumberColumn(format="€%.2f"),
-                    "Portfolio": st.column_config.NumberColumn(format="€%.2f"),
-                    "Cumul. deposits": st.column_config.NumberColumn(format="€%.2f"),
-                    "Gain": st.column_config.NumberColumn(format="€%+.2f"),
+                    "Deposit": st.column_config.NumberColumn(format="$%.2f"),
+                    "Portfolio": st.column_config.NumberColumn(format="$%.2f"),
+                    "Cumul. deposits": st.column_config.NumberColumn(format="$%.2f"),
+                    "Gain": st.column_config.NumberColumn(format="$%+.2f"),
                     "MoM %": st.column_config.NumberColumn(format="%+.2f%%"),
                 },
             )
@@ -1527,38 +1612,35 @@ class PortfolioDetailsView:
         deposits: list[MonthlyDeposit],
         evolution: pd.DataFrame | None = None,
     ) -> None:
-        """Compare actual portfolio to index/ETF DCA using recorded monthly share buys."""
+        """Compare actual portfolio value with benchmarks funded by the same deposits."""
         st.markdown("##### Benchmark comparison (S&P 500 & SCHD)")
         st.caption(
-            "Same monthly share purchases as on the deposits sheet. "
-            "Month-end closing prices (Yahoo Finance), converted to €. "
-            "Portfolio € matches the Dashboard evolution chart."
+            "Each benchmark invests the recorded monthly deposits at that month’s closing price. "
+            "Month-end closing prices (Yahoo Finance), shown in USD. "
+            "Portfolio value matches the Dashboard evolution chart."
         )
 
         portfolio_map: dict[str, float] = {}
+        deposit_map: dict[str, float | None] = {}
         if evolution is not None and not evolution.empty:
             for _, row in evolution.iterrows():
-                value = row.get("portfolio_eur")
+                value = row.get("portfolio_usd")
                 key = row.get("period_key")
                 if key and value is not None and pd.notna(value):
                     portfolio_map[str(key)] = float(value)
-
-        # Refresh button — triggers a fresh Yahoo Finance fetch and DB write
-        col_refresh, _ = st.columns([1, 4])
-        with col_refresh:
-            if st.button("🔄 Refresh benchmark prices", key="benchmark_refresh_btn"):
-                with st.spinner("Fetching benchmark prices from Yahoo Finance…"):
-                    result = PortfolioBenchmarkService().refresh_benchmark_prices()
-                _load_benchmark_comparison.clear()
-                written = sum(result.values())
-                st.success(f"Saved {written} price rows. Reloading…")
-                st.rerun()
+                deposit = row.get("deposit_usd")
+                if key:
+                    deposit_map[str(key)] = (
+                        float(deposit) if deposit is not None and pd.notna(deposit) else None
+                    )
 
         benchmark_svc = PortfolioBenchmarkService()
         try:
             comparison_df = benchmark_svc.build_comparison_dataframe(
                 deposits,
-                portfolio_eur_by_period=portfolio_map,
+                portfolio_usd_by_period=portfolio_map,
+                deposit_usd_by_period=deposit_map,
+                fetch_remote=False,
             )
         except Exception as exc:
             st.warning(f"Could not load benchmark prices: {exc}")
@@ -1570,38 +1652,35 @@ class PortfolioDetailsView:
 
         yearly_df = benchmark_svc.build_yearly_summary(comparison_df)
 
-        eur_cols = ["Portfolio €", "S&P 500 €", "SCHD €"]
-        if not any(
-            col in comparison_df.columns and comparison_df[col].notna().any() for col in eur_cols
-        ):
-            st.warning(
-                "Benchmark values could not be priced (check internet / Yahoo Finance). "
-                "Yearly tables still show deposits; reload when online for full charts."
+        if not comparison_df[["S&P 500 $", "SCHD $"]].notna().any().any():
+            st.caption(
+                "Benchmark values appear once prices and deposit amounts are available for funded months."
             )
 
-        latest = benchmark_svc.latest_comparison(
-            comparison_df,
-            deposits,
-            portfolio_eur_by_period=portfolio_map,
-        )
-        portfolio_val = latest.get("Portfolio", 0.0)
-        sp500_val = latest.get("S&P 500", 0.0)
-        schd_val = latest.get("SCHD", 0.0)
+        def latest_value(column: str) -> tuple[float | None, int | None, str]:
+            priced = comparison_df[column].dropna()
+            if priced.empty:
+                return None, None, ""
+            index = int(priced.index[-1])
+            return float(priced.iloc[-1]), index, str(comparison_df.at[index, "Month"])
 
+        portfolio_val, portfolio_index, portfolio_month = latest_value("Portfolio $")
         m1, m2, m3 = st.columns(3)
-        m1.metric("Portfolio (actual)", f"€{portfolio_val:,.0f}")
-        m2.metric(
-            "S&P 500 (DCA)",
-            f"€{sp500_val:,.0f}",
-            f"{sp500_val - portfolio_val:+,.0f} vs portfolio" if sp500_val else None,
-            delta_color="inverse" if sp500_val > portfolio_val else "normal",
-        )
-        m3.metric(
-            "SCHD (DCA)",
-            f"€{schd_val:,.0f}",
-            f"{schd_val - portfolio_val:+,.0f} vs portfolio" if schd_val else None,
-            delta_color="inverse" if schd_val > portfolio_val else "normal",
-        )
+        m1.metric("Portfolio (actual)", format_currency(portfolio_val, 0), help=portfolio_month)
+        for metric, label in ((m2, "S&P 500"), (m3, "SCHD")):
+            value, index, month = latest_value(f"{label} $")
+            delta = (
+                value - portfolio_val
+                if value is not None and portfolio_val is not None and index == portfolio_index
+                else None
+            )
+            metric.metric(
+                f"{label} (DCA)",
+                format_currency(value, 0),
+                f"${delta:+,.0f} vs portfolio" if delta is not None else None,
+                delta_color="inverse" if delta is not None and delta > 0 else "normal",
+                help=month,
+            )
 
         focused = benchmark_svc.create_focused_comparison_chart(comparison_df)
         if focused:
@@ -1612,7 +1691,7 @@ class PortfolioDetailsView:
             )
 
         if not yearly_df.empty:
-            st.markdown("##### Annual distribution & performance")
+            st.markdown("##### Annual balances and deposits")
             y_left, y_right = st.columns(2)
             with y_left:
                 end_chart = benchmark_svc.create_yearly_end_values_chart(yearly_df)
@@ -1631,7 +1710,7 @@ class PortfolioDetailsView:
                         key="portfolio_yearly_distribution",
                     )
 
-            ret_chart = benchmark_svc.create_yearly_returns_chart(yearly_df)
+            ret_chart = benchmark_svc.create_yearly_balance_change_chart(yearly_df)
             if ret_chart:
                 show_chart(
                     ret_chart,
@@ -1652,10 +1731,10 @@ class PortfolioDetailsView:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Deposits €": st.column_config.NumberColumn(format="€%.2f"),
-                    "Portfolio (EOY) €": st.column_config.NumberColumn(format="€%.2f"),
-                    "S&P 500 (EOY) €": st.column_config.NumberColumn(format="€%.2f"),
-                    "SCHD (EOY) €": st.column_config.NumberColumn(format="€%.2f"),
+                    "Deposits $": st.column_config.NumberColumn(format="$%.2f"),
+                    "Portfolio (EOY) $": st.column_config.NumberColumn(format="$%.2f"),
+                    "S&P 500 (EOY) $": st.column_config.NumberColumn(format="$%.2f"),
+                    "SCHD (EOY) $": st.column_config.NumberColumn(format="$%.2f"),
                     "Portfolio YoY %": st.column_config.NumberColumn(format="%+.2f%%"),
                     "S&P 500 YoY %": st.column_config.NumberColumn(format="%+.2f%%"),
                     "SCHD YoY %": st.column_config.NumberColumn(format="%+.2f%%"),
@@ -1664,10 +1743,7 @@ class PortfolioDetailsView:
 
         st.markdown("##### All benchmarks (monthly)")
         with st.expander("Dow Jones, Nasdaq & full monthly detail"):
-            compare_chart = benchmark_svc.create_comparison_chart(
-                deposits,
-                portfolio_eur_by_period=portfolio_map,
-            )
+            compare_chart = benchmark_svc.create_comparison_chart(comparison=comparison_df)
             if compare_chart:
                 show_chart(
                     compare_chart,
@@ -1676,12 +1752,12 @@ class PortfolioDetailsView:
                 )
             display_cols = [
                 "Month",
-                "Deposit €",
-                "Portfolio €",
-                "S&P 500 €",
-                "SCHD €",
-                "Dow Jones €",
-                "Nasdaq €",
+                "Deposit $",
+                "Portfolio $",
+                "S&P 500 $",
+                "SCHD $",
+                "Dow Jones $",
+                "Nasdaq $",
             ]
             show = [column for column in display_cols if column in comparison_df.columns]
             st.dataframe(
@@ -1689,12 +1765,18 @@ class PortfolioDetailsView:
                 use_container_width=True,
                 hide_index=True,
             )
-            st.caption("Full detail (including cumulative shares and USD)")
-            st.dataframe(comparison_df, use_container_width=True, hide_index=True)
+            st.caption("Full detail (including cumulative shares)")
+            st.dataframe(
+                comparison_df[[col for col in comparison_df.columns if "€" not in col]],
+                use_container_width=True,
+                hide_index=True,
+            )
 
         st.download_button(
             "Download monthly comparison CSV",
-            comparison_df.to_csv(index=False),
+            comparison_df[[col for col in comparison_df.columns if "€" not in col]].to_csv(
+                index=False
+            ),
             "portfolio_benchmark_comparison.csv",
             "text/csv",
             key="portfolio_benchmark_csv",
@@ -1733,10 +1815,8 @@ class PortfolioDetailsView:
             for sym, meta in stored.items():
                 info_map[sym.upper()] = meta
 
-            from data_ingestion.benchmark_purchases_seed import BENCHMARK_META
-
-            ordered_symbols = [yf_sym for _, _, yf_sym, _ in BENCHMARK_META]
-            for sym in ordered_symbols:
+            for benchmark in BENCHMARKS:
+                sym = benchmark.yfinance_symbol
                 info = info_map.get(sym.upper())
                 if not info:
                     continue
@@ -1790,8 +1870,8 @@ class PortfolioDetailsView:
         if missing:
             st.info("No journal data (but in portfolio): " + ", ".join(missing))
 
-        st.markdown("##### Trade tables")
-        by_symbol = service.by_symbol_dataframe(records)
+        st.markdown("##### Trades by current holding")
+        by_symbol = service.by_symbol_dataframe(records, include_closed=False)
         st.dataframe(
             by_symbol,
             use_container_width=True,
@@ -1802,6 +1882,7 @@ class PortfolioDetailsView:
                 "DB avg cost $": st.column_config.NumberColumn(format="$%.2f"),
             },
         )
+        st.markdown("##### Transaction history")
         chrono = service.chronological_dataframe(records)
         st.dataframe(
             chrono,
@@ -1905,11 +1986,15 @@ class PortfolioDetailsView:
     @classmethod
     def _render_dividend_growth_page(cls) -> None:
         """Annual dividend per share and growth since 2021 for all holdings."""
+        from auth.user_context import current_user_id, resolve_portfolio_db_path
         from ui.user_guidance import mark_upcoming_dividends_viewed
+        from utils.portfolio_db import compute_portfolio_db_fingerprint
 
         mark_upcoming_dividends_viewed()
         try:
-            growth_data = _load_dividend_growth()
+            db_path = resolve_portfolio_db_path()
+            fingerprint = compute_portfolio_db_fingerprint(db_path)
+            growth_data = _load_dividend_growth((db_path, current_user_id(), fingerprint))
         except Exception as exc:
             st.warning(f"Could not load dividend history: {exc}")
             return
@@ -2084,17 +2169,14 @@ class PortfolioDetailsView:
             )
 
         if rows and preload:
-            st.markdown("##### 1. Monthly dividend calendar")
+            st.markdown("##### Monthly dividend calendar")
             st.caption(
                 "Highlights **upcoming** ex-dates and payments vs **paid** cash — "
                 "notifications only, not risk severity."
             )
             cls._render_monthly_dividend_exposure(rows, preload)
-        else:
-            st.info("Load portfolio details in the sidebar to show the monthly dividend calendar.")
-
-        st.divider()
-        st.markdown("##### 2. Net dividends received")
+            st.divider()
+        st.markdown("##### Dividend income history")
         cls._render_dividend_income_page(rows=rows, preload=preload)
         st.divider()
         render_research_disclaimer(compact=True)
@@ -2116,7 +2198,7 @@ class PortfolioDetailsView:
         records = service.list_dividends_for_display(holdings=holdings, preload=preload)
         summary = service.summarize(records, rows=rows)
 
-        receipt_months = len(ctx.receipts.monthly_gross_totals())
+        receipt_months = len(ctx.receipts.monthly_gross_totals(through=datetime.now().date()))
         if records and receipt_months:
             st.caption(
                 f"Showing **{len(records)}** monthly totals "
@@ -2130,8 +2212,8 @@ class PortfolioDetailsView:
         detail = service.detail_dataframe(records)
 
         st.caption(
-            "Gross cash from dividend payments. Net uses broker withholding when the "
-            "receipt records it. When withholding is missing, net is an estimate at 10%."
+            "Broker receipts use recorded gross and net amounts. Months without broker "
+            "receipts can include estimates from market history or stored monthly totals."
         )
 
         c1, c2, c3, c4, c5, c6 = st.columns(6)
@@ -2150,7 +2232,13 @@ class PortfolioDetailsView:
                 str(summary.best_year),
             )
         with c6:
-            st.metric("Avg / month", f"${summary.avg_monthly_net:,.2f}")
+            st.metric(
+                "Est. avg / month" if rows else "Avg / month",
+                f"${summary.avg_monthly_net:,.2f}",
+                help="Forward estimate from current holdings."
+                if rows
+                else "Average across recorded months.",
+            )
 
         chart_left, chart_right = st.columns(2)
         with chart_left:
@@ -2259,98 +2347,128 @@ class PortfolioDetailsView:
 
     @classmethod
     def _render_deposits_page(cls) -> None:
-        """Monthly deposits and portfolio value history."""
-        try:
-            from services.portfolio_management_service import PortfolioManagementService
-
-            if not st.session_state.get("portfolio_timeline_synced"):
-                PortfolioManagementService().sync_monthly_portfolio_timeline()
-                st.session_state["portfolio_timeline_synced"] = True
-        except Exception:  # noqa: S110
-            pass
+        """Show saved history and start any needed refreshes off the UI thread."""
+        from services.deferred_startup import (
+            JOB_IBKR_IMPORT,
+            _job_running,
+            schedule_deposits_history,
+        )
+        from services.fx_rate_service import load_eur_usd_market_series
 
         dashboard = PortfolioDashboardService()
         deposits = dashboard.list_deposits()
-        # Persist any months still missing portfolio € (e.g. after deploy before re-import).
-        if any(item.portfolio_eur <= 0 for item in deposits):
-            try:
-                from services.portfolio_management_service import PortfolioManagementService
+        if not deposits:
+            st.info(
+                "No monthly deposits are stored for this account. "
+                "Import an IBKR statement that includes Deposits & Withdrawals, "
+                "or add a month under Manage portfolio → Monthly evolution."
+            )
+            return
 
-                PortfolioManagementService().sync_monthly_portfolio_timeline()
-                deposits = dashboard.list_deposits()
-                st.session_state["portfolio_timeline_synced"] = True
-            except Exception:  # noqa: S110
-                pass
-        metrics = dashboard.build_metrics(deposits)
-        summary = metrics.deposits
-        evolution = dashboard.evolution_dataframe(deposits)
+        load_eur_usd_market_series()
+        request = (
+            date.today(),
+            tuple(
+                (deposit.period_key, deposit.deposit_eur, deposit.deposit_usd)
+                for deposit in deposits
+                if deposit.deposit_eur or deposit.deposit_usd
+            ),
+        )
+        refreshing = any(job.status in ("queued", "running") for job in _deposit_history_jobs())
+        refresh = st.button(
+            "Refresh portfolio & benchmark prices",
+            key="benchmark_refresh_btn",
+            disabled=refreshing or _job_running(JOB_IBKR_IMPORT),
+        )
+        if (
+            refresh or st.session_state.get("_deposits_history_request") != request
+        ) and schedule_deposits_history(force=refresh):
+            st.session_state["_deposits_history_request"] = request
+
+        if any(job.status in ("queued", "running") for job in _deposit_history_jobs()):
+            cls._poll_deposits_history()
+        else:
+            cls._render_saved_deposits(dashboard, deposits)
+
+    @classmethod
+    @st.fragment(run_every=timedelta(seconds=3))
+    def _poll_deposits_history(cls) -> None:
+        from services.deferred_startup import apply_background_results
+
+        if not any(job.status in ("queued", "running") for job in _deposit_history_jobs()):
+            apply_background_results()
+            st.rerun()
+        dashboard = PortfolioDashboardService()
+        deposits = dashboard.list_deposits()
+        if deposits:
+            cls._render_saved_deposits(dashboard, deposits)
+
+    @classmethod
+    def _render_saved_deposits(
+        cls, dashboard: PortfolioDashboardService, deposits: list[MonthlyDeposit]
+    ) -> None:
+        from services.deferred_startup import JOB_FX_HISTORY
 
         st.markdown("##### Account deposits & portfolio value")
-        st.caption(
-            "Monthly deposits (€ and $) and portfolio € at each month end "
-            "(journal shares × market closes from library, Stooq, or Yahoo; "
-            "last trade price only when market history is missing)."
-        )
-        try:
-            from services.portfolio_context import create_portfolio_context
-            from services.portfolio_monthly_valuation import (
-                compute_monthly_portfolio_valuations,
-                continuous_monthly_deposits,
-                summarize_valuation_quality,
-            )
+        st.caption("Saved deposits and month-end portfolio values.")
 
-            quality_ctx = create_portfolio_context()
-            # One remote gap-fill + Stooq/Yahoo cross-check per browser session.
-            fetch_remote = not bool(st.session_state.get("portfolio_price_remote_checked"))
-            quality_vals = compute_monthly_portfolio_valuations(
-                continuous_monthly_deposits(deposits, include_current_month=True),
-                db_path=quality_ctx.db_path,
-                journal_service=quality_ctx.journal_service,
-                fetch_remote=fetch_remote,
-            )
-            if fetch_remote:
-                st.session_state["portfolio_price_remote_checked"] = True
-            quality = summarize_valuation_quality(quality_vals)
-            status_icon = {
-                "ok": "✅",
-                "partial": "ℹ️",
-                "warning": "⚠️",
-                "unavailable": "⚠️",
-            }.get(quality.status, "ℹ️")
-            st.caption(
-                f"{status_icon} Price quality: {quality.months_full_coverage}/"
-                f"{quality.months_valued} months fully priced · "
-                f"library {quality.library_marks} · Stooq/Yahoo {quality.remote_marks} · "
-                f"trade fallback {quality.journal_marks}. {quality.note}"
-            )
-        except Exception:  # noqa: S110
-            pass
+        fx_loading = False
+        _render_fx_progress_rows()
+        for job in _deposit_history_jobs():
+            active = job.status in ("queued", "running")
+            if job.kind == JOB_FX_HISTORY:
+                fx_loading = active
+            elif active:
+                st.progress(job.progress, text=f"{job.label} — {job.message}")
+            elif job.status == "error":
+                st.warning(f"{job.label}: {job.error or 'Refresh failed.'}")
+            elif job.status == "done":
+                st.caption(job.message)
+
+        evolution = dashboard.evolution_dataframe(deposits, use_computed_portfolio=False)
+        metrics = dashboard.build_metrics(deposits, evolution=evolution)
+        summary = metrics.deposits
+        _describe_usd_history(evolution, loading=fx_loading)
+        missing_usd = bool(
+            evolution["deposit_usd"].isna().any()
+            or (evolution["portfolio_eur"].notna() & evolution["portfolio_usd"].isna()).any()
+        )
 
         col1, col2, col3, col4, col5 = st.columns(5)
         with col1:
-            st.metric("Total deposits €", f"€{summary.total_deposits_eur:,.2f}")
+            if metrics.total_deposits_usd is None:
+                st.metric("Total deposits (EUR)", f"€{summary.total_deposits_eur:,.2f}")
+            else:
+                st.metric("Total deposits", format_currency(metrics.total_deposits_usd))
         with col2:
-            st.metric("Total deposits $", f"${summary.total_deposits_usd:,.2f}")
+            st.metric("Deposit months", summary.month_count)
         with col3:
-            st.metric(
-                "Portfolio €",
-                f"€{summary.latest_portfolio_eur:,.2f}",
-                help=f"Latest value: {summary.latest_label}",
-            )
+            if metrics.latest_portfolio_usd is None and summary.latest_portfolio_eur > 0:
+                st.metric(
+                    "Portfolio €",
+                    f"€{summary.latest_portfolio_eur:,.2f}",
+                    help=summary.latest_label,
+                )
+            else:
+                st.metric(
+                    "Portfolio $",
+                    format_currency(metrics.latest_portfolio_usd),
+                    help=f"Latest value: {metrics.latest_portfolio_usd_label}",
+                )
         with col4:
             st.metric(
                 "Gain vs deposits",
-                f"€{summary.gain_eur:+,.2f}",
-                f"{summary.gain_pct:+.1f}%" if summary.gain_pct is not None else None,
+                f"${metrics.gain_usd:+,.2f}" if metrics.gain_usd is not None else "—",
+                f"{metrics.gain_usd_pct:+.1f}%" if metrics.gain_usd_pct is not None else None,
             )
         with col5:
-            st.metric("Deposit months", summary.month_count)
+            st.metric("Currency", "USD / EUR" if missing_usd else "USD")
 
-        evolution_chart = dashboard.create_evolution_chart(deposits)
+        evolution_chart = dashboard.create_evolution_chart(evolution=evolution)
         if evolution_chart:
             show_chart(evolution_chart, width="stretch", key="portfolio_deposits_timeline")
 
-        flow_chart = dashboard.create_monthly_flow_chart(deposits)
+        flow_chart = dashboard.create_monthly_flow_chart(evolution=evolution)
         if flow_chart:
             st.markdown("###### Monthly deposits & MoM change")
             show_chart(flow_chart, width="stretch", key="portfolio_deposits_flow")
@@ -2360,21 +2478,22 @@ class PortfolioDetailsView:
             display = evolution[
                 [
                     "label",
-                    "deposit_eur",
                     "deposit_usd",
-                    "portfolio_eur",
-                    "cumulative_deposits_eur",
-                    "gain_vs_deposits_eur",
+                    "portfolio_usd",
+                    "cumulative_deposits_usd",
+                    "gain_vs_deposits_usd",
+                    *(["deposit_eur", "portfolio_eur"] if missing_usd else []),
                 ]
             ].copy()
             display = display.rename(
                 columns={
                     "label": "Month",
-                    "deposit_eur": "Deposit €",
                     "deposit_usd": "Deposit $",
+                    "portfolio_usd": "Portfolio $",
+                    "cumulative_deposits_usd": "Cumul. deposits $",
+                    "gain_vs_deposits_usd": "Gain vs deposits $",
+                    "deposit_eur": "Deposit €",
                     "portfolio_eur": "Portfolio €",
-                    "cumulative_deposits_eur": "Cumul. deposits €",
-                    "gain_vs_deposits_eur": "Gain vs deposits €",
                 }
             )
             st.dataframe(
@@ -2382,11 +2501,12 @@ class PortfolioDetailsView:
                 use_container_width=True,
                 hide_index=True,
                 column_config={
-                    "Deposit €": st.column_config.NumberColumn(format="€%.2f"),
                     "Deposit $": st.column_config.NumberColumn(format="$%.2f"),
+                    "Portfolio $": st.column_config.NumberColumn(format="$%.2f"),
+                    "Cumul. deposits $": st.column_config.NumberColumn(format="$%.2f"),
+                    "Gain vs deposits $": st.column_config.NumberColumn(format="$%.2f"),
+                    "Deposit €": st.column_config.NumberColumn(format="€%.2f"),
                     "Portfolio €": st.column_config.NumberColumn(format="€%.2f"),
-                    "Cumul. deposits €": st.column_config.NumberColumn(format="€%.2f"),
-                    "Gain vs deposits €": st.column_config.NumberColumn(format="€%.2f"),
                 },
             )
             st.download_button(
@@ -2416,7 +2536,7 @@ class PortfolioDetailsView:
         ctx = create_portfolio_context()
         detail_svc = ctx.detail
         sym = symbol.upper()
-        resolved, _dividend_statuses = load_resolved_portfolio_documents(
+        resolved, dividend_statuses = load_resolved_portfolio_documents(
             [sym],
             documents=preload.vector_docs or None,
             stock_data=preload.stock_data,
@@ -2491,12 +2611,10 @@ class PortfolioDetailsView:
             st.markdown("**Dividends received (import / sync)**")
             if dividends_df.empty:
                 stored_count = len(detail_svc.stored_dividend_history(symbol))
-                status_msg = row.dividend_data_status
-                if not status_msg:
-                    status = (preload.dividend_statuses or {}).get(symbol) or (
-                        preload.dividend_statuses or {}
-                    ).get(sym)
-                    status_msg = getattr(status, "missing_message", None) if status else None
+                status_msg = row.dividend_data_warning
+                if not status_msg and row.has_dividend_income:
+                    status = dividend_statuses.get(sym)
+                    status_msg = status.missing_message if status else None
                 if stored_count == 0 and not status_msg:
                     st.info(
                         "No dividend payments imported for this ticker yet. "
@@ -2578,17 +2696,14 @@ class PortfolioDetailsView:
 
         # Show a stale-price notice if any holdings are pending a live-price refresh.
         stale_tickers = [row.ticker for row in rows if getattr(row, "price_stale", False)]
-        thin_tickers = [row.ticker for row in rows if getattr(row, "history_thin", False)]
+        thin_tickers = [row.ticker for row in rows if row.yield_history_thin]
         missing_div_tickers = [
-            row.ticker
-            for row in rows
-            if row.dividend_data_status and "No dividend history found" in row.dividend_data_status
+            row.ticker for row in rows if "No dividend history found" in row.dividend_data_warning
         ]
         metadata_div_tickers = [
             row.ticker
             for row in rows
-            if row.dividend_data_status
-            and "annual dividend estimate" in row.dividend_data_status.lower()
+            if "annual dividend estimate" in row.dividend_data_warning.lower()
         ]
         if stale_tickers:
             st.info(
@@ -2758,7 +2873,7 @@ class PortfolioDetailsView:
             cls._render_tab_header("journal", show_refresh=True)
             cls._render_purchase_journal_page()
         elif section == "deposits":
-            cls._render_tab_header("deposits", show_refresh=True)
+            cls._render_tab_header("deposits")
             cls._render_deposits_page()
         elif section == "research_screen":
             from ui.research_screen_panel import render_research_screen

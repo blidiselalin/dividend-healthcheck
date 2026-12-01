@@ -8,15 +8,6 @@ import streamlit as st
 
 # Top-level app views (portfolio is home).
 NAV_PORTFOLIO = "Portfolio"
-NAV_SINGLE_STOCK = "Single stock"
-NAV_DIVIDEND_KINGS = "Dividend Kings"
-NAV_OPTIONS = [NAV_PORTFOLIO]
-
-_LEGACY_NAV_MAP = {
-    "Portfolio Details": NAV_PORTFOLIO,
-    "All Dividend Kings": NAV_DIVIDEND_KINGS,
-    "Single Stock": NAV_SINGLE_STOCK,
-}
 
 # Portfolio workspace sections: (sidebar label, internal key, one-line description).
 PORTFOLIO_NAV: list[tuple[str, str, str]] = [
@@ -49,21 +40,7 @@ PORTFOLIO_SECTION_LABELS = [item[0] for item in PORTFOLIO_NAV]
 PORTFOLIO_SECTION_BY_LABEL = {item[0]: item[1] for item in PORTFOLIO_NAV}
 PORTFOLIO_HINT_BY_LABEL = {item[0]: item[2] for item in PORTFOLIO_NAV}
 PORTFOLIO_LABEL_BY_KEY = {item[1]: item[0] for item in PORTFOLIO_NAV}
-
-# Backward compatibility for older imports.
-PORTFOLIO_SECTIONS = PORTFOLIO_SECTION_LABELS
 PORTFOLIO_TAB_SCOPES = {key: (label, hint) for label, key, hint in PORTFOLIO_NAV}
-
-
-def normalize_nav_choice(value: str | None) -> str:
-    if not value:
-        return NAV_PORTFOLIO
-    mapped = _LEGACY_NAV_MAP.get(value, value)
-    if mapped in (NAV_SINGLE_STOCK, NAV_DIVIDEND_KINGS):
-        return NAV_PORTFOLIO
-    if mapped not in NAV_OPTIONS:
-        return NAV_PORTFOLIO
-    return mapped
 
 
 def sidebar_heading(title: str) -> None:
@@ -423,17 +400,16 @@ def render_portfolio_section_nav() -> str:
     return PORTFOLIO_SECTION_BY_LABEL[selected_label]
 
 
-def pick_portfolio_section() -> str:
-    """Section picker — visible grid of all portfolio views. Returns internal section key."""
-    return render_portfolio_section_nav()
-
-
 def portfolio_data_ready() -> bool:
     """True when the UI may show holdings (demo session or real user with DB rows + cache)."""
     from services.portfolio_session import is_demo_session, user_has_holdings_in_db
 
     rows = bool(st.session_state.get("portfolio_details_rows"))
     if is_demo_session():
+        return rows
+    from services.deferred_startup import JOB_IBKR_IMPORT, _job_running
+
+    if _job_running(JOB_IBKR_IMPORT):
         return rows
     if not user_has_holdings_in_db():
         return False
@@ -446,10 +422,17 @@ def portfolio_section_ready(section_key: str) -> bool:
         from services.portfolio_purchase_journal_service import PortfolioPurchaseJournalService
 
         return bool(PortfolioPurchaseJournalService().list_purchases())
-    if section_key == "deposits":
-        from services.portfolio_deposits_service import PortfolioDepositsService
+    if section_key == "dividends":
+        if portfolio_data_ready():
+            return True
+        from services.portfolio_context import create_portfolio_context
 
-        return bool(PortfolioDepositsService().list_deposits())
+        ctx = create_portfolio_context()
+        return bool(ctx.dividends.list_dividends() or ctx.receipts.monthly_gross_totals())
+    if section_key == "deposits":
+        # An empty monthly_deposits table is a valid page. Do not hide it behind
+        # the holdings-snapshot "not loaded" prompt.
+        return True
     if section_key == "research_screen":
         return True
     return portfolio_data_ready()

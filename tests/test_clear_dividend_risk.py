@@ -8,7 +8,6 @@ from datetime import date
 from services.clear_dividend_risk import (
     ALERT_COMPANY_INCOME_CONCENTRATION,
     ALERT_DIVIDEND_CUT_MAJOR,
-    ALERT_DIVIDEND_SUSPENSION,
     ALERT_FCF_NEGATIVE,
     ALERT_MATERIAL_INSUFFICIENT_DATA,
     ALERT_MATERIAL_STALE_EVIDENCE,
@@ -44,6 +43,7 @@ from services.clear_dividend_risk import (
     assess_holdings_dividend_risk,
     assess_portfolio_dividend_income_risk,
     build_high_value_dividend_risk_alerts,
+    dividend_history_alerts,
     infer_security_type,
 )
 
@@ -263,6 +263,60 @@ def test_stock_split_adjustment_not_treated_as_cut() -> None:
     result = assess_holding_dividend_risk(_healthy(dividend_payments=payments), today=TODAY)
     assert SIGNAL_DIVIDEND_CUT_MAJOR not in _codes(result)
     assert result.risk_level is RiskLevel.LOWER_OBSERVED_RISK
+
+
+def test_dividend_history_alerts_report_a_cut_after_subsequent_flat_payments() -> None:
+    payments = (
+        _pay(2025, 8, 1, 1.00),
+        _pay(2025, 11, 1, 0.75),
+        _pay(2026, 2, 1, 0.75),
+        _pay(2026, 5, 1, 0.75),
+        _pay(2026, 8, 1, 0.75),
+    )
+    alerts = dividend_history_alerts(_healthy(dividend_payments=payments), today=TODAY)
+    cut = next(alert for alert in alerts if alert.title == "Dividend cut")
+    assert cut.symbols == ("KO",)
+    assert cut.observed_value == -25.0
+    assert "01 Nov 2025" in cut.message
+    assert any(alert.title == "No dividend increase in 12 months" for alert in alerts)
+
+
+def test_dividend_history_alerts_compare_full_cycles_for_slowing_growth() -> None:
+    payments = tuple(
+        _pay(year, month, 1, amount)
+        for year, amount in [(2023, 1.00), (2024, 1.20), (2025, 1.26), (2026, 1.30)]
+        for month in (2, 5, 8, 11)
+    )
+    alerts = dividend_history_alerts(_healthy(dividend_payments=payments), today=TODAY)
+    assert [alert.title for alert in alerts] == ["Dividend growth slowed"]
+    growth = alerts[0]
+    assert "from 8.3% to 3.6%" in growth.message
+    assert "through 01 Aug 2026" in growth.message
+
+
+def test_dividend_history_alerts_ignore_specials_duplicates_and_future_dates() -> None:
+    payments = (
+        _pay(2025, 8, 1, 0.95),
+        _pay(2025, 11, 1, 0.95),
+        _pay(2026, 2, 1, 1.00),
+        _pay(2026, 2, 1, 4.00),
+        _pay(2026, 3, 1, 2.50, frequency="special"),
+        _pay(2026, 4, 1, 1.75),
+        _pay(2026, 5, 1, 1.00),
+        _pay(2026, 8, 1, 1.00),
+        _pay(2026, 11, 1, 0.90),
+    )
+    assert dividend_history_alerts(_healthy(dividend_payments=payments), today=TODAY) == ()
+
+
+def test_dividend_history_alerts_flag_overdue_data_without_inferring_a_cut_or_freeze() -> None:
+    payments = tuple(_pay(2025, month, 1, 1.00) for month in (2, 5, 8, 11))
+    alerts = dividend_history_alerts(_healthy(dividend_payments=payments), today=TODAY)
+    assert [alert.title for alert in alerts] == ["Dividend update overdue"]
+    assert "01 Nov 2025" in alerts[0].message
+
+    resumed = (*payments, _pay(2026, 8, 1, 1.00))
+    assert dividend_history_alerts(_healthy(dividend_payments=resumed), today=TODAY) == ()
 
 
 def test_negative_dividend_growth_monitor_not_high() -> None:
@@ -595,64 +649,21 @@ def test_concentration_alerts_fire_when_yield_above_6() -> None:
     assert ALERT_SECTOR_INCOME_CONCENTRATION in codes
 
 
-def test_high_value_alert_suspension() -> None:
+def test_overdue_history_does_not_signal_a_cut_from_a_future_record() -> None:
     payments = (
-        _pay(2024, 3, 1, 0.50),
-        _pay(2024, 6, 1, 0.50),
-        _pay(2024, 9, 1, 0.50),
-        _pay(2024, 12, 1, 0.50),
-        # 2025 complete year with zero regular payments → suspension via year totals
+        _pay(2025, 3, 1, 1.0),
+        _pay(2025, 6, 1, 1.0),
+        _pay(2025, 9, 1, 1.0),
+        _pay(2025, 12, 1, 1.0),
+        _pay(2026, 9, 1, 0.75),
     )
-    # Force suspension path: prior year paid, current complete year total 0
-    # by adding a zero-amount year isn't possible; use assess with payments that
-    # trigger SIGNAL_DIVIDEND_SUSPENSION via year comparison with curr_total==0.
-    # Practical path: mock by using assessment that already has the signal from cut
-    # detector when curr year sums to 0 — include only 2024 payments and a 2025
-    # year with zero amounts isn't stored. Use holdings where cut detector returns
-    # suspension when curr_total == 0 for a year that exists in by_year.
-    # Instead inject via a holding that has suspension signal after assessment:
-    # Create payments for 2024 and empty 2025 by having only 2024 + a 2025 payment
-    # of amount that gets filtered... amount must be > 0 for regular list.
-    # Suspension requires curr_total == 0 with year in by_year — so year must have
-    # payments of amount 0 which are filtered out by _regular_payments.
-    # So suspension signal may be hard to hit; test via portfolio if signal present.
-    susp = assess_holding_dividend_risk(
-        _healthy(symbol="SUSP", dividend_payments=payments, annual_dividend=0.0),
-        today=TODAY,
-    )
-    # If natural suspension not detected, still verify alert builder reacts when coded.
-    if SIGNAL_DIVIDEND_CUT_MAJOR in _codes(susp) or "SUSPENSION" in str(_codes(susp)):
-        portfolio = assess_portfolio_dividend_income_risk(
-            [PortfolioHoldingIncomeInput("SUSP", 500.0, sector="Tech", assessment=susp)]
-        )
-        alerts = build_high_value_dividend_risk_alerts(portfolio)
-        assert _alert_codes(alerts) & {
-            ALERT_DIVIDEND_SUSPENSION,
-            ALERT_DIVIDEND_CUT_MAJOR,
-        }
-    else:
-        # Direct unit: builder emits suspension when assessment carries the signal.
-        from dataclasses import replace
-
-        from services.clear_dividend_risk import SIGNAL_DIVIDEND_SUSPENSION, RiskSignal
-
-        forced = replace(
-            susp,
-            risk_signals=(
-                RiskSignal(
-                    code=SIGNAL_DIVIDEND_SUSPENSION,
-                    severity="high",
-                    message="Regular dividend appears suspended.",
-                ),
-                *susp.risk_signals,
-            ),
-            risk_level=RiskLevel.HIGH_OBSERVED_RISK,
-        )
-        portfolio = assess_portfolio_dividend_income_risk(
-            [PortfolioHoldingIncomeInput("SUSP", 500.0, sector="Tech", assessment=forced)]
-        )
-        alerts = build_high_value_dividend_risk_alerts(portfolio)
-        assert ALERT_DIVIDEND_SUSPENSION in _alert_codes(alerts)
+    evidence = _healthy(dividend_payments=payments)
+    assessment = assess_holding_dividend_risk(evidence, today=TODAY)
+    assert SIGNAL_DIVIDEND_CUT_MAJOR not in _codes(assessment)
+    assert SIGNAL_DIVIDEND_CUT_MINOR not in _codes(assessment)
+    assert [alert.title for alert in dividend_history_alerts(evidence, today=TODAY)] == [
+        "Dividend update overdue"
+    ]
 
 
 def test_stale_immaterial_income_does_not_alert() -> None:

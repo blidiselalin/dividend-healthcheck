@@ -63,7 +63,7 @@ def _render_what_you_manage() -> None:
             **Your portfolio**
             - Positions (shares, cost, dividends received)
             - Purchase journal and monthly deposits
-            - Performance vs money you put in (€ / $)
+            - Performance vs money you put in (USD)
 
             **Income view**
             - Dividend calendar and cash received

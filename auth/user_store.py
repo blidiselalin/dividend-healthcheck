@@ -11,6 +11,7 @@ from pathlib import Path
 
 from config import DATA_DIR
 from db.connection import open_app_db, use_cloud_sql
+from db.parsing import parse_datetime
 
 USERS_DB_PATH = DATA_DIR / "users.db"
 
@@ -29,14 +30,6 @@ class AppUser:
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _parse_dt(value) -> datetime:
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
 def _admin_update_expr(*, is_postgres: bool) -> str:
@@ -87,8 +80,8 @@ class UserStore:
             email=row["email"],
             name=row["name"],
             picture_url=row["picture_url"],
-            created_at=_parse_dt(row["created_at"]),
-            last_login_at=_parse_dt(row["last_login_at"]),
+            created_at=parse_datetime(row["created_at"]),
+            last_login_at=parse_datetime(row["last_login_at"]),
             is_active=bool(row["is_active"]),
             is_admin=bool(row["is_admin"]),
         )

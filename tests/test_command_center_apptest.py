@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -243,13 +244,66 @@ def test_optional_research_and_import_pages_render() -> None:
 
 
 def test_research_failure_shows_snapshot_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "services.stock_analysis_service.load_independent_stock_analysis",
-        lambda *_a, **_k: None,
-    )
+    monkeypatch.setattr("services.stock_analysis_service.load_library_document", lambda _: None)
+
+    def unexpected_market_request(symbol: str) -> None:
+        pytest.fail(f"Public demo requested live data for {symbol}")
+
+    monkeypatch.setattr("services.stock_service.StockService.fetch", unexpected_market_request)
     at = _run_public(view="demo", page="research")
     assert not at.exception
     warnings = " ".join(str(w.value) for w in at.warning)
     assert "unavailable" in warnings.lower()
     assert "snapshot" in warnings.lower()
     assert any("Research spotlight" in (s.label or "") for s in at.selectbox)
+
+
+@pytest.mark.parametrize("secrets", [{}, {"client_id": "client", "client_secret": "secret"}])
+def test_required_auth_without_complete_secrets_keeps_portfolio_closed(
+    monkeypatch: pytest.MonkeyPatch, secrets: dict[str, str]
+) -> None:
+    monkeypatch.setenv("DIVIDENDSCOPE_AUTH_REQUIRED", "1")
+    monkeypatch.setattr("auth.settings._auth_section", lambda: secrets)
+
+    def unexpected_portfolio_access() -> None:
+        pytest.fail("Portfolio initialization ran before the sign-in gate")
+
+    monkeypatch.setattr(
+        "services.portfolio_session.sync_portfolio_session_with_db", unexpected_portfolio_access
+    )
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    at.query_params["view"] = "auth"
+    at.run()
+
+    assert not at.exception
+    assert any("Portfolio access is locked" in str(error.value) for error in at.error)
+    assert all("dev mode" not in button.label.lower() for button in at.button)
+    assert all("Google sign-up" not in str(message.value) for message in at.info)
+
+    at.button(key="cc_auth_open_sample").click().run()
+    assert not at.exception, at.exception
+    assert _qp(at, "view") == "demo"
+
+
+def test_complete_oauth_configuration_shows_google_sign_in(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DIVIDENDSCOPE_AUTH_REQUIRED", "1")
+    monkeypatch.delenv("DIVIDENDSCOPE_AUTH_DISABLE", raising=False)
+    monkeypatch.setattr(
+        "auth.settings._auth_section",
+        lambda: {
+            "client_id": "test-client.apps.googleusercontent.com",
+            "client_secret": "test-client-secret",
+            "redirect_uri": "http://localhost:8501/oauth2callback",
+            "cookie_secret": "test-cookie-signing-key-for-unit-tests",
+            "server_metadata_url": "https://accounts.google.com/.well-known/openid-configuration",
+        },
+    )
+    at = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"))
+    at.query_params["view"] = "auth"
+    at.run()
+
+    assert not at.exception, at.exception
+    assert not at.error
+    assert "Sign up with Google" in at.button(key="auth_signup_google").label

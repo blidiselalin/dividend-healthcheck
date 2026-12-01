@@ -30,7 +30,7 @@ def _status_badge(row: PortfolioDetailRow) -> str:
     parts: list[str] = []
     if getattr(row, "price_stale", False):
         parts.append("⏳")
-    if getattr(row, "history_thin", False):
+    if row.yield_history_thin:
         parts.append("📉")
     return " ".join(parts) if parts else "✓"
 
@@ -60,7 +60,7 @@ def position_concerns(
 
     if getattr(row, "price_stale", False):
         concerns.append("Stale price")
-    if getattr(row, "history_thin", False):
+    if row.yield_history_thin:
         concerns.append("Thin history")
     if row.profit_pct is not None and row.profit_pct <= _PROFIT_ALERT_PCT:
         concerns.append("Large loss")
@@ -70,28 +70,22 @@ def position_concerns(
         concerns.append("1Y price down")
     elif row.change_180d_pct is not None and row.change_180d_pct <= _HALF_YEAR_DOWN_PCT:
         concerns.append("6M price down")
-    if row.dividend_yield_pct is not None and row.dividend_yield_pct >= _HIGH_YIELD_PCT:
-        concerns.append("High yield")
-    if row.dividend_yield_pct is not None and 0 < row.dividend_yield_pct < _LOW_YIELD_PCT:
-        concerns.append("Low yield")
-    if row.growth_years is not None and row.growth_years < 5:
-        concerns.append("Short div streak")
+    if row.has_dividend_income:
+        if row.dividend_yield_pct is not None and row.dividend_yield_pct >= _HIGH_YIELD_PCT:
+            concerns.append("High yield")
+        if row.dividend_yield_pct is not None and 0 < row.dividend_yield_pct < _LOW_YIELD_PCT:
+            concerns.append("Low yield")
+        if row.growth_years is not None and row.growth_years < 5:
+            concerns.append("Short div streak")
     rating = (row.analyst_rating or "").lower()
     if "sell" in rating or "underperform" in rating:
         concerns.append("Analyst negative")
-    if row.ex_dividend_date and row.ex_dividend_date >= today:
+    if row.has_dividend_income and row.ex_dividend_date and row.ex_dividend_date >= today:
         concerns.append("Ex-date soon")
     if risk_hint:
         concerns.append(risk_hint)
 
-    # De-dupe while preserving order
-    seen: set[str] = set()
-    unique: list[str] = []
-    for item in concerns:
-        if item not in seen:
-            seen.add(item)
-            unique.append(item)
-    return unique[:6]
+    return list(dict.fromkeys(concerns))[:6]
 
 
 def concerns_summary(concerns: list[str]) -> str:

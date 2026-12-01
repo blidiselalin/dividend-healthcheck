@@ -234,6 +234,15 @@ def clear_portfolio_session_state() -> None:
         "_month_paid_cache_fp",
         "_stale_prices_pending",
         "_deferred_price_refresh_scheduled",
+        "research_screen_rows",
+        "research_screen_report",
+        "research_screen_result_report",
+        "growth_snapshot_save_notice",
+        "growth_snapshot_select_after_save",
+        "growth_snapshot_name",
+        "growth_saved_later",
+        "growth_saved_earlier",
+        "growth_comparison_period",
         _SESSION_USER_KEY,
         _SESSION_EMAIL_KEY,
     ]
@@ -291,7 +300,8 @@ def ensure_user_session() -> AppUser | None:
         load_demo_ui_snapshot()
     else:
         if holding_count(db_path) == 0:
-            clear_portfolio_session_state()
+            if session_changed or st.session_state.get("portfolio_details_rows"):
+                clear_portfolio_session_state()
             from services.portfolio_ui_cache import clear_session_cache
 
             clear_session_cache()

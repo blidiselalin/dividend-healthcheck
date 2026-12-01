@@ -11,20 +11,13 @@ from pathlib import Path
 
 from config import DATA_DIR
 from db.connection import open_app_db, use_cloud_sql
+from db.parsing import parse_datetime
 
 FEEDBACK_DB_PATH = DATA_DIR / "users.db"
 
 
 def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
-
-
-def _parse_dt(value) -> datetime:
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
-    return datetime.fromisoformat(str(value).replace("Z", "+00:00"))
 
 
 @dataclass(frozen=True)
@@ -83,7 +76,7 @@ class BetaFeedbackStore:
             page=str(row["page"] or ""),
             email=row["email"],
             user_id=row["user_id"],
-            created_at=_parse_dt(row["created_at"]),
+            created_at=parse_datetime(row["created_at"]),
         )
 
     def submit(

@@ -16,15 +16,6 @@ def as_float(value: Any) -> float | None:
         return None
 
 
-def as_int(value: Any) -> int | None:
-    try:
-        if value is None:
-            return None
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
 def as_percent(value: Any) -> float | None:
     """Normalize ratios: values in (0, 1) are treated as fractions."""
     result = as_float(value)
@@ -33,15 +24,6 @@ def as_percent(value: Any) -> float | None:
     if 0 < abs(result) < 1:
         return result * 100
     return result
-
-
-def parse_iso_date(value: Any) -> date | None:
-    if not value:
-        return None
-    try:
-        return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
 
 
 def parse_unix_date(value: Any) -> date | None:

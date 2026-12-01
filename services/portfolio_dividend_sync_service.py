@@ -8,7 +8,7 @@ import logging
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from data_ingestion.models import StockDocument
 from services.portfolio_context import create_portfolio_context
@@ -44,6 +44,7 @@ def maybe_sync_received_dividends(
     symbols: list[str] | None = None,
     fetch_nasdaq: bool | None = None,
     fetch_remote: bool | None = None,
+    progress_callback: Callable[[float, str], None] | None = None,
 ) -> DividendSyncStats | None:
     """
     Sync paid dividends when stale or forced (skips work on every app rerun).
@@ -65,6 +66,7 @@ def maybe_sync_received_dividends(
         db_path=db_path,
         symbols=symbols,
         fetch_remote=fetch_remote,
+        **({"progress_callback": progress_callback} if progress_callback else {}),
     )
     try:
         from services.portfolio_ui_cache import mark_dividend_sync_completed
@@ -81,6 +83,7 @@ def sync_received_dividends(
     symbols: list[str] | None = None,
     fetch_remote: bool = False,
     fetch_nasdaq: bool | None = None,  # deprecated alias for fetch_remote
+    progress_callback: Callable[[float, str], None] | None = None,
 ) -> DividendSyncStats:
     """
     Record paid dividends for current holdings and refresh lifetime/monthly totals.
@@ -127,7 +130,7 @@ def sync_received_dividends(
 
     added = 0
     updated_symbols = 0
-    for holding in holdings:
+    for index, holding in enumerate(holdings, start=1):
         symbol = holding.symbol.strip().upper()
         document = documents.get(symbol)
         rows = ctx.detail.dividend_history(
@@ -157,6 +160,11 @@ def sync_received_dividends(
         ctx.portfolio.set_dividends_paid(symbol, total)
         if symbol_added or total > 0:
             updated_symbols += 1
+        if progress_callback:
+            progress_callback(
+                0.1 + 0.8 * index / len(holdings),
+                f"Checked dividends {symbol} ({index}/{len(holdings)})",
+            )
 
     monthly_periods = _sync_monthly_net_from_receipts(ctx)
     logger.info(

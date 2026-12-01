@@ -4,8 +4,8 @@ Hypothetical benchmark portfolios from monthly index/ETF share purchases.
 
 from __future__ import annotations
 
-import calendar
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 from sqlite3 import Error as SQLiteError
@@ -13,12 +13,9 @@ from typing import Any
 
 import pandas as pd
 
-from data_ingestion.benchmark_purchases_seed import (
-    BENCHMARK_META,
-    BENCHMARK_SHARES_BY_PERIOD,
-)
 from data_ingestion.deposits_store import DepositsStore, MonthlyDeposit
 from db.benchmark_store import BenchmarkPriceStore
+from services.portfolio_monthly_valuation import month_end
 from utils.chart_theme import (
     PALETTE,
     bottom_legend,
@@ -50,33 +47,22 @@ except ImportError:
 @dataclass(frozen=True)
 class BenchmarkDefinition:
     key: str
-    display_symbol: str
     yfinance_symbol: str
     label: str
 
 
-BENCHMARKS: list[BenchmarkDefinition] = [
-    BenchmarkDefinition(key, display, yf_sym, label)
-    for key, display, yf_sym, label in BENCHMARK_META
-]
+BENCHMARKS = (
+    BenchmarkDefinition("sp500", "^GSPC", "S&P 500"),
+    BenchmarkDefinition("schd", "SCHD", "SCHD"),
+    BenchmarkDefinition("dji", "^DJI", "Dow Jones"),
+    BenchmarkDefinition("nasdaq", "^IXIC", "Nasdaq"),
+)
 
 FOCUS_LABELS = {
     "Portfolio": "Portfolio €",
     "S&P 500": "S&P 500 €",
     "SCHD": "SCHD €",
 }
-
-# ETF proxies when index tickers fail on Yahoo Finance
-YFINANCE_FALLBACKS: dict[str, str] = {
-    "^GSPC": "SPY",
-    "^DJI": "DIA",
-    "^IXIC": "QQQ",
-}
-
-
-def _month_end(day: date) -> date:
-    last = calendar.monthrange(day.year, day.month)[1]
-    return date(day.year, day.month, last)
 
 
 def _eur_usd_rate(
@@ -95,244 +81,219 @@ class PortfolioBenchmarkService:
     def __init__(self, deposits_store: DepositsStore | None = None) -> None:
         self.store = deposits_store or DepositsStore()
 
-    def get_benchmark_shares(self, deposit: MonthlyDeposit) -> dict[str, float]:
-        key = deposit.period_key
-        values = BENCHMARK_SHARES_BY_PERIOD.get(key, (0.0, 0.0, 0.0, 0.0))
-        return {
-            "sp500": values[0],
-            "schd": values[1],
-            "dji": values[2],
-            "nasdaq": values[3],
-        }
-
     def _download_close_series(self, symbol: str, start: date, end: date) -> pd.Series[Any]:
         if not YFINANCE_AVAILABLE:
             return pd.Series(dtype=float)
-        candidates = [symbol]
-        fallback = YFINANCE_FALLBACKS.get(symbol)
-        if fallback:
-            candidates.append(fallback)
-        for candidate in candidates:
-            try:
-                frame = yf.download(
-                    candidate,
-                    start=start.isoformat(),
-                    end=end.isoformat(),
-                    progress=False,
-                    auto_adjust=True,
-                )
-            except YFinanceError:  # noqa: S112
-                continue
-            if frame is None or frame.empty:
-                continue
-            if "Close" in frame.columns:
-                series = frame["Close"].dropna()
-            else:
-                series = frame.iloc[:, 0].dropna()
-            if not series.empty:
-                return series
-        return pd.Series(dtype=float)
+        try:
+            frame = yf.download(
+                symbol,
+                start=start.isoformat(),
+                end=end.isoformat(),
+                progress=False,
+                auto_adjust=True,
+            )
+        except YFinanceError:
+            return pd.Series(dtype=float)
+        if frame is None or frame.empty:
+            return pd.Series(dtype=float)
+        if isinstance(frame.columns, pd.MultiIndex):
+            columns = [
+                column
+                for column in (("Close", symbol), (symbol, "Close"))
+                if column in frame.columns
+            ]
+        else:
+            columns = ["Close"] if "Close" in frame.columns else []
+        if len(columns) != 1:
+            return pd.Series(dtype=float)
+        close = frame[columns[0]]
+        if not isinstance(close, pd.Series):
+            return pd.Series(dtype=float)
+        prices = pd.to_numeric(close, errors="coerce")
+        return prices[(prices > 0) & (prices < float("inf"))]
 
-    def _fetch_month_end_prices(
+    def _load_benchmark_prices(
         self,
         deposits: list[MonthlyDeposit],
-    ) -> dict[str, dict[str, float]]:
-        """period_key -> {benchmark_key: month-end close USD}.
+        *,
+        fetch_remote: bool,
+        force: bool = False,
+        progress: Callable[[float, str], None] | None = None,
+    ) -> tuple[dict[str, dict[date, float]], dict[str, int]]:
+        start = min(deposit.period for deposit in deposits)
+        last_period = max(deposit.period for deposit in deposits)
+        end = min(date.today(), month_end(last_period))
+        price_store = BenchmarkPriceStore()
+        if fetch_remote:
+            try:
+                price_store.seed_etf_info_if_empty()
+            except (SQLiteError, PostgresError, OSError) as exc:
+                logger.debug("ETF metadata seed failed: %s", exc)
+        prices: dict[str, dict[date, float]] = {}
+        written: dict[str, int] = {}
 
-        Prices are loaded from the persistent ``benchmark_price_history`` table
-        first.  Any symbol whose stored history does not reach the last deposit
-        month is (re-)fetched from Yahoo Finance and then persisted so future
-        calls do not need a network request.
-        """
+        for index, benchmark in enumerate(BENCHMARKS):
+            symbol = benchmark.yfinance_symbol
+            stored = price_store.load_prices(symbol, start, end)
+            written[symbol] = 0
+            if progress is not None:
+                progress(index / len(BENCHMARKS), f"Checking {benchmark.label} price history…")
+            if fetch_remote and YFINANCE_AVAILABLE:
+                fetch_start = start
+                if not force and stored:
+                    stored_months = {day.strftime("%Y-%m") for day in stored}
+                    historical_gaps = [
+                        deposit.period
+                        for deposit in deposits
+                        if deposit.period <= end and deposit.period_key not in stored_months
+                    ]
+                    fetch_start = min([max(stored) + timedelta(days=1), *historical_gaps])
+                if fetch_start <= end:
+                    if progress is not None:
+                        progress(index / len(BENCHMARKS), f"Downloading {benchmark.label} prices…")
+                    series = self._download_close_series(
+                        symbol, fetch_start, end + timedelta(days=1)
+                    )
+                    downloaded = {
+                        ts.date() if isinstance(ts, pd.Timestamp) else ts: float(value)
+                        for ts, value in series.items()
+                        if value is not None
+                    }
+                    if downloaded:
+                        try:
+                            written[symbol] = price_store.upsert_prices(symbol, downloaded)
+                        except (SQLiteError, PostgresError, OSError) as exc:
+                            logger.warning(
+                                "Could not persist benchmark prices for %s: %s", symbol, exc
+                            )
+                        stored.update(downloaded)
+            prices[benchmark.key] = stored
+            if progress is not None:
+                progress(
+                    (index + 1) / len(BENCHMARKS),
+                    f"{benchmark.label} • {written[symbol]} prices saved",
+                )
+        return prices, written
+
+    def _fetch_month_end_prices(
+        self, deposits: list[MonthlyDeposit], *, fetch_remote: bool = True
+    ) -> dict[str, dict[str, float]]:
         if not deposits:
             return {}
+        prices, _ = self._load_benchmark_prices(deposits, fetch_remote=fetch_remote)
+        closes_by_month: dict[str, dict[str, float]] = {}
+        for key, close_by_date in prices.items():
+            for day, close in sorted(close_by_date.items()):
+                closes_by_month.setdefault(day.strftime("%Y-%m"), {})[key] = close
+        return {
+            deposit.period_key: closes_by_month.get(deposit.period_key, {}) for deposit in deposits
+        }
 
-        start = deposits[0].period
-        end = _month_end(deposits[-1].period) + timedelta(days=5)
-
-        price_store = BenchmarkPriceStore()
-        # Seed ETF metadata once (no-op if already present)
-        try:
-            price_store.seed_etf_info_if_empty()
-        except (SQLiteError, PostgresError, OSError) as exc:  # pragma: no cover
-            logger.debug("ETF metadata seed failed (non-fatal): %s", exc)
-        closes: dict[str, pd.Series] = {}
-        for benchmark in BENCHMARKS:
-            sym = benchmark.yfinance_symbol
-            # Check whether stored data covers the requested range.
-            latest = price_store.latest_date(sym)
-            need_fetch = latest is None or latest < _month_end(deposits[-1].period)
-
-            if need_fetch and YFINANCE_AVAILABLE:
-                fetch_start = (latest + timedelta(days=1)) if latest else start
-                series = self._download_close_series(sym, fetch_start, end)
-                if not series.empty:
-                    # Persist new rows to the store.
-                    try:
-                        price_store.upsert_prices(
-                            sym,
-                            {
-                                ts.date() if isinstance(ts, pd.Timestamp) else ts: float(val)
-                                for ts, val in series.items()
-                                if val is not None
-                            },
-                        )
-                    except (SQLiteError, PostgresError, OSError) as exc:  # pragma: no cover
-                        logger.debug("Could not persist benchmark prices for %s: %s", sym, exc)
-
-            # Load the full range from the store (combines persisted + newly fetched).
-            stored = price_store.load_prices(sym, start, end)
-            if stored:
-                idx = pd.to_datetime(list(stored.keys()))
-                closes[benchmark.key] = pd.Series(list(stored.values()), index=idx)
-            elif YFINANCE_AVAILABLE:
-                # Fallback: use in-memory series if store is unavailable.
-                series = self._download_close_series(sym, start, end)
-                if not series.empty:
-                    closes[benchmark.key] = series
-
-        result: dict[str, dict[str, float]] = {}
-        for deposit in deposits:
-            month_end = _month_end(deposit.period)
-            period_prices: dict[str, float] = {}
-            for key, series in closes.items():
-                eligible = series[series.index <= pd.Timestamp(month_end)]
-                if eligible.empty:
-                    continue
-                val = eligible.iloc[-1]
-                if val is not None and isinstance(val, (int, float)):
-                    period_prices[key] = float(val)
-            result[deposit.period_key] = period_prices
-        return result
-
-    def refresh_benchmark_prices(self) -> dict[str, int]:
-        """Force-fetch all benchmark symbols from Yahoo Finance and persist results.
-
-        Returns ``{yfinance_symbol: rows_written}`` for each benchmark.
-        Useful for an admin "Refresh benchmark prices" button.
-        """
+    def refresh_benchmark_prices(
+        self,
+        *,
+        force: bool = True,
+        progress: Callable[[float, str], None] | None = None,
+    ) -> dict[str, int]:
+        """Fetch benchmark history and persist each symbol as soon as it returns."""
         if not YFINANCE_AVAILABLE:
             return {}
-
         deposits = self.store.list_deposits()
         if not deposits:
             return {}
 
-        start = deposits[0].period
-        end = _month_end(deposits[-1].period) + timedelta(days=5)
-        price_store = BenchmarkPriceStore()
-        results: dict[str, int] = {}
-
-        for benchmark in BENCHMARKS:
-            sym = benchmark.yfinance_symbol
-            series = self._download_close_series(sym, start, end)
-            if series.empty:
-                results[sym] = 0
-                continue
-            try:
-                written = price_store.upsert_prices(
-                    sym,
-                    {
-                        ts.date() if isinstance(ts, pd.Timestamp) else ts: float(val)
-                        for ts, val in series.items()
-                        if val is not None
-                    },
-                )
-                results[sym] = written
-            except (SQLiteError, PostgresError, OSError) as exc:
-                logger.warning("Could not persist prices for %s: %s", sym, exc)
-                results[sym] = 0
-
-        return results
+        _, written = self._load_benchmark_prices(
+            deposits, fetch_remote=True, force=force, progress=progress
+        )
+        return written
 
     def build_comparison_dataframe(
         self,
         deposits: list[MonthlyDeposit] | None = None,
         *,
         portfolio_eur_by_period: dict[str, float] | None = None,
+        portfolio_usd_by_period: dict[str, float] | None = None,
+        deposit_usd_by_period: dict[str, float | None] | None = None,
+        fetch_remote: bool = True,
     ) -> pd.DataFrame:
-        records = deposits if deposits is not None else self.store.list_deposits()
+        """Apply the recorded deposits to each benchmark at the monthly closing price."""
+        records = sorted(
+            deposits if deposits is not None else self.store.list_deposits(),
+            key=lambda deposit: deposit.period,
+        )
         if not records:
             return pd.DataFrame()
 
         resolved_portfolio = portfolio_eur_by_period or {}
-        prices = self._fetch_month_end_prices(records)
-        cumulative: dict[str, float] = {benchmark.key: 0.0 for benchmark in BENCHMARKS}
+        usd_deposits = deposit_usd_by_period or {}
+        prices = self._fetch_month_end_prices(records, fetch_remote=fetch_remote)
+        cumulative = dict.fromkeys((benchmark.key for benchmark in BENCHMARKS), 0.0)
+        incomplete: set[str] = set()
         rows = []
 
         for deposit in records:
-            purchases = self.get_benchmark_shares(deposit)
-            for key, shares in purchases.items():
-                cumulative[key] = cumulative.get(key, 0.0) + shares
+            period = deposit.period_key
+            fx = _eur_usd_rate(deposit, deposits=records) if fetch_remote else None
+            cash = usd_deposits.get(period, deposit.deposit_usd)
+            if cash == 0 and deposit.deposit_eur:
+                cash = deposit.deposit_eur / fx if fx else None
 
-            fx = _eur_usd_rate(deposit, deposits=records)
-            month_prices = prices.get(deposit.period_key, {})
+            month_prices = prices.get(period, {})
             row = {
                 "Year": deposit.period.year,
                 "Month": deposit.label,
                 "Deposit €": deposit.deposit_eur,
-                "Deposit $": deposit.deposit_usd,
-                "Portfolio €": resolved_portfolio.get(deposit.period_key)
-                if deposit.period_key in resolved_portfolio
-                else (deposit.portfolio_eur if deposit.portfolio_eur > 0 else None),
+                "Deposit $": cash,
+                "Portfolio €": resolved_portfolio.get(
+                    period, deposit.portfolio_eur if deposit.portfolio_eur > 0 else None
+                ),
             }
+            if portfolio_usd_by_period is not None:
+                row["Portfolio $"] = portfolio_usd_by_period.get(period)
             for benchmark in BENCHMARKS:
-                price = month_prices.get(benchmark.key)
-                if price is None or cumulative[benchmark.key] <= 0:
-                    row[f"{benchmark.label} $"] = None
-                    row[f"{benchmark.label} €"] = None
-                else:
-                    value_usd = cumulative[benchmark.key] * price
-                    row[f"{benchmark.label} $"] = round(value_usd, 2)
-                    row[f"{benchmark.label} €"] = round(value_usd * fx, 2)
-                row[f"{benchmark.label} shares"] = round(cumulative[benchmark.key], 4)
+                key = benchmark.key
+                price = month_prices.get(key)
+                # An unpriced contribution leaves the later share balance unknown.
+                if cash is None or (cash != 0 and (price is None or price <= 0)):
+                    incomplete.add(key)
+                shares = None
+                value_usd = None
+                if key not in incomplete:
+                    if price is not None and price > 0:
+                        cumulative[key] += (cash or 0.0) / price
+                        if cumulative[key] > 0:
+                            value_usd = cumulative[key] * price
+                    shares = cumulative[key]
+                row[f"{benchmark.label} $"] = round(value_usd, 2) if value_usd is not None else None
+                row[f"{benchmark.label} €"] = (
+                    round(value_usd * fx, 2) if value_usd is not None and fx else None
+                )
+                row[f"{benchmark.label} shares"] = round(shares, 4) if shares is not None else None
 
             rows.append(row)
 
         return pd.DataFrame(rows)
-
-    def latest_comparison(
-        self,
-        comparison_df: pd.DataFrame,
-        deposits: list[MonthlyDeposit],
-        *,
-        portfolio_eur_by_period: dict[str, float] | None = None,
-    ) -> dict[str, float]:
-        """Latest portfolio EUR vs benchmark EUR (last row with portfolio value)."""
-        if comparison_df.empty:
-            return {}
-
-        resolved_portfolio = portfolio_eur_by_period or {}
-        portfolio_eur = None
-        for deposit in reversed(deposits):
-            if deposit.period_key in resolved_portfolio:
-                portfolio_eur = resolved_portfolio[deposit.period_key]
-                break
-            if deposit.portfolio_eur > 0:
-                portfolio_eur = deposit.portfolio_eur
-                break
-
-        last_row = comparison_df.iloc[-1]
-        out = {"Portfolio": portfolio_eur or 0.0}
-        for benchmark in BENCHMARKS:
-            col = f"{benchmark.label} €"
-            value = last_row.get(col)
-            out[benchmark.label] = (
-                float(str(value)) if value is not None and pd.notna(value) else 0.0
-            )
-        return out
 
     def create_comparison_chart(
         self,
         deposits: list[MonthlyDeposit] | None = None,
         *,
         portfolio_eur_by_period: dict[str, float] | None = None,
+        portfolio_usd_by_period: dict[str, float] | None = None,
+        deposit_usd_by_period: dict[str, float | None] | None = None,
+        comparison: pd.DataFrame | None = None,
     ) -> Any:
         if not PLOTLY_AVAILABLE:
             return None
-        df = self.build_comparison_dataframe(
-            deposits,
-            portfolio_eur_by_period=portfolio_eur_by_period,
+        df = (
+            comparison
+            if comparison is not None
+            else self.build_comparison_dataframe(
+                deposits,
+                portfolio_eur_by_period=portfolio_eur_by_period,
+                portfolio_usd_by_period=portfolio_usd_by_period,
+                deposit_usd_by_period=deposit_usd_by_period,
+            )
         )
         if df.empty:
             return None
@@ -340,7 +301,8 @@ class PortfolioBenchmarkService:
         labels = df["Month"].tolist()
         fig = go.Figure()
 
-        portfolio = df["Portfolio €"]
+        currency = "$" if "Portfolio $" in df.columns else "€"
+        portfolio = df[f"Portfolio {currency}"]
         if portfolio.notna().any():
             fig.add_trace(
                 go.Scatter(
@@ -350,13 +312,13 @@ class PortfolioBenchmarkService:
                     mode="lines+markers",
                     line={"color": "#2e7d32", "width": 3},
                     connectgaps=True,
-                    hovertemplate="%{x}<br>€%{y:,.0f}<extra></extra>",
+                    hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
                 )
             )
 
         colors = ["#1565c0", "#6a1b9a", "#ef6c00", "#00838f"]
         for benchmark, color in zip(BENCHMARKS, colors, strict=False):
-            col = f"{benchmark.label} €"
+            col = f"{benchmark.label} {currency}"
             if col not in df.columns:
                 continue
             series = df[col]
@@ -369,13 +331,13 @@ class PortfolioBenchmarkService:
                         mode="lines",
                         line={"color": color, "width": 1.8, "dash": "dot"},
                         connectgaps=True,
-                        hovertemplate="%{x}<br>€%{y:,.0f}<extra></extra>",
+                        hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
                     )
                 )
 
         fig.update_layout(
-            title="Portfolio vs All Benchmarks — Same Monthly Purchases",
-            yaxis_title="Value (€, USD converted at deposit FX rate)",
+            title="Portfolio vs All Benchmarks — Same Monthly Deposits",
+            yaxis_title=f"Value ({currency})",
             height=480,
             margin=evolution_chart_margins(len(labels), legend_bottom=True),
             legend=bottom_legend(),
@@ -385,20 +347,22 @@ class PortfolioBenchmarkService:
         return style_figure(fig)
 
     def build_yearly_summary(self, comparison_df: pd.DataFrame) -> pd.DataFrame:
-        """Per-calendar-year deposits, year-end values, and YoY returns."""
+        """Per-calendar-year deposits, year-end values and YoY balance changes."""
         if comparison_df.empty or "Year" not in comparison_df.columns:
             return pd.DataFrame()
 
         years = sorted(comparison_df["Year"].unique())
         rows: list[dict[str, Any]] = []
-        prior_ends: dict[str, float | None] = dict.fromkeys(FOCUS_LABELS)
+        currency = "$" if "Portfolio $" in comparison_df else "€"
+        columns = {name: f"{name} {currency}" for name in FOCUS_LABELS}
+        prior_ends: dict[str, float | None] = dict.fromkeys(columns)
 
         for year in years:
             year_df = comparison_df[comparison_df["Year"] == year]
-            deposits = float(year_df["Deposit €"].sum())
+            deposits = year_df[f"Deposit {currency}"].sum(min_count=len(year_df))
             ends: dict[str, float | None] = {}
-            row: dict[str, Any] = {"Year": int(year), "Deposits €": round(deposits, 2)}
-            for name, col in FOCUS_LABELS.items():
+            row: dict[str, Any] = {"Year": int(year), f"Deposits {currency}": round(deposits, 2)}
+            for name, col in columns.items():
                 if col not in year_df.columns:
                     ends[name] = None
                     continue
@@ -407,7 +371,7 @@ class PortfolioBenchmarkService:
                 ends[name] = float(str(val)) if val is not None else None
 
             for name, end_val in ends.items():
-                row[f"{name} (EOY) €"] = round(end_val, 2) if end_val is not None else None
+                row[f"{name} (EOY) {currency}"] = round(end_val, 2) if end_val is not None else None
                 prior_val = prior_ends[name]
                 if end_val is not None and prior_val is not None and prior_val > 0:
                     row[f"{name} YoY %"] = round((end_val - prior_val) / prior_val * 100, 2)
@@ -425,11 +389,12 @@ class PortfolioBenchmarkService:
             return None
 
         labels = comparison_df["Month"].tolist()
+        currency = "$" if "Portfolio $" in comparison_df else "€"
         fig = go.Figure()
         styles = [
-            ("Portfolio €", "Portfolio", "#2e7d32", "lines+markers", 3, None),
-            ("S&P 500 €", "S&P 500", "#1565c0", "lines", 2.5, "dot"),
-            ("SCHD €", "SCHD", "#6a1b9a", "lines", 2.5, "dash"),
+            (f"Portfolio {currency}", "Portfolio", "#2e7d32", "lines+markers", 3, None),
+            (f"S&P 500 {currency}", "S&P 500", "#1565c0", "lines", 2.5, "dot"),
+            (f"SCHD {currency}", "SCHD", "#6a1b9a", "lines", 2.5, "dash"),
         ]
         for col, name, color, mode, width, dash in styles:
             if col not in comparison_df.columns:
@@ -445,13 +410,13 @@ class PortfolioBenchmarkService:
                     mode=mode,
                     line={"color": color, "width": width, "dash": dash},
                     connectgaps=True,
-                    hovertemplate="%{x}<br>€%{y:,.0f}<extra></extra>",
+                    hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
                 )
             )
 
         fig.update_layout(
             title="Portfolio vs S&P 500 vs SCHD — Monthly Value",
-            yaxis_title="Value (€)",
+            yaxis_title=f"Value ({currency})",
             height=440,
             margin=evolution_chart_margins(len(labels), legend_bottom=True),
             legend=bottom_legend(),
@@ -466,11 +431,12 @@ class PortfolioBenchmarkService:
             return None
 
         years = yearly_df["Year"].astype(str).tolist()
+        currency = "$" if "Deposits $" in yearly_df else "€"
         fig = go.Figure()
         series_specs = [
-            ("Portfolio (EOY) €", "Portfolio", "#2e7d32"),
-            ("S&P 500 (EOY) €", "S&P 500", "#1565c0"),
-            ("SCHD (EOY) €", "SCHD", "#6a1b9a"),
+            (f"Portfolio (EOY) {currency}", "Portfolio", "#2e7d32"),
+            (f"S&P 500 (EOY) {currency}", "S&P 500", "#1565c0"),
+            (f"SCHD (EOY) {currency}", "SCHD", "#6a1b9a"),
         ]
         for col, name, color in series_specs:
             if col not in yearly_df.columns:
@@ -481,22 +447,22 @@ class PortfolioBenchmarkService:
                     y=yearly_df[col],
                     name=name,
                     marker_color=color,
-                    hovertemplate="%{x}<br>€%{y:,.0f}<extra></extra>",
+                    hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
                 )
             )
 
         fig.update_layout(
             title="Year-End Value — Portfolio vs S&P 500 vs SCHD",
             barmode="group",
-            yaxis_title="Year-End Value (€)",
+            yaxis_title=f"Year-End Value ({currency})",
             height=400,
             margin={"t": 60, "b": 40},
             legend=bottom_legend(),
         )
         return style_figure(fig)
 
-    def create_yearly_returns_chart(self, yearly_df: pd.DataFrame) -> Any:
-        """Grouped bars: YoY % return per year for each series."""
+    def create_yearly_balance_change_chart(self, yearly_df: pd.DataFrame) -> Any:
+        """Year-over-year balance changes for each series, including deposits."""
         if not PLOTLY_AVAILABLE or yearly_df.empty:
             return None
 
@@ -521,9 +487,9 @@ class PortfolioBenchmarkService:
             )
 
         fig.update_layout(
-            title="Annual Return (YoY %) — Portfolio vs S&P 500 vs SCHD",
+            title="Annual Balance Change (YoY %) — Portfolio vs S&P 500 vs SCHD",
             barmode="group",
-            yaxis_title="Year-over-Year Return (%)",
+            yaxis_title="Year-over-Year Balance Change (%)",
             height=400,
             margin={"t": 60, "b": 40},
             legend=bottom_legend(),
@@ -539,10 +505,11 @@ class PortfolioBenchmarkService:
             return None
 
         years = yearly_df["Year"].astype(str).tolist()
+        currency = "$" if "Deposits $" in yearly_df else "€"
         value_cols = [
-            ("Portfolio (EOY) €", "Portfolio", "#2e7d32"),
-            ("S&P 500 (EOY) €", "S&P 500", "#1565c0"),
-            ("SCHD (EOY) €", "SCHD", "#6a1b9a"),
+            (f"Portfolio (EOY) {currency}", "Portfolio", "#2e7d32"),
+            (f"S&P 500 (EOY) {currency}", "S&P 500", "#1565c0"),
+            (f"SCHD (EOY) {currency}", "SCHD", "#6a1b9a"),
         ]
 
         totals: list[float | None] = []
@@ -588,23 +555,25 @@ class PortfolioBenchmarkService:
 
     def create_yearly_deposits_chart(self, yearly_df: pd.DataFrame) -> Any:
         """Deposits per calendar year."""
-        if not PLOTLY_AVAILABLE or yearly_df.empty or "Deposits €" not in yearly_df.columns:
+        currency = "$" if "Deposits $" in yearly_df else "€"
+        column = f"Deposits {currency}"
+        if not PLOTLY_AVAILABLE or yearly_df.empty or column not in yearly_df.columns:
             return None
 
         years = yearly_df["Year"].astype(str).tolist()
         fig = go.Figure(
             go.Bar(
                 x=years,
-                y=yearly_df["Deposits €"],
+                y=yearly_df[column],
                 marker_color=PALETTE["deposit"],
-                text=[f"€{value:,.0f}" for value in yearly_df["Deposits €"]],
-                hovertemplate="%{x}<br>€%{y:,.0f}<extra></extra>",
+                text=[f"{currency}{value:,.0f}" for value in yearly_df[column]],
+                hovertemplate="%{x}<br>" + currency + "%{y:,.0f}<extra></extra>",
                 **outside_bar_text(),
             )
         )
         fig.update_layout(
             title="Deposits per Calendar Year",
-            yaxis_title="Amount Deposited (€)",
+            yaxis_title=f"Amount Deposited ({currency})",
             height=340,
             margin={"t": 60, "b": 40},
         )

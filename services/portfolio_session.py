@@ -143,11 +143,27 @@ def _prune_stale_session_symbols() -> None:
     db_symbols = open_portfolio_symbols(
         db_path=resolve_current_portfolio_db(),
     )
+    if not st.session_state.get("portfolio_research_mode"):
+        nav_tickers = st.session_state.get("portfolio_nav_tickers")
+        if nav_tickers:
+            st.session_state["portfolio_nav_tickers"] = [
+                symbol for symbol in nav_tickers if symbol in db_symbols
+            ]
+        for key in (
+            "portfolio_selected_symbol",
+            "portfolio_holding_nav_symbol",
+            "portfolio_holdings_drill_ticker",
+        ):
+            if st.session_state.get(key) not in db_symbols:
+                st.session_state.pop(key, None)
+
     filtered = filter_open_portfolio_rows(rows, allowed_symbols=db_symbols)
     if len(filtered) == len(rows):
         return
 
     st.session_state["portfolio_details_rows"] = filtered
+    for key in ("_month_paid_cache", "_month_paid_cache_day", "_month_paid_cache_fp"):
+        st.session_state.pop(key, None)
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
 
     preload = PortfolioAnalysisPreload.from_caches(
@@ -244,21 +260,13 @@ def refresh_session_if_portfolio_db_changed(*, force: bool = False) -> bool:
             return False
 
     if st.session_state.get(_PORTFOLIO_DB_REFRESHING_KEY):
-        st.session_state[_PORTFOLIO_DB_FINGERPRINT_KEY] = current
         return False
 
     if _portfolio_refresh_job_running():
-        st.session_state[_PORTFOLIO_DB_FINGERPRINT_KEY] = current
         return False
 
     st.session_state[_PORTFOLIO_DB_REFRESHING_KEY] = True
     try:
-        from services.background_task_prefs import auto_background_tasks_enabled
-
-        if not auto_background_tasks_enabled():
-            st.session_state[_PORTFOLIO_DB_FINGERPRINT_KEY] = current
-            return False
-
         logger.info(
             "Portfolio DB changed (fingerprint %s -> %s); scheduling background reload",
             (previous or "")[:12],
@@ -267,7 +275,6 @@ def refresh_session_if_portfolio_db_changed(*, force: bool = False) -> bool:
         from services.deferred_startup import schedule_portfolio_refresh
 
         schedule_portfolio_refresh(live_prices=False)
-        st.session_state[_PORTFOLIO_DB_FINGERPRINT_KEY] = current
     finally:
         st.session_state.pop(_PORTFOLIO_DB_REFRESHING_KEY, None)
 
@@ -284,5 +291,9 @@ def sync_portfolio_session_with_db() -> None:
     if is_demo_session():
         return
 
+    from services.deferred_startup import JOB_IBKR_IMPORT, _job_running
+
+    if _job_running(JOB_IBKR_IMPORT):
+        return
     _clear_stale_session_when_empty()
     refresh_session_if_portfolio_db_changed()

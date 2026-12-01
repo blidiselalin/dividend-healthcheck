@@ -13,6 +13,7 @@ from typing import Any
 import yfinance as yf
 
 from config import DATA_SOURCES, MAX_DIVIDEND_YIELD_PCT, MAX_PAYOUT_RATIO_PCT
+from data_ingestion.sp500_universe import yahoo_ticker
 from models.stock import DividendHistory, StockData
 from utils.yfinance_compat import YFinanceError
 
@@ -305,7 +306,7 @@ class StockService:
         yf_logger.setLevel(logging.CRITICAL)
 
         try:
-            stock = yf.Ticker(symbol)
+            stock = yf.Ticker(yahoo_ticker(symbol))
 
             # Some tickers have yfinance API issues with certain periods
             # Use fast_info as fallback if info fails

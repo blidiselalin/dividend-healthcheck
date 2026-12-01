@@ -13,14 +13,14 @@ from dataclasses import replace
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from data_ingestion.purchase_journal_store import merge_broker_fills
 from services.ibkr_activity_parser import (
     IBKRActivityStatement,
+    IBKRTrade,
     ImportIssue,
     ImportIssueLevel,
     build_monthly_deposits,
-    expected_deposit_inflow_total,
     parse_statement_period,
-    sum_deposit_inflows_base,
 )
 from utils.import_money import round_money, round_rate, round_shares
 
@@ -52,9 +52,13 @@ def normalize_statement(statement: IBKRActivityStatement) -> IBKRActivityStateme
     statement.trades = [
         replace(
             trade,
+            execution_key=trade_execution_key(trade),
             quantity=round_shares(trade.quantity),
             price_usd=round_money(trade.price_usd),
             commission_usd=round_money(trade.commission_usd),
+            realized_pnl_usd=(
+                round_money(trade.realized_pnl_usd) if trade.realized_pnl_usd is not None else None
+            ),
         )
         for trade in statement.trades
     ]
@@ -129,27 +133,51 @@ def validate_import_input(
     return issues
 
 
+def trade_execution_key(trade: IBKRTrade) -> str:
+    """Identify trades using reported precision, before normalizing journal amounts."""
+    if trade.execution_key:
+        return trade.execution_key
+    fields = (
+        trade.symbol,
+        trade.trade_date.isoformat(),
+        trade.execution_time,
+        trade.side,
+        trade.price_usd,
+        trade.quantity,
+        trade.commission_usd,
+    )
+    signature = hashlib.sha256(repr(fields).encode()).hexdigest()
+    if trade.execution_id:
+        return f"{signature}:{hashlib.sha256(trade.execution_id.encode()).hexdigest()}"
+    return signature
+
+
+def _unique_statement_trades(statement: IBKRActivityStatement) -> list[IBKRTrade]:
+    def keep_gain(saved: IBKRTrade, incoming: IBKRTrade) -> IBKRTrade:
+        if incoming.realized_pnl_usd is None:
+            return saved
+        return replace(saved, realized_pnl_usd=incoming.realized_pnl_usd)
+
+    by_key: dict[str, IBKRTrade] = {}
+    for trade in statement.trades:
+        key = trade_execution_key(trade)
+        by_key[key] = keep_gain(by_key[key], trade) if key in by_key else trade
+    merged = merge_broker_fills({}, by_key, combine=keep_gain)
+    return [replace(trade, execution_key=key) for key, trade in merged.items()]
+
+
 def detect_in_statement_duplicates(statement: IBKRActivityStatement) -> list[ImportIssue]:
     """Flag duplicate event fingerprints inside one CSV export."""
     issues: list[ImportIssue] = []
 
-    trade_keys: dict[tuple[object, ...], int] = {}
-    for trade in statement.trades:
-        key = (
-            trade.symbol,
-            trade.trade_date,
-            trade.side,
-            round_shares(trade.quantity),
-            round_money(trade.price_usd),
-            round_money(trade.commission_usd),
-        )
-        trade_keys[key] = trade_keys.get(key, 0) + 1
-    dup_trades = sum(count - 1 for count in trade_keys.values() if count > 1)
+    dup_trades = statement.duplicate_trade_rows or (
+        len(statement.trades) - len(_unique_statement_trades(statement))
+    )
     if dup_trades:
         issues.append(
             ImportIssue(
                 ImportIssueLevel.WARNING,
-                f"Found {dup_trades} duplicate trade row(s) in this file — only one will import.",
+                f"Skipped {dup_trades} duplicate trade row(s) in this file.",
                 section="Trades",
             )
         )
@@ -233,6 +261,7 @@ def validate_stored_deposits_against_statement(
     statement: IBKRActivityStatement,
     *,
     merge_mode: bool = False,
+    conflict_periods: set[str] | None = None,
 ) -> list[ImportIssue]:
     """Compare persisted monthly rows with freshly parsed IBKR deposit totals."""
     issues: list[ImportIssue] = []
@@ -242,6 +271,8 @@ def validate_stored_deposits_against_statement(
         if item.deposit_eur <= 0.01 and item.deposit_usd <= 0.01:
             continue
         period_key = f"{item.year:04d}-{item.month:02d}"
+        if conflict_periods and period_key in conflict_periods:
+            continue
         stored = stored_by_key.get(period_key)
         if stored is None:
             issues.append(
@@ -287,50 +318,88 @@ def validate_stored_deposits_against_statement(
     return issues
 
 
-def validate_stored_deposit_currency_pairs(deposits: list) -> list[ImportIssue]:
-    """Ensure stored EUR and USD totals represent the same value month-by-month."""
-    issues: list[ImportIssue] = []
-    fx_samples: list[float] = []
-    for item in deposits:
-        if item.deposit_eur > 0.01 and item.deposit_usd > 0.01:
-            fx_samples.append(item.deposit_eur / item.deposit_usd)
-    if not fx_samples:
-        return issues
+def validate_stored_deposit_currency_pairs(
+    deposits: list,
+    *,
+    market_series: list[tuple[date, float]] | None = None,
+) -> list[ImportIssue]:
+    """Check paired deposits against the relevant month's FX, never a multi-year median."""
+    from services.fx_rate_service import load_eur_usd_market_series
+    from services.portfolio_monthly_valuation import valuation_as_of
 
-    ref_fx = sorted(fx_samples)[len(fx_samples) // 2]
-    tolerance = max(0.02, ref_fx * 0.01)
+    rates = market_series if market_series is not None else load_eur_usd_market_series()
+    rates = sorted((day, rate) for day, rate in rates if rate > 0)
+    issues: list[ImportIssue] = []
+    unchecked = 0
+    missing_usd: list[str] = []
+    missing_usd_without_rate: list[str] = []
     for item in deposits:
+        as_of = valuation_as_of(item.period)
+        eligible = [(day, rate) for day, rate in rates if day <= as_of]
+        has_recent_rate = bool(eligible and (as_of - eligible[-1][0]).days <= 10)
+        if item.deposit_eur > 0.01 and item.deposit_usd <= 0.01:
+            (missing_usd if has_recent_rate else missing_usd_without_rate).append(item.label)
+            continue
         if item.deposit_eur <= 0.01 or item.deposit_usd <= 0.01:
             continue
+        if not has_recent_rate:
+            unchecked += 1
+            continue
+        rate_day, reference = eligible[-1]
         implied = item.deposit_eur / item.deposit_usd
-        if abs(implied - ref_fx) > tolerance:
+        # Statements can use period-end FX for historical deposits; ordinary FX
+        # movement is not evidence of a corrupt pair. Flag only large differences.
+        if abs(implied - reference) / reference > 0.20:
             issues.append(
                 ImportIssue(
                     ImportIssueLevel.WARNING,
                     (
-                        f"{item.label}: deposit €{item.deposit_eur:,.2f} and "
-                        f"${item.deposit_usd:,.2f} are not FX-consistent "
-                        f"(implied {implied:.4f}, portfolio median {ref_fx:.4f})."
+                        f"{item.label}: deposit EUR and USD amounts imply an exchange rate "
+                        f"of {implied:.4f} EUR per USD, over 20% away from the "
+                        f"{rate_day.isoformat()} reference rate {reference:.4f}. "
+                        "Review the original statement and any prior merges."
                     ),
                     section="Deposits & Withdrawals",
                 )
             )
-
-    total_eur = round(sum(item.deposit_eur for item in deposits), 2)
-    total_usd = round(sum(item.deposit_usd for item in deposits), 2)
-    if total_usd > 0.01:
-        implied_total_fx = total_eur / total_usd
-        if abs(implied_total_fx - ref_fx) > tolerance:
-            issues.append(
-                ImportIssue(
-                    ImportIssueLevel.WARNING,
-                    (
-                        f"Portfolio deposit totals (€{total_eur:,.2f}, ${total_usd:,.2f}) "
-                        f"do not represent the same value at FX {ref_fx:.4f}."
-                    ),
-                    section="Deposits & Withdrawals",
-                )
+    if missing_usd:
+        labels = ", ".join(missing_usd[:6])
+        more = f" and {len(missing_usd) - 6} more" if len(missing_usd) > 6 else ""
+        issues.append(
+            ImportIssue(
+                ImportIssueLevel.INFO,
+                f"{len(missing_usd)} month(s) have EUR deposits without a stored USD amount "
+                f"({labels}{more}); USD values require a dated FX rate. "
+                "Review original statements if needed.",
+                section="Deposits & Withdrawals",
             )
+        )
+    if missing_usd_without_rate:
+        labels = ", ".join(missing_usd_without_rate[:6])
+        more = (
+            f" and {len(missing_usd_without_rate) - 6} more"
+            if len(missing_usd_without_rate) > 6
+            else ""
+        )
+        issues.append(
+            ImportIssue(
+                ImportIssueLevel.WARNING,
+                f"{len(missing_usd_without_rate)} month(s) have EUR deposits but neither a "
+                f"stored USD amount nor a recent dated FX rate ({labels}{more}). "
+                "USD totals cannot be verified; review the original statements "
+                "or restore FX history.",
+                section="Deposits & Withdrawals",
+            )
+        )
+    if unchecked:
+        issues.append(
+            ImportIssue(
+                ImportIssueLevel.INFO,
+                f"Could not check {unchecked} deposit month(s) against a recent "
+                "historical EUR/USD rate.",
+                section="Deposits & Withdrawals",
+            )
+        )
     return issues
 
 
@@ -351,6 +420,7 @@ def run_post_import_checks(
     statement: IBKRActivityStatement,
     *,
     import_mode: Any = None,
+    conflict_periods: set[str] | None = None,
 ) -> list[ImportIssue]:
     """Reconcile imported data against holdings and monthly evolution."""
     issues: list[ImportIssue] = []
@@ -431,28 +501,12 @@ def run_post_import_checks(
                     )
                 )
 
-    parsed_inflows = round_money(sum_deposit_inflows_base(statement))
-    expected_total = expected_deposit_inflow_total(statement)
-    if parsed_inflows > 0 and expected_total is not None:
-        expected_inflows = round_money(expected_total)
-        tolerance = max(0.05, expected_inflows * 0.001)
-        if expected_inflows > 0 and abs(parsed_inflows - expected_inflows) > tolerance:
-            issues.append(
-                ImportIssue(
-                    ImportIssueLevel.WARNING,
-                    (
-                        f"Parsed deposit inflows ({parsed_inflows:,.2f}) differ from "
-                        f"statement total ({expected_inflows:,.2f}) in account base currency."
-                    ),
-                    section="Deposits & Withdrawals",
-                )
-            )
-
     issues.extend(
         validate_stored_deposits_against_statement(
             deposits,
             statement,
             merge_mode=merge_mode,
+            conflict_periods=conflict_periods,
         )
     )
     issues.extend(validate_stored_deposit_currency_pairs(deposits))
@@ -470,6 +524,9 @@ def prepare_statement(content: str | bytes) -> tuple[IBKRActivityStatement, list
 
     fingerprint = content_fingerprint(content)
     statement = normalize_statement(parse_activity_statement_csv(content))
+    unique_trades = _unique_statement_trades(statement)
+    statement.duplicate_trade_rows = len(statement.trades) - len(unique_trades)
+    statement.trades = unique_trades
     issues = validate_statement(statement)
     issues.extend(validate_import_input(content, statement))
     issues.extend(detect_in_statement_duplicates(statement))

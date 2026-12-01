@@ -26,6 +26,14 @@ DEFAULT_USER_AGENT = (
 )
 
 
+def wait_for_request_slot(last_request_time: float, request_delay: float) -> float:
+    """Wait for the next request slot and return its timestamp."""
+    elapsed = time.time() - last_request_time
+    if elapsed < request_delay:
+        time.sleep(request_delay - elapsed)
+    return time.time()
+
+
 class BaseFetcher:
     """
     Base class for data fetchers with rate limiting and HTTP session.
@@ -64,10 +72,7 @@ class BaseFetcher:
 
     def _rate_limit(self) -> None:
         """Enforce rate limiting between requests."""
-        elapsed = time.time() - self._last_request_time
-        if elapsed < self.request_delay:
-            time.sleep(self.request_delay - elapsed)
-        self._last_request_time = time.time()
+        self._last_request_time = wait_for_request_slot(self._last_request_time, self.request_delay)
 
     def _log_progress(self, current: int, total: int, message: str) -> None:
         """Log progress for long operations."""

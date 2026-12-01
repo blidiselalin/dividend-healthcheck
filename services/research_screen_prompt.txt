@@ -13,6 +13,6 @@ next_period_upside_score: 0-10
 financial_strength_score: 0-10
 sector_diversification_score: 0 (no portfolio allocation supplied)
 
-Use the allowed labels in the response schema. portfolio_phase is the company's potential role; decision_label reflects quality and today's supplied valuation. Strong/Good candidates require evidence of both quality and reasonable price. Use Watchlist only for important uncertainty, Opportunistic buy only for a supported temporary dip, or Avoid for now for supported material weaknesses. DRIP suitability reflects sustainable compounding, never yield alone.
+The supplied snapshot has no verified fair-value range, comparable valuation history, forward catalysts or portfolio allocation. Set valuation_view to Insufficient evidence, valuation_score, business_growth_outlook_score, next_period_upside_score and sector_diversification_score to 0. Use Watchlist only or Avoid for now; do not imply a supported buy price. Explain these evidence gaps in key_risks. DRIP suitability reflects sustainable compounding, never yield alone.
 
 Return JSON {"rows":[assessment]} with the supplied ticker and only the requested assessment fields. Every field is a string. Keep each view under 20 words, decision_reason and key_risks under 35 words each. Return no commentary outside JSON. Python owns financial fields, sources, confidence, score sums, final ranks and the unchanged 55-column CSV. Do not reproduce them. Never compare against unseen tickers or invent diversification benefits.

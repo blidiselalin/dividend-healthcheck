@@ -60,6 +60,7 @@ def test_load_legacy_vectordb_documents_empty_fallback_falls_back_to_chroma(tmp_
     collection.add(
         ids=[doc.document_id],
         documents=[doc.name or doc.symbol],
+        embeddings=[[0.0, 0.0, 1.0]],
         metadatas=[doc.to_metadata()],
     )
 

@@ -114,6 +114,7 @@ def top_dividend_coverage_stats(*, force: bool = False) -> dict[str, Any]:
 def ensure_sp500_in_vectordb(  # noqa: C901
     *,
     limit: int | None = None,
+    symbols: list[str] | None = None,
     request_delay: float = 0.35,
     progress_callback: Any | None = None,
 ) -> dict[str, Any]:
@@ -122,6 +123,7 @@ def ensure_sp500_in_vectordb(  # noqa: C901
 
     Args:
         limit: Max new symbols to fetch this run (None = all missing).
+        symbols: Optional constituent snapshot for this run.
     """
     stats = {"created": 0, "skipped": 0, "errors": 0, "already_present": 0}
     store = _store()
@@ -129,7 +131,11 @@ def ensure_sp500_in_vectordb(  # noqa: C901
         stats["errors"] = 1
         return stats
 
-    universe = get_sp500_symbols()
+    universe = (
+        sorted({yahoo_ticker(symbol) for symbol in symbols})
+        if symbols is not None
+        else get_sp500_symbols()
+    )
     existing = {doc.symbol.upper() for doc in store.get_all_documents()}
     missing = [
         symbol

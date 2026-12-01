@@ -13,7 +13,23 @@ docs/
 !DEPLOY*.md
 data/downloads/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .DS_Store
 .env
 .env.*
 .streamlit/secrets.toml
+.streamlit/secrets*.toml
+deploy.env
+.test-venv/
+# Only public, packaged sample/universe data belongs in an image.
+data/*
+!data/demo/
+!data/demo/**
+!data/sp500_symbols.json
+!data/top_dividend_symbols.json
+*.db
+*.sqlite*
+*.pkl
+*.pem
+*.key

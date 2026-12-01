@@ -9,8 +9,9 @@ import io
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, time
 from enum import Enum
+from math import isfinite
 
 _SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,9}$")
 _DIVIDEND_SYMBOL_RE = re.compile(r"^([A-Z][A-Z0-9.\-]{0,9})\s*\(")
@@ -20,6 +21,7 @@ _DIVIDEND_PER_SHARE_RE = re.compile(
     re.IGNORECASE,
 )
 _CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_EXECUTION_TIME_RE = re.compile(r"(?<!\d)(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?")
 _SKIP_SECTION_PREFIXES = ("Total P/L",)
 _OPTIONAL_SECTIONS = frozenset(
     {
@@ -81,6 +83,10 @@ class IBKRTrade:
     side: str
     currency: str = "USD"
     raw_row: tuple[str, ...] = field(default_factory=tuple)
+    execution_time: str = ""
+    execution_id: str = ""
+    execution_key: str = ""
+    realized_pnl_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -169,6 +175,7 @@ class IBKRActivityStatement:
     issues: list[ImportIssue] = field(default_factory=list)
     forex_trades_skipped: int = 0
     internal_transfers_skipped: int = 0
+    duplicate_trade_rows: int = 0
     optional_sections_seen: set[str] = field(default_factory=set)
     _source_row_counter: int = 0
 
@@ -451,22 +458,12 @@ def _has_external_usd_deposits(statement: IBKRActivityStatement) -> bool:
 
 def expected_deposit_inflow_total(statement: IBKRActivityStatement) -> float | None:
     """Statement total to reconcile against — grand total when USD EFT rows are present."""
-    return _expected_deposit_inflow_total(statement)
-
-
-def _expected_deposit_inflow_total(statement: IBKRActivityStatement) -> float | None:
-    """Statement total to reconcile against — grand total when USD EFT rows are present."""
     if _has_external_usd_deposits(statement) and statement.deposits_inflow_total_all_base:
         return statement.deposits_inflow_total_all_base
     return statement.deposits_inflow_total_base
 
 
 def sum_deposit_inflows_base(statement: IBKRActivityStatement) -> float:
-    """Sum positive deposit inflows converted to the account base currency."""
-    return _sum_deposit_inflows_base(statement)
-
-
-def _sum_deposit_inflows_base(statement: IBKRActivityStatement) -> float:
     """Sum positive deposit inflows converted to the account base currency."""
     base = (statement.meta.base_currency or "USD").strip().upper()
     eur_per_usd = _statement_eur_per_usd(statement)
@@ -557,50 +554,40 @@ def validate_deposit_import(
                     )
                 )
 
-    expected = _expected_deposit_inflow_total(statement)
+    expected = expected_deposit_inflow_total(statement)
     if expected is not None and expected > 0:
-        parsed_total = _sum_deposit_inflows_base(statement)
+        parsed_total = sum_deposit_inflows_base(statement)
         tolerance = max(0.05, expected * 0.001)
-        if abs(parsed_total - expected) > tolerance:
+        difference = abs(parsed_total - expected)
+        if difference > tolerance:
             issues.append(
                 ImportIssue(
                     ImportIssueLevel.WARNING,
                     (
                         f"Parsed deposit inflows ({parsed_total:,.2f} {base}) do not match "
-                        f"statement total ({expected:,.2f} {base}) — review Deposits & Withdrawals."
+                        f"the statement total ({expected:,.2f} {base}). "
+                        f"Review the {difference:,.2f} {base} difference in Deposits & Withdrawals."
                     ),
                     section="Deposits & Withdrawals",
                 )
             )
 
-        monthly_total = round(sum(item.deposit_eur for item in rows if item.deposit_eur > 0), 2)
-        if base == "EUR" and abs(monthly_total - expected) > tolerance:
+        monthly_total = None
+        if base == "EUR":
+            monthly_total = round(sum(item.deposit_eur for item in rows if item.deposit_eur > 0), 2)
+        elif base == "USD" and eur_per_usd:
+            monthly_total = round(sum(item.deposit_usd for item in rows if item.deposit_usd > 0), 2)
+        if monthly_total is not None and abs(monthly_total - parsed_total) > tolerance:
             issues.append(
                 ImportIssue(
                     ImportIssueLevel.WARNING,
                     (
-                        f"Monthly deposit € totals ({monthly_total:,.2f}) do not match "
-                        f"statement total ({expected:,.2f} EUR)."
+                        f"Monthly deposits total {monthly_total:,.2f} {base} and differ from "
+                        f"the parsed inflows of {parsed_total:,.2f} {base}."
                     ),
                     section="Deposits & Withdrawals",
                 )
             )
-        if base == "USD" and eur_per_usd:
-            monthly_usd = round(
-                sum(item.deposit_usd for item in rows if item.deposit_usd > 0),
-                2,
-            )
-            if abs(monthly_usd - expected) > tolerance:
-                issues.append(
-                    ImportIssue(
-                        ImportIssueLevel.WARNING,
-                        (
-                            f"Monthly deposit $ totals ({monthly_usd:,.2f}) do not match "
-                            f"statement total ({expected:,.2f} USD)."
-                        ),
-                        section="Deposits & Withdrawals",
-                    )
-                )
 
     return issues
 
@@ -613,6 +600,10 @@ def _statement_eur_per_usd(statement: IBKRActivityStatement) -> float | None:
         eur_rate = statement.fx_rates.get("EUR")
         if eur_rate and eur_rate > 0:
             return eur_rate
+    if base == "EUR":
+        usd_rate = statement.fx_rates.get("USD")
+        if usd_rate and usd_rate > 0:
+            return usd_rate
     return None
 
 
@@ -882,6 +873,14 @@ def _parse_trade_order_row(
         )
         return
     side = "buy" if quantity > 0 else "sell"
+    realized_pnl = _parse_float(_cell(row, header_map, "Realized P/L", "Realized P&L"))
+    if realized_pnl is not None and not isfinite(realized_pnl):
+        realized_pnl = None
+    report_time = _cell(row, header_map, "Trade Time") or date_text
+    time_match = _EXECUTION_TIME_RE.search(report_time)
+    execution_id = _cell(
+        row, header_map, "IB Execution ID", "IBExecID", "Execution ID", "Trade ID", "TradeID"
+    )
     statement.trades.append(
         IBKRTrade(
             symbol=symbol,
@@ -892,6 +891,9 @@ def _parse_trade_order_row(
             side=side,
             currency="USD",
             raw_row=_raw_row_tuple(row),
+            execution_time=time.fromisoformat(time_match[0]).isoformat() if time_match else "",
+            execution_id=execution_id if execution_id not in {None, "-", "--", "N/A", "0"} else "",
+            realized_pnl_usd=realized_pnl if side == "sell" else None,
         )
     )
 
@@ -975,6 +977,7 @@ def build_canonical_dividends(
     statement: IBKRActivityStatement,
     *,
     eur_per_usd: float | None = None,
+    rejected_details: list[dict[str, str]] | None = None,
 ) -> tuple[list[CanonicalIBKRDividend], int]:
     """
     Normalize IBKR dividend and withholding rows into canonical posted payments.
@@ -994,9 +997,13 @@ def build_canonical_dividends(
     )
 
     withholding_by_key: dict[tuple[str, date], float] = defaultdict(float)
+    unavailable_withholding: set[tuple[str, date]] = set()
     for row in statement.withholdings:
         symbol = normalize_symbol(row.symbol) or row.symbol.strip().upper()
         amount = float(row.amount_usd)
+        if row.currency == "EUR" and not (eur_per_usd and eur_per_usd > 0):
+            unavailable_withholding.add((symbol, row.pay_date))
+            continue
         if row.currency == "EUR" and eur_per_usd and eur_per_usd > 0:
             amount = round(amount / eur_per_usd, 2)
         withholding_by_key[(symbol, row.pay_date)] += amount
@@ -1005,15 +1012,45 @@ def build_canonical_dividends(
     canonical: list[CanonicalIBKRDividend] = []
     rejected = 0
 
+    exclusion_reasons = {
+        "reversal": (
+            "Reversal excluded from paid dividend receipts; "
+            "compare the correction with your broker statement."
+        ),
+        "withholding": (
+            "Withholding entry excluded as a dividend; "
+            "check the statement's withholding tax section."
+        ),
+        "accrual": "Accrual excluded because it is not a posted dividend payment.",
+        "forecast": "Forecast excluded because it is not a posted dividend payment.",
+    }
     for dividend in statement.dividends:
-        if dividend.kind in {"reversal", "withholding", "accrual", "forecast"}:
+        reason = exclusion_reasons.get(dividend.kind)
+        if reason is None and dividend.gross_usd <= 0:
+            reason = "Non-positive dividend amount excluded; check for a correction or reversal."
+        symbol = normalize_symbol(dividend.symbol) or dividend.symbol.strip().upper()
+        if (
+            reason is None
+            and not (eur_per_usd and eur_per_usd > 0)
+            and (
+                dividend.currency == "EUR" or (symbol, dividend.pay_date) in unavailable_withholding
+            )
+        ):
+            reason = (
+                "EUR dividend or withholding requires an EUR/USD exchange rate; import was skipped."
+            )
+        if reason:
             rejected += 1
-            continue
-        if dividend.gross_usd <= 0:
-            rejected += 1
+            if rejected_details is not None:
+                rejected_details.append(
+                    {
+                        "symbol": dividend.symbol,
+                        "date": dividend.pay_date.isoformat(),
+                        "reason": reason,
+                    }
+                )
             continue
 
-        symbol = normalize_symbol(dividend.symbol) or dividend.symbol.strip().upper()
         gross_usd = float(dividend.gross_usd)
         per_share_usd = float(dividend.per_share_usd)
         if dividend.currency == "EUR" and eur_per_usd and eur_per_usd > 0:
@@ -1161,23 +1198,43 @@ def parse_activity_statement_csv(content: str | bytes) -> IBKRActivityStatement:
                     when_generated=statement.meta.when_generated,
                     broker_entity=value,
                 )
-        elif section == "Open Positions" and len(row) >= 10 and row[1] == "Data":
-            if row[2] != "Summary" or row[3] != "Stocks":
+        elif section == "Open Positions" and row[1:4] == ["Data", "Summary", "Stocks"]:
+            currency = row[4].strip() if len(row) > 4 else ""
+            if currency and currency != "USD":
                 continue
-            currency = row[4].strip()
-            if currency != "USD":
-                continue
-            symbol = _normalize_symbol(row[5])
-            shares = _parse_float(row[6])
-            cost_price = _parse_float(row[8])
-            cost_basis = _parse_float(row[9])
-            if symbol is None or shares is None or shares <= 0:
-                continue
-            if cost_price is None or cost_basis is None:
+            symbol = _normalize_symbol(row[5]) if len(row) > 5 else None
+            shares = _parse_float(row[6]) if len(row) > 6 else None
+            if (
+                not currency
+                or symbol is None
+                or shares is None
+                or not isfinite(shares)
+                or shares < 0
+            ):
                 statement.issues.append(
                     ImportIssue(
                         ImportIssueLevel.WARNING,
-                        f"Open position {symbol} missing cost fields",
+                        f"Invalid or unsupported position row for {symbol or 'unknown symbol'}.",
+                        section="Open Positions",
+                    )
+                )
+                continue
+            if shares == 0:
+                continue
+            cost_price = _parse_float(row[8]) if len(row) > 8 else None
+            cost_basis = _parse_float(row[9]) if len(row) > 9 else None
+            if (
+                cost_price is None
+                or not isfinite(cost_price)
+                or cost_price < 0
+                or cost_basis is None
+                or not isfinite(cost_basis)
+                or cost_basis < 0
+            ):
+                statement.issues.append(
+                    ImportIssue(
+                        ImportIssueLevel.WARNING,
+                        f"Open position {symbol} has missing or invalid cost fields",
                         section="Open Positions",
                     )
                 )
@@ -1311,8 +1368,9 @@ def validate_statement(statement: IBKRActivityStatement) -> list[ImportIssue]:
             issues.append(
                 ImportIssue(
                     ImportIssueLevel.WARNING,
-                    "No open stock positions found — trades, dividends, and deposits will "
-                    "still import.",
+                    "No open stock positions could be parsed. Merge keeps existing holdings "
+                    "and imports trades, dividends, and deposits. Include Open Positions "
+                    "in the statement to update holdings.",
                 )
             )
         else:

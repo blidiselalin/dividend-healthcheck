@@ -4,18 +4,67 @@ Purchase journal storage (PostgreSQL per user, or SQLite file in local dev).
 
 from __future__ import annotations
 
+import json
 import logging
 import sqlite3
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from config import DATA_DIR
+from data_ingestion.portfolio_store import open_portfolio_symbols as portfolio_symbols
 from db.connection import open_portfolio_db, use_cloud_sql
 from db.parsing import parse_date
+from utils.import_money import round_money, round_shares
 
 logger = logging.getLogger(__name__)
+
+
+_Fill = TypeVar("_Fill")
+BrokerFill = tuple[float, float, float | None]
+
+
+def merge_broker_fills(
+    existing: dict[str, _Fill],
+    incoming: dict[str, _Fill],
+    *,
+    combine: Callable[[_Fill, _Fill], _Fill],
+) -> dict[str, _Fill]:
+    """Merge executions, enriching a match only when its identity is unambiguous."""
+    merged = existing.copy()
+    by_signature: dict[str, set[str]] = {}
+    by_execution_id = {}
+    for key in merged:
+        signature, _, execution_id = key.partition(":")
+        by_signature.setdefault(signature, set()).add(key)
+        if execution_id:
+            by_execution_id[execution_id] = key
+
+    for key, fill in incoming.items():
+        signature, _, execution_id = key.partition(":")
+        matches = by_signature.setdefault(signature, set())
+        matched_key = key if key in merged else by_execution_id.get(execution_id)
+        if not execution_id and matches and matched_key is None:
+            if len(matches) > 1:
+                continue
+            matched_key = next(iter(matches))
+        if matched_key is not None:
+            merged[matched_key] = combine(merged[matched_key], fill)
+            continue
+        if execution_id:
+            by_execution_id[execution_id] = key
+            if signature in merged:
+                fill = combine(merged.pop(signature), fill)
+                matches.remove(signature)
+        matches.add(key)
+        merged[key] = fill
+    return merged
+
+
+def _keep_reported_gain(saved: BrokerFill, incoming: BrokerFill) -> BrokerFill:
+    return (saved[0], saved[1], incoming[2]) if incoming[2] is not None else saved
 
 
 def _default_db_path() -> Path:
@@ -31,14 +80,6 @@ def _default_seed() -> bool:
     return False
 
 
-def portfolio_symbols(db_path: Path | None = None) -> set[str]:
-    """Tickers with an open position (positive share count) in holdings."""
-    from data_ingestion.portfolio_store import PortfolioStore
-
-    store = PortfolioStore(db_path=db_path, seed=False) if db_path else PortfolioStore(seed=False)
-    return {holding.symbol for holding in store.list_holdings() if holding.shares > 0}
-
-
 @dataclass(frozen=True)
 class PurchaseRecord:
     symbol: str
@@ -49,6 +90,8 @@ class PurchaseRecord:
     commission_usd: float = 0.0
     side: str = "buy"
     source: str = "manual"
+    reported_pnl_usd: float | None = None
+    pnl_fully_reported: bool = False
 
     @property
     def label(self) -> str:
@@ -96,6 +139,7 @@ class PurchaseJournalStore:
                   commission_usd REAL NOT NULL DEFAULT 0,
                   side TEXT NOT NULL DEFAULT 'buy',
                   source TEXT NOT NULL DEFAULT 'manual',
+                  broker_fills_json TEXT,
                   UNIQUE(symbol, purchase_date, price_usd, side)
                 )
                 """
@@ -116,6 +160,8 @@ class PurchaseJournalStore:
                 connection.execute(
                     "ALTER TABLE purchase_journal ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'"
                 )
+            if "broker_fills_json" not in columns:
+                connection.execute("ALTER TABLE purchase_journal ADD COLUMN broker_fills_json TEXT")
 
     def _seed_if_empty(self) -> None:
         with self._connect() as connection:
@@ -158,30 +204,36 @@ class PurchaseJournalStore:
                     (symbol, purchase_date, price_usd),
                 )
 
-    def list_purchases(self, *, portfolio_only: bool = True) -> list[PurchaseRecord]:
+    def list_purchases(
+        self, *, portfolio_only: bool = True, broker_only: bool = False
+    ) -> list[PurchaseRecord]:
         allowed = portfolio_symbols(self.db_path) if portfolio_only else None
+        broker_columns = ", broker_fills_json" if broker_only else ""
+        broker_filter = "AND source IN ('ibkr', 'ibkr-open')" if broker_only else ""
         with self._connect() as connection:
             if connection.is_postgres:
                 rows = connection.execute(
-                    """
+                    f"""
                     SELECT id, symbol, purchase_date, price_usd, shares, commission_usd,
-                           side, source
+                           side, source{broker_columns}
                     FROM purchase_journal
                     WHERE user_id = ?
                       AND purchase_date IS NOT NULL
                       AND TRIM(CAST(purchase_date AS TEXT)) <> ''
+                      {broker_filter}
                     ORDER BY purchase_date, symbol, price_usd
                     """,
                     (connection.user_id,),
                 ).fetchall()
             else:
                 rows = connection.execute(
-                    """
+                    f"""
                     SELECT id, symbol, purchase_date, price_usd, shares, commission_usd,
-                           side, source
+                           side, source{broker_columns}
                     FROM purchase_journal
                     WHERE purchase_date IS NOT NULL
                       AND TRIM(purchase_date) <> ''
+                      {broker_filter}
                     ORDER BY purchase_date, symbol, price_usd
                     """
                 ).fetchall()
@@ -205,6 +257,19 @@ class PurchaseJournalStore:
                     row.get("price_usd"),
                 )
                 continue
+            side = str(row["side"] or "buy")
+            reported_pnl = None
+            fully_reported = False
+            if broker_only and side == "sell" and row["broker_fills_json"]:
+                fills = json.loads(row["broker_fills_json"])
+                reported = [
+                    amount[2]
+                    for amount in fills.values()
+                    if len(amount) == 3 and amount[2] is not None
+                ]
+                if reported:
+                    reported_pnl = sum(reported)
+                    fully_reported = len(reported) == len(fills)
             records.append(
                 PurchaseRecord(
                     id=int(row["id"]),
@@ -213,161 +278,103 @@ class PurchaseJournalStore:
                     price_usd=price_usd,
                     shares=float(row["shares"]) if row["shares"] is not None else None,
                     commission_usd=float(row["commission_usd"] or 0.0),
-                    side=str(row["side"] or "buy"),
+                    side=side,
                     source=str(row["source"] or "manual"),
+                    reported_pnl_usd=reported_pnl,
+                    pnl_fully_reported=fully_reported,
                 )
             )
         return records
 
-    def _find_purchase(
+    def sync_broker_fills(
         self,
         symbol: str,
         purchase_date: date,
         price_usd: float,
+        *,
         side: str,
-    ) -> PurchaseRecord | None:
-        symbol = symbol.strip().upper()
-        side_value = side.strip().lower() or "buy"
+        fills: Mapping[str, tuple[float, float] | BrokerFill],
+    ) -> tuple[int, bool]:
+        """Save fills in their journal lot and return added count and a legacy conflict flag."""
+        imported: dict[str, BrokerFill] = {
+            key: (amount[0], amount[1], amount[2] if len(amount) == 3 else None)
+            for key, amount in fills.items()
+        }
         with self._connect() as connection:
-            if connection.is_postgres:
-                row = connection.execute(
-                    """
-                    SELECT id, symbol, purchase_date, price_usd, shares, commission_usd,
-                           side, source
-                    FROM purchase_journal
-                    WHERE user_id = ? AND symbol = ? AND purchase_date = ?
-                      AND price_usd = ? AND side = ?
-                    LIMIT 1
-                    """,
-                    (
-                        connection.user_id,
-                        symbol,
-                        purchase_date.isoformat(),
-                        price_usd,
-                        side_value,
-                    ),
-                ).fetchone()
-            else:
-                row = connection.execute(
-                    """
-                    SELECT id, symbol, purchase_date, price_usd, shares, commission_usd,
-                           side, source
-                    FROM purchase_journal
-                    WHERE symbol = ? AND purchase_date = ? AND price_usd = ? AND side = ?
-                    LIMIT 1
-                    """,
-                    (symbol, purchase_date.isoformat(), price_usd, side_value),
-                ).fetchone()
-        if row is None:
-            return None
-        return PurchaseRecord(
-            id=int(row["id"]),
-            symbol=row["symbol"],
-            purchase_date=parse_date(row["purchase_date"]),
-            price_usd=float(row["price_usd"]),
-            shares=float(row["shares"]) if row["shares"] is not None else None,
-            commission_usd=float(row["commission_usd"] or 0.0),
-            side=str(row["side"] or "buy"),
-            source=str(row["source"] or "manual"),
-        )
-
-    def update_purchase(
-        self,
-        purchase_id: int,
-        *,
-        shares: float | None,
-        commission_usd: float,
-        source: str,
-    ) -> bool:
-        with self._connect() as connection:
-            if connection.is_postgres:
-                cursor = connection.execute(
-                    """
-                    UPDATE purchase_journal
-                    SET shares = ?, commission_usd = ?, source = ?
-                    WHERE user_id = ? AND id = ?
-                    """,
-                    (
-                        shares,
-                        commission_usd,
-                        source.strip().lower() or "manual",
-                        connection.user_id,
-                        purchase_id,
-                    ),
-                )
-            else:
-                cursor = connection.execute(
-                    """
-                    UPDATE purchase_journal
-                    SET shares = ?, commission_usd = ?, source = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        shares,
-                        commission_usd,
-                        source.strip().lower() or "manual",
-                        purchase_id,
-                    ),
-                )
-            return int(getattr(cursor, "rowcount", 0) or 0) > 0
-
-    def sync_purchase(
-        self,
-        symbol: str,
-        purchase_date: date,
-        price_usd: float,
-        *,
-        shares: float | None = None,
-        commission_usd: float = 0.0,
-        side: str = "buy",
-        source: str = "ibkr",
-    ) -> str:
-        """
-        Insert or refresh a journal lot keyed by (symbol, date, price, side).
-
-        Returns ``added``, ``updated``, or ``unchanged``. Manual rows are never
-        overwritten by broker imports.
-        """
-        symbol = symbol.strip().upper()
-        side_value = side.strip().lower() or "buy"
-        source_value = source.strip().lower() or "manual"
-        existing = self._find_purchase(symbol, purchase_date, price_usd, side_value)
-        if existing is None:
-            self.add_purchase(
-                symbol,
-                purchase_date,
-                price_usd,
-                shares=shares,
-                commission_usd=commission_usd,
-                side=side_value,
-                source=source_value,
+            user_column = "user_id, " if connection.is_postgres else ""
+            user_placeholder = "?, " if connection.is_postgres else ""
+            user_filter = "user_id = ? AND " if connection.is_postgres else ""
+            user_value = (connection.user_id,) if connection.is_postgres else ()
+            keys = (*user_value, symbol, purchase_date.isoformat(), price_usd, side)
+            shares = round_shares(sum(amount[0] for amount in imported.values()))
+            commission = round_money(sum(amount[1] for amount in imported.values()))
+            if price_usd <= 0 or shares <= 0:
+                raise ValueError("Broker fill price and shares must be positive")
+            insert = connection.execute(
+                f"""
+                INSERT INTO purchase_journal (
+                    {user_column}symbol, purchase_date, price_usd, side,
+                    shares, commission_usd, source, broker_fills_json
+                ) VALUES ({user_placeholder}?, ?, ?, ?, ?, ?, 'ibkr', ?)
+                ON CONFLICT ({user_column}symbol, purchase_date, price_usd, side) DO NOTHING
+                """,
+                (*keys, shares, commission, json.dumps(imported)),
             )
-            return "added"
+            if insert.rowcount:
+                return len(imported), False
+            lock = "FOR UPDATE" if connection.is_postgres else ""
+            row = connection.execute(
+                f"""
+                SELECT id, shares, commission_usd, source, broker_fills_json
+                FROM purchase_journal
+                WHERE {user_filter}symbol = ? AND purchase_date = ? AND price_usd = ? AND side = ?
+                {lock}
+                """,
+                keys,
+            ).fetchone()
+            if row is None or row["source"] not in {"ibkr", "ibkr-open"}:
+                return 0, True
 
-        if existing.source not in ("ibkr", "ibkr-open") and source_value == "ibkr":
-            return "unchanged"
+            added = len(imported)
+            if row["broker_fills_json"]:
+                stored: dict[str, BrokerFill] = {
+                    key: (
+                        float(amount[0]),
+                        float(amount[1]),
+                        amount[2] if len(amount) == 3 else None,
+                    )
+                    for key, amount in json.loads(row["broker_fills_json"]).items()
+                }
+                imported = merge_broker_fills(stored, imported, combine=_keep_reported_gain)
+                added = len(imported) - len(stored)
+                if imported == stored:
+                    return 0, False
+            elif row["source"] == "ibkr":
+                # Older versions kept only one row at this price/date. Link it
+                # only when the imported fills explain the recorded amounts.
+                recorded = (float(row["shares"] or 0), float(row["commission_usd"] or 0))
+                if recorded == (shares, commission):
+                    added = 0
+                elif any(amount[:2] == recorded for amount in imported.values()):
+                    added -= 1
+                else:
+                    return 0, True
 
-        shares_match = existing.shares is None and shares is None
-        if not shares_match and existing.shares is not None and shares is not None:
-            shares_match = abs(float(existing.shares) - float(shares)) < 0.0001
-        if (
-            shares_match
-            and abs(existing.commission_usd - commission_usd) < 0.0001
-            and existing.source == source_value
-        ):
-            return "unchanged"
-
-        if source_value != "ibkr" or existing.source not in ("ibkr", "ibkr-open"):
-            return "unchanged"
-
-        if existing.id is not None and self.update_purchase(
-            existing.id,
-            shares=shares,
-            commission_usd=commission_usd,
-            source=source_value,
-        ):
-            return "updated"
-        return "unchanged"
+            connection.execute(
+                f"""
+                UPDATE purchase_journal
+                SET shares = ?, commission_usd = ?, source = 'ibkr', broker_fills_json = ?
+                WHERE {user_filter}id = ?
+                """,
+                (
+                    round_shares(sum(amount[0] for amount in imported.values())),
+                    round_money(sum(amount[1] for amount in imported.values())),
+                    json.dumps(imported),
+                    *user_value,
+                    row["id"],
+                ),
+            )
+            return added, False
 
     def add_purchase(
         self,

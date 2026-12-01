@@ -98,10 +98,10 @@ def test_refresh_schedules_background_when_fingerprint_differs(
 
     assert refresh_session_if_portfolio_db_changed() is False
     assert scheduled
-    assert session.get("_portfolio_db_fingerprint") != "stale-fingerprint"
+    assert session.get("_portfolio_db_fingerprint") == "stale-fingerprint"
 
 
-def test_refresh_skips_when_auto_background_disabled(
+def test_refresh_runs_when_auto_background_disabled(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -138,4 +138,5 @@ def test_refresh_skips_when_auto_background_disabled(
     )
 
     assert refresh_session_if_portfolio_db_changed() is False
-    assert not scheduled
+    assert scheduled
+    assert session.get("_portfolio_db_fingerprint") == "stale-fingerprint"

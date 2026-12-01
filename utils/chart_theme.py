@@ -343,12 +343,3 @@ def outside_bar_text() -> dict[str, Any]:
         "cliponaxis": False,
         "textfont": {"size": 11},
     }
-
-
-def style_subplot_titles(fig: Any, *, size: int = 13, color: str | None = None) -> Any:
-    """Normalize subplot title typography."""
-    color = color or PALETTE["text"]
-    fig.update_annotations(
-        font={"size": size, "color": color, "family": "system-ui, sans-serif"},
-    )
-    return fig

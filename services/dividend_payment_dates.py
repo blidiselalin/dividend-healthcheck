@@ -425,7 +425,9 @@ def enrich_document_payment_dates(
             continue
 
         if median_lag is not None:
-            record.payment_date = record.ex_date + timedelta(days=median_lag)
+            inferred_date = record.ex_date + timedelta(days=median_lag)
+            if inferred_date <= today:
+                record.payment_date = inferred_date
 
     document.dividend_history = sorted(records, key=lambda item: item.ex_date)
     return document

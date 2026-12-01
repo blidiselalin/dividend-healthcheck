@@ -204,16 +204,11 @@ class PortfolioAttentionService:
         from services.portfolio_context import create_portfolio_context
         from services.portfolio_open_holdings import filter_open_portfolio_rows
 
-        holdings = [
-            holding
-            for holding in create_portfolio_context().portfolio.list_holdings()
-            if holding.shares > 0
-        ]
-        allowed = {holding.symbol for holding in holdings}
-        if allowed:
-            rows = filter_open_portfolio_rows(rows, allowed_symbols=allowed)
-        else:
-            rows = [row for row in rows if row.shares > 0]
+        ctx = create_portfolio_context()
+        holdings = ctx.portfolio.list_open_holdings()
+        rows = filter_open_portfolio_rows(
+            rows, allowed_symbols={holding.symbol for holding in holdings}
+        )
         if not rows:
             return AttentionSummary(reference_date=today)
 
@@ -224,6 +219,7 @@ class PortfolioAttentionService:
             stock_data=preload.stock_data,
             row_dates=row_dates,
             reference_date=today,
+            receipt_store=ctx.receipts,
         )
 
         current_payers = {item.symbol for item in calendar.current_month.holdings}

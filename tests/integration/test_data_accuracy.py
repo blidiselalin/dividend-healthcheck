@@ -241,8 +241,9 @@ def test_data_sanity(store: Any) -> None:
     assert not issues, f"Data sanity issues: {issues[:5]}"
 
 
-def test_service_layer() -> None:
-    """Test that the VectorDBService works correctly."""
+def test_service_layer(store: Any) -> None:
+    """Test that the VectorDBService works with fully enriched input."""
+    _require_dividend_king_enrichment(store)
     try:
         from services.vectordb_service import get_vectordb_service
     except ImportError as exc:

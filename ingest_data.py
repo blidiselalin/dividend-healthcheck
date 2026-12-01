@@ -77,6 +77,11 @@ def _downloads_have_ingestible_files(data_dir: str) -> bool:
     return any(path.rglob("*.csv")) or any(path.rglob("*.json"))
 
 
+def _print_progress(msg: str, current: int, total: int) -> None:
+    pct = (current / total) * 100 if total > 0 else 0
+    print(f"\r[{pct:5.1f}%] {msg}...", end="", flush=True)
+
+
 def main() -> int:  # noqa: C901
     parser = argparse.ArgumentParser(
         description="Ingest stock data from public sources into vector database",
@@ -339,11 +344,7 @@ Examples:
     if args.ensure_sp500:
         from services.sp500_peers_service import ensure_sp500_in_vectordb
 
-        def progress_cb_sp500(msg: str, current: int, total: int) -> None:
-            pct = (current / total) * 100 if total > 0 else 0
-            print(f"\r[{pct:5.1f}%] {msg}...", end="", flush=True)
-
-        stats = ensure_sp500_in_vectordb(limit=args.limit, progress_callback=progress_cb_sp500)
+        stats = ensure_sp500_in_vectordb(limit=args.limit, progress_callback=_print_progress)
         if stats.get("created", 0) or stats.get("errors", 0):
             print()
         print("S&P 500 ingest complete!")
@@ -420,13 +421,9 @@ Examples:
     if args.ensure_top_dividend:
         from services.sp500_peers_service import ensure_top_dividend_in_vectordb
 
-        def progress_cb_top_dividend(msg: str, current: int, total: int) -> None:
-            pct = (current / total) * 100 if total > 0 else 0
-            print(f"\r[{pct:5.1f}%] {msg}...", end="", flush=True)
-
         stats = ensure_top_dividend_in_vectordb(
             limit=args.limit,
-            progress_callback=progress_cb_top_dividend,
+            progress_callback=_print_progress,
         )
         if stats.get("created", 0) or stats.get("errors", 0):
             print()
@@ -583,12 +580,8 @@ Examples:
             f"\nAdding {len(symbols_to_add)} symbol(s) from yfinance: {', '.join(symbols_to_add)}"
         )
 
-        def progress_cb_add(msg: str, current: int, total: int) -> None:
-            pct = (current / total) * 100 if total > 0 else 0
-            print(f"\r[{pct:5.1f}%] {msg}...", end="", flush=True)
-
         add_stats = pipeline.add_symbols_from_yfinance(
-            symbols_to_add, progress_callback=progress_cb_add
+            symbols_to_add, progress_callback=_print_progress
         )
         print()
         print(f"  Added: {add_stats.get('added', 0)}")
@@ -609,13 +602,9 @@ Examples:
 
         enrich_symbols = args.symbols.split(",") if args.symbols else None
 
-        def progress_cb_enrich(msg: str, current: int, total: int) -> None:
-            pct = (current / total) * 100 if total > 0 else 0
-            print(f"\r[{pct:5.1f}%] {msg}...", end="", flush=True)
-
         enrich_stats = pipeline.enrich_existing(
             symbols=enrich_symbols,
-            progress_callback=progress_cb_enrich,
+            progress_callback=_print_progress,
         )
 
         print("\n")

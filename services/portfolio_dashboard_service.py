@@ -60,6 +60,12 @@ class PortfolioDashboardMetrics:
     best_month_gain_pct: float | None
     latest_mom_change_pct: float | None
     holdings: HoldingsSnapshot | None = None
+    total_deposits_usd: float | None = None
+    latest_portfolio_usd: float | None = None
+    latest_portfolio_usd_label: str = ""
+    gain_usd: float | None = None
+    gain_usd_pct: float | None = None
+    avg_monthly_deposit_usd: float | None = None
 
 
 _EVOLUTION_COLUMNS = (
@@ -71,6 +77,10 @@ _EVOLUTION_COLUMNS = (
     "cumulative_deposits_eur",
     "gain_vs_deposits_eur",
     "mom_change_pct",
+    "portfolio_usd",
+    "cumulative_deposits_usd",
+    "gain_vs_deposits_usd",
+    "mom_change_usd_pct",
 )
 
 
@@ -126,10 +136,16 @@ class PortfolioDashboardService:
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Monthly portfolio valuation skipped: %s", exc)
 
+        from services.fx_rate_service import load_eur_usd_market_series, verified_eur_per_usd
+        from services.portfolio_monthly_valuation import valuation_as_of
+
+        market_rates = load_eur_usd_market_series()
         cumulative_deposits: list[float] = []
         running = 0.0
+        running_usd: float | None = 0.0
         rows = []
         prev_portfolio: float | None = None
+        prev_portfolio_usd: float | None = None
 
         for item in records:
             running += item.deposit_eur
@@ -138,6 +154,41 @@ class PortfolioDashboardService:
             calculated = computed.get(item.period_key)
             stored = item.portfolio_eur if item.portfolio_eur > 0 else None
             portfolio = pick_portfolio_eur_for_month(stored=stored, valuation=calculated)
+            fx = verified_eur_per_usd(
+                valuation_as_of(item.period), records, market_series=market_rates
+            )
+            deposit_usd: float | None = item.deposit_usd
+            if item.deposit_eur > 0 and item.deposit_usd <= 0:
+                deposit_usd = item.deposit_eur / fx if fx else None
+            running_usd = (
+                running_usd + deposit_usd
+                if running_usd is not None and deposit_usd is not None
+                else None
+            )
+            portfolio_usd = None
+            if stored is not None and fx:
+                portfolio_usd = stored / fx
+            elif (
+                calculated is not None
+                and calculated.symbols_priced > 0
+                and calculated.coverage >= 0.5
+            ):
+                portfolio_usd = calculated.portfolio_usd
+            gain_usd = (
+                round(portfolio_usd - running_usd, 2)
+                if portfolio_usd is not None and running_usd is not None
+                else None
+            )
+            mom_usd = None
+            if (
+                portfolio_usd is not None
+                and prev_portfolio_usd is not None
+                and prev_portfolio_usd > 0
+                and deposit_usd is not None
+            ):
+                mom_usd = round(
+                    (portfolio_usd - prev_portfolio_usd - deposit_usd) / prev_portfolio_usd * 100, 2
+                )
             gain_vs_deposits = round(portfolio - running, 2) if portfolio is not None else None
             mom_pct = None
             if portfolio is not None and prev_portfolio is not None and prev_portfolio > 0:
@@ -153,7 +204,11 @@ class PortfolioDashboardService:
                     "period": item.period,
                     "label": item.label,
                     "deposit_eur": item.deposit_eur,
-                    "deposit_usd": item.deposit_usd,
+                    "deposit_usd": deposit_usd,
+                    "portfolio_usd": portfolio_usd,
+                    "cumulative_deposits_usd": running_usd,
+                    "gain_vs_deposits_usd": gain_usd,
+                    "mom_change_usd_pct": mom_usd,
                     "portfolio_eur": portfolio,
                     "portfolio_eur_stored": stored,
                     "portfolio_eur_computed": (
@@ -169,6 +224,8 @@ class PortfolioDashboardService:
             )
             if portfolio is not None:
                 prev_portfolio = portfolio
+            # A missing month cannot be treated as the preceding month for MoM.
+            prev_portfolio_usd = portfolio_usd
 
         return pd.DataFrame(rows)
 
@@ -178,11 +235,16 @@ class PortfolioDashboardService:
         holdings: HoldingsSnapshot | None = None,
         *,
         db_path: Path | None = None,
+        evolution: pd.DataFrame | None = None,
     ) -> PortfolioDashboardMetrics:
         records = deposits if deposits is not None else self.list_deposits()
         summary = self.deposits_service.summarize(records)
 
-        df = self.evolution_dataframe(records, db_path=self._valuation_db_path(db_path))
+        df = (
+            evolution
+            if evolution is not None
+            else self.evolution_dataframe(records, db_path=db_path)
+        )
         if not df.empty and df["portfolio_eur"].notna().any():
             latest_row = df.dropna(subset=["portfolio_eur"]).iloc[-1]
             summary = DepositsSummary(
@@ -242,6 +304,48 @@ class PortfolioDashboardService:
             if not latest_valid.empty:
                 latest_mom = float(str(latest_valid.iloc[-1]["mom_change_pct"]))
 
+        usd_total = usd_portfolio = usd_gain = usd_gain_pct = usd_average = None
+        usd_label = ""
+        if not df.empty:
+            total = df.iloc[-1]["cumulative_deposits_usd"]
+            if pd.notna(total):
+                usd_total = float(total)
+                usd_average = usd_total / summary.month_count if summary.month_count else 0.0
+            valued_usd = df.dropna(subset=["portfolio_usd"])
+            if not valued_usd.empty:
+                usd_row = valued_usd.iloc[-1]
+                usd_portfolio = float(usd_row["portfolio_usd"])
+                usd_label = str(usd_row["label"])
+                if pd.notna(usd_row["gain_vs_deposits_usd"]):
+                    usd_gain = float(usd_row["gain_vs_deposits_usd"])
+                    capital = usd_row["cumulative_deposits_usd"]
+                    if capital > 0:
+                        usd_gain_pct = usd_gain / capital * 100
+            valid_usd = df.dropna(subset=["mom_change_usd_pct"])
+            latest_mom = (
+                float(valid_usd.iloc[-1]["mom_change_usd_pct"]) if not valid_usd.empty else None
+            )
+            if not valid_usd.empty:
+                best_idx = valid_usd["mom_change_usd_pct"].idxmax()
+                best_label = str(valid_usd.loc[best_idx, "label"])
+                best_mom = float(valid_usd.loc[best_idx, "mom_change_usd_pct"])
+            else:
+                best_label, best_mom = "", None
+            cagr_pct = None
+            if len(valued_usd) >= 2:
+                first_period = valued_usd.iloc[0]["period"]
+                last_period = valued_usd.iloc[-1]["period"]
+                usd_months = (
+                    (last_period.year - first_period.year) * 12
+                    + last_period.month
+                    - first_period.month
+                )
+                start_usd = float(valued_usd.iloc[0]["portfolio_usd"])
+                if start_usd > 0 and usd_portfolio and usd_months >= 3:
+                    cagr_pct = round(
+                        ((usd_portfolio / start_usd) ** (12 / usd_months) - 1) * 100, 2
+                    )
+
         return PortfolioDashboardMetrics(
             deposits=summary,
             avg_monthly_deposit_eur=round(avg_deposit, 2),
@@ -251,6 +355,12 @@ class PortfolioDashboardService:
             best_month_gain_pct=best_mom,
             latest_mom_change_pct=latest_mom,
             holdings=holdings,
+            total_deposits_usd=usd_total,
+            latest_portfolio_usd=usd_portfolio,
+            latest_portfolio_usd_label=usd_label,
+            gain_usd=usd_gain,
+            gain_usd_pct=usd_gain_pct,
+            avg_monthly_deposit_usd=usd_average,
         )
 
     @staticmethod
@@ -276,15 +386,20 @@ class PortfolioDashboardService:
         db_path: Path | None = None,
         use_computed_portfolio: bool = True,
         include_current_month: bool = True,
+        evolution: pd.DataFrame | None = None,
     ) -> Any:
-        """Portfolio € and cumulative deposits since inception."""
+        """Portfolio value and cumulative deposits since inception."""
         if not PLOTLY_AVAILABLE:
             return None
-        df = self.evolution_dataframe(
-            deposits,
-            db_path=db_path,
-            use_computed_portfolio=use_computed_portfolio,
-            include_current_month=include_current_month,
+        df = (
+            evolution
+            if evolution is not None
+            else self.evolution_dataframe(
+                deposits,
+                db_path=db_path,
+                use_computed_portfolio=use_computed_portfolio,
+                include_current_month=include_current_month,
+            )
         )
         if df.empty:
             return None
@@ -295,14 +410,14 @@ class PortfolioDashboardService:
         fig.add_trace(
             go.Scatter(
                 x=labels,
-                y=df["cumulative_deposits_eur"],
+                y=df["cumulative_deposits_usd"],
                 name="Deposits (cumul.)",
                 mode="lines",
                 line={"color": "#5c6bc0", "width": 2, "dash": "dot"},
-                hovertemplate="%{x}<br>€%{y:,.2f}<extra></extra>",
+                hovertemplate="%{x}<br>$%{y:,.2f}<extra></extra>",
             )
         )
-        portfolio_series = df["portfolio_eur"]
+        portfolio_series = df["portfolio_usd"]
         if not portfolio_series.notna().any():
             return None
         fig.add_trace(
@@ -315,11 +430,11 @@ class PortfolioDashboardService:
                 connectgaps=True,
                 fill="tonexty",
                 fillcolor="rgba(46, 125, 50, 0.12)",
-                hovertemplate="%{x}<br>€%{y:,.2f}<extra></extra>",
+                hovertemplate="%{x}<br>$%{y:,.2f}<extra></extra>",
             )
         )
         fig.update_layout(
-            yaxis_title="€",
+            yaxis_title="USD",
             height=420,
             margin=evolution_chart_margins(n_labels, legend_bottom=True),
             legend=bottom_legend(),
@@ -333,11 +448,16 @@ class PortfolioDashboardService:
         deposits: list[MonthlyDeposit] | None = None,
         *,
         db_path: Path | None = None,
+        evolution: pd.DataFrame | None = None,
     ) -> Any:
         """Monthly deposits and portfolio month-over-month change."""
         if not PLOTLY_AVAILABLE:
             return None
-        df = self.evolution_dataframe(deposits, db_path=self._valuation_db_path(db_path))
+        df = (
+            evolution
+            if evolution is not None
+            else self.evolution_dataframe(deposits, db_path=db_path)
+        )
         if df.empty:
             return None
 
@@ -347,18 +467,18 @@ class PortfolioDashboardService:
         fig.add_trace(
             go.Bar(
                 x=labels,
-                y=df["deposit_eur"],
+                y=df["deposit_usd"],
                 name="Deposit",
                 marker_color="#1976d2",
                 opacity=0.85,
-                hovertemplate="%{x}<br>Deposit €%{y:,.2f}<extra></extra>",
+                hovertemplate="%{x}<br>Deposit $%{y:,.2f}<extra></extra>",
             ),
             secondary_y=False,
         )
         fig.add_trace(
             go.Scatter(
                 x=labels,
-                y=df["mom_change_pct"],
+                y=df["mom_change_usd_pct"],
                 name="MoM %",
                 mode="lines+markers",
                 line={"color": "#ef6c00", "width": 2},
@@ -373,7 +493,7 @@ class PortfolioDashboardService:
             legend=bottom_legend(),
         )
         fig.update_xaxes(**monthly_category_axis(n_labels))
-        fig.update_yaxes(title_text="€", secondary_y=False)
+        fig.update_yaxes(title_text="USD", secondary_y=False)
         fig.update_yaxes(title_text="%", secondary_y=True)
         return style_figure(fig)
 
@@ -382,31 +502,36 @@ class PortfolioDashboardService:
         deposits: list[MonthlyDeposit] | None = None,
         *,
         db_path: Path | None = None,
+        evolution: pd.DataFrame | None = None,
     ) -> Any:
         """Unrealized gain vs cumulative deposits over time."""
         if not PLOTLY_AVAILABLE:
             return None
-        df = self.evolution_dataframe(deposits, db_path=self._valuation_db_path(db_path))
-        if df.empty or "gain_vs_deposits_eur" not in df.columns:
+        df = (
+            evolution
+            if evolution is not None
+            else self.evolution_dataframe(deposits, db_path=self._valuation_db_path(db_path))
+        )
+        if df.empty or "gain_vs_deposits_usd" not in df.columns:
             return None
-        plot_df = df.dropna(subset=["gain_vs_deposits_eur"])
+        plot_df = df.dropna(subset=["gain_vs_deposits_usd"])
         if plot_df.empty:
             return None
 
         n_labels = len(plot_df)
         colors = [
-            "#2e7d32" if value >= 0 else "#c62828" for value in plot_df["gain_vs_deposits_eur"]
+            "#2e7d32" if value >= 0 else "#c62828" for value in plot_df["gain_vs_deposits_usd"]
         ]
         fig = go.Figure(
             go.Bar(
                 x=plot_df["label"],
-                y=plot_df["gain_vs_deposits_eur"],
+                y=plot_df["gain_vs_deposits_usd"],
                 marker_color=colors,
-                hovertemplate="%{x}<br>€%{y:+,.2f}<extra></extra>",
+                hovertemplate="%{x}<br>$%{y:+,.2f}<extra></extra>",
             )
         )
         fig.update_layout(
-            yaxis_title="€",
+            yaxis_title="USD",
             height=360,
             margin=evolution_chart_margins(n_labels),
             showlegend=False,

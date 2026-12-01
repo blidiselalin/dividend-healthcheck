@@ -16,6 +16,8 @@ from auth.settings import (
 from auth.test_user import sign_in_as_test_user, test_user_email, test_user_enabled
 from ui.command_center_home import (
     PublicButtonVariant,
+    PublicView,
+    navigate_public,
     render_command_center_page,
     render_public_button,
     set_public_feedback,
@@ -75,8 +77,15 @@ def _render_dev_login(*, notice: str) -> None:
 def _render_auth_controls() -> None:
     if auth_required() and not auth_configured():
         st.error(
-            "Google sign-in is required for this deployment, but OAuth is not configured. "
-            "Contact the operator; portfolio access is locked."
+            "Google sign-in is unavailable while this deployment's OAuth setup is incomplete. "
+            "Portfolio access is locked."
+        )
+        render_public_button(
+            "Open sample demo",
+            key="cc_auth_open_sample",
+            variant=PublicButtonVariant.SECONDARY,
+            on_click=navigate_public,
+            args=(PublicView.DEMO,),
         )
         return
 

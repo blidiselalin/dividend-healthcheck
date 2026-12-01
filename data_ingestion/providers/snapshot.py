@@ -295,18 +295,3 @@ def apply_snapshot_to_document(doc: StockDocument, snapshot: StockSnapshot) -> S
         doc.source = snapshot.source
     doc.last_updated = max_datetime(doc.last_updated, snapshot.fetched_at)
     return doc
-
-
-def snapshot_from_document(doc: StockDocument) -> StockSnapshot:
-    """Build a snapshot from an existing document (for merge tests)."""
-    values: dict[str, Any] = {"symbol": doc.symbol, "source": doc.source}
-    for item in fields(StockSnapshot):
-        if item.name in ("symbol", "source", "fetched_at"):
-            continue
-        values[item.name] = getattr(doc, item.name, None)
-    snap = StockSnapshot(
-        **{k: v for k, v in values.items() if k in {f.name for f in fields(StockSnapshot)}}
-    )
-    snap.price_history = list(doc.price_history)
-    snap.dividend_history = list(doc.dividend_history)
-    return snap

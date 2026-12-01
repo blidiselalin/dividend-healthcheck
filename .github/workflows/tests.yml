@@ -33,13 +33,18 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt 'coverage>=7.10,<8'
 
       - name: Run unit tests
         env:
           DIVIDENDSCOPE_DATA_DIR: ${{ runner.temp }}/dividendscope-ci-data
         run: |
-          python -m pytest tests/ -v --tb=short -m "not integration"
+          python -m coverage run --branch --source=. --omit='tests/*' \
+            -m pytest tests/ -v --tb=short -m "not integration"
+
+      - name: Report unit coverage
+        if: always()
+        run: python -m coverage report --skip-covered --skip-empty
 
   integration:
     name: integration (Python ${{ matrix.python-version }})
@@ -78,7 +83,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          pip install -r requirements.txt 'coverage>=7.10,<8'
 
       - name: Apply PostgreSQL migrations
         env:
@@ -91,4 +96,9 @@ jobs:
           DATABASE_URL: postgresql://dividendscope:test@127.0.0.1:5432/dividendscope
           DIVIDENDSCOPE_DATA_DIR: ${{ runner.temp }}/dividendscope-ci-data
         run: |
-          python -m pytest -m integration -v --tb=short
+          python -m coverage run --branch --source=. --omit='tests/*' \
+            -m pytest -m integration -v --tb=short
+
+      - name: Report PostgreSQL integration coverage
+        if: always()
+        run: python -m coverage report --skip-covered --skip-empty

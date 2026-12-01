@@ -42,11 +42,6 @@ def invalidate_section_caches(sections: Iterable[SectionKey]) -> None:
 
         _load_dividend_growth.clear()
 
-    if wanted & {"deposits", "all"}:
-        from ui.portfolio_details_view import _load_benchmark_comparison
-
-        _load_benchmark_comparison.clear()
-
 
 def schedule_portfolio_reload(
     *,

@@ -79,6 +79,18 @@ def test_compute_holdings_summary_totals() -> None:
     assert summary.day_change_pct == 0.78
 
 
+def test_unpriced_position_does_not_count_as_unrealized_loss() -> None:
+    quoted = _row()
+    missing = _row(ticker="MISSING", current_value=None, current_price=None, previous_close=None)
+
+    summary = compute_holdings_summary([quoted, missing])
+
+    assert summary.total_value_usd == quoted.current_value
+    assert summary.unrealized_gl_usd == 11000.0
+    assert summary.unpriced_symbols == ("MISSING",)
+    assert compute_holdings_summary([missing]).unrealized_gl_usd is None
+
+
 def test_day_change_missing_when_no_previous_close() -> None:
     summary = compute_holdings_summary([_row(previous_close=None)])
     assert summary.day_change_usd is None

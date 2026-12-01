@@ -109,3 +109,23 @@ def test_dividend_load_preserves_completed_stocks_before_interruption(monkeypatc
     ):
         sp500_peers_service.ensure_top_dividend_in_vectordb(limit=6)
     assert persisted == [f"S{i}" for i in range(5)]
+
+
+def test_sp500_ingest_uses_run_constituents_instead_of_stale_default(monkeypatch):
+    from services import sp500_peers_service
+
+    store = MagicMock()
+    store.get_all_documents.return_value = [StockDocument(symbol="AAA", name="AAA")]
+    monkeypatch.setattr(sp500_peers_service, "_store", lambda: store)
+    enricher = MagicMock()
+    enricher.fetch_document.return_value = StockDocument(symbol="NEW", name="New Co")
+    monkeypatch.setattr(
+        "data_ingestion.stock_enricher.create_stock_enricher", lambda **kwargs: enricher
+    )
+    monkeypatch.setattr(sp500_peers_service, "get_sp500_symbols", lambda: ["AAA", "OLD"])
+
+    stats = sp500_peers_service.ensure_sp500_in_vectordb(symbols=["AAA", "NEW"])
+
+    enricher.fetch_document.assert_called_once_with("NEW")
+    assert stats["created"] == 1
+    assert [doc.symbol for doc in store.add_documents.call_args.args[0]] == ["NEW"]

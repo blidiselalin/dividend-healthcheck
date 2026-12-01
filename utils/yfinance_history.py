@@ -344,55 +344,6 @@ def dividend_series_from_records(records: Any) -> pd.Series[Any]:  # noqa: C901
     return pd.Series(totals).sort_index()
 
 
-def dividend_series_from_document(document: Any, *, years: int = 10) -> pd.Series[Any]:
-    """Dividend payments from a StockDocument (history, else yield metadata estimate)."""
-    if document is None:
-        return pd.Series(dtype=float)
-
-    history = getattr(document, "dividend_history", None) or []
-    if len(history) >= 3:
-        return dividend_series_from_records(history)
-
-    price = getattr(document, "current_price", None)
-    div_yield = getattr(document, "dividend_yield", None)
-    try:
-        price_f = float(price) if price is not None else 0.0
-        yield_f = float(div_yield) if div_yield is not None else 0.0
-    except (TypeError, ValueError):
-        return pd.Series(dtype=float)
-    if price_f <= 0 or yield_f <= 0:
-        return pd.Series(dtype=float)
-
-    quarterly = price_f * (yield_f / 100.0) / 4.0
-    if quarterly <= 0:
-        return pd.Series(dtype=float)
-
-    today = date.today()
-    payments: dict[pd.Timestamp, float] = {}
-    for quarter in range(years * 4):
-        month = today.month - (quarter * 3)
-        year = today.year
-        while month <= 0:
-            month += 12
-            year -= 1
-        try:
-            pay_date = date(year, month, 15)
-        except ValueError:
-            pay_date = date(year, month, 28)
-        payments[pd.Timestamp(pay_date)] = quarterly
-    return pd.Series(payments).sort_index()
-
-
-def merge_dividend_series(*series: pd.Series[Any]) -> pd.Series[Any]:
-    """Combine payment series without double-counting the same ex-date."""
-    frames = [s for s in series if s is not None and not s.empty]
-    if not frames:
-        return pd.Series(dtype=float)
-    combined = pd.concat(frames)
-    combined.index = _to_naive_datetime_index(combined.index)
-    return combined.groupby(level=0).max().sort_index()  # type: ignore[no-any-return]
-
-
 def compute_ttm_from_payment_series(
     hist: pd.DataFrame,
     payment_series: pd.Series[Any],

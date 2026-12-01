@@ -58,6 +58,10 @@ def _render_sidebar_explore_nav() -> None:
     with row3[1]:
         if st.button("Deposits", key="sidebar_nav_deposits", use_container_width=True):
             _go_portfolio_section("Deposits & benchmarks")
+    if st.sidebar.button(
+        "Growth screen", key="sidebar_nav_research_screen", use_container_width=True
+    ):
+        _go_portfolio_section("Growth screen")
 
 
 def _reload_live_data() -> None:

@@ -199,3 +199,51 @@ def test_sidebar_hint_points_to_first_incomplete_step() -> None:
     session: dict = {}
     hint = current_sidebar_hint(has_holdings=False, session=session, is_demo=False)
     assert hint == REAL_USER_ONBOARDING_STEPS[0].sidebar_hint
+
+
+def test_import_result_displays_warning_and_excluded_dividend_details() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string(
+        "from ui.user_guidance import render_import_result_guidance\n"
+        'render_import_result_guidance({"successful": True, "warning_count": 2, '
+        '"details_available": True, "reconciliation_status": "WARNING", '
+        '"issues": [{"level": "warning", "section": "Open Positions", '
+        '"message": "KO: shares differ from trades"}], '
+        '"excluded_dividends": [{"symbol": "AAPL", "date": "2025-04-15", '
+        '"reason": "Forecast excluded because it is not a posted payment."}]})\n'
+    ).run()
+    assert not app.exception
+    rendered = "\n".join(element.value for element in app.markdown)
+    assert "Open Positions: KO: shares differ from trades" in rendered
+    assert "AAPL" in rendered and "2025-04-15" in rendered and "Forecast" in rendered
+    assert "Warnings or errors: 1" in rendered
+    assert "Dividend entries excluded from paid receipts: 1" in rendered
+
+
+def test_old_import_explains_missing_details_and_preview() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string(
+        "from ui.user_guidance import render_import_result_guidance\n"
+        'render_import_result_guidance({"successful": True, "warning_count": 2, '
+        '"reconciliation_status": "WARNING"})\n'
+    ).run()
+    assert not app.exception
+    assert app.info and "Details were not saved" in app.info[0].value
+    assert "do not need to apply it again" in app.info[0].value
+
+
+def test_import_result_explains_opening_share_estimates_without_warnings() -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string(
+        "from ui.user_guidance import render_import_result_guidance\n"
+        'render_import_result_guidance({"successful": True, "warning_count": 0, '
+        '"details_available": True, "reconciliation_status": "SUCCESS", '
+        '"issues": [{"level": "info", "section": "Open Positions", '
+        '"message": "SWKS: 20 estimated opening shares; acquisition date is unverified."}]})\n'
+    ).run()
+    assert not app.exception
+    assert any("SWKS: 20 estimated opening shares" in item.value for item in app.markdown)
+    assert not app.warning

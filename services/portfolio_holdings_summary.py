@@ -20,16 +20,23 @@ class HoldingsSummary:
     acquisition_value_usd: float
     day_change_usd: float | None
     day_change_pct: float | None
-    unrealized_gl_usd: float
+    unrealized_gl_usd: float | None
     unrealized_gl_pct: float | None
+    unpriced_symbols: tuple[str, ...] = ()
 
 
 def compute_holdings_summary(rows: list[PortfolioDetailRow]) -> HoldingsSummary:
     """Aggregate current value, day change, and unrealized P/L from detail rows."""
-    total_value = sum(row.current_value or 0.0 for row in rows)
+    priced = [row for row in rows if row.current_value is not None]
+    total_value = sum(row.current_value or 0.0 for row in priced)
     total_acquisition = sum(row.acquisition_value for row in rows)
-    unrealized = total_value - total_acquisition
-    unrealized_pct = (unrealized / total_acquisition * 100) if total_acquisition > 0 else None
+    priced_acquisition = sum(row.acquisition_value for row in priced)
+    unrealized = total_value - priced_acquisition if priced else None
+    unrealized_pct = (
+        unrealized / priced_acquisition * 100
+        if unrealized is not None and priced_acquisition > 0
+        else None
+    )
 
     prior_value = 0.0
     day_change = 0.0
@@ -52,8 +59,9 @@ def compute_holdings_summary(rows: list[PortfolioDetailRow]) -> HoldingsSummary:
         acquisition_value_usd=round(total_acquisition, 2),
         day_change_usd=round(day_change_usd, 2) if day_change_usd is not None else None,
         day_change_pct=round(day_change_pct, 2) if day_change_pct is not None else None,
-        unrealized_gl_usd=round(unrealized, 2),
+        unrealized_gl_usd=round(unrealized, 2) if unrealized is not None else None,
         unrealized_gl_pct=round(unrealized_pct, 2) if unrealized_pct is not None else None,
+        unpriced_symbols=tuple(sorted({row.ticker for row in rows if row.current_value is None})),
     )
 
 

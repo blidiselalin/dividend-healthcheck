@@ -17,10 +17,13 @@ from services.yield_channel_chart import YieldChannelData
 
 
 @pytest.fixture(autouse=True)
-def _empty_portfolio_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _portfolio_context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep attention tests independent of the developer's local portfolio DB."""
     db = tmp_path / "attention.db"
     ctx = create_portfolio_context(db_path=db)
+    for symbol in ("ARE", "KO", "VZ", "JNJ", "TGT", "XOM"):
+        ctx.portfolio.upsert_holding(symbol, shares=10.0, avg_cost_per_share=90.0)
+    monkeypatch.setattr("auth.user_context.resolve_portfolio_db_path", lambda: db)
 
     def _context(*_args: object, **_kwargs: object) -> object:
         return ctx

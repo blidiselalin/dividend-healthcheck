@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 import pandas as pd
@@ -652,6 +653,87 @@ def test_backfill_persists_month_end_portfolio_for_each_month(tmp_path: Path) ->
     assert by_key["2025-03"].portfolio_eur == pytest.approx(15 * 60.0 * (500 / 550), rel=0.01)
 
 
+def _store_priced_months(ctx: Any, *, through: date, current_value: float) -> None:
+    year, month = 2025, 1
+    end = (through.year, through.month)
+    while (year, month) <= end:
+        is_current = (year, month) == end
+        ctx.deposits.upsert_deposit(
+            year=year,
+            month=month,
+            label=f"{year}-{month:02d}",
+            deposit_eur=1000.0 if (year, month) == (2025, 1) else 0.0,
+            deposit_usd=1100.0 if (year, month) == (2025, 1) else 0.0,
+            portfolio_eur=current_value if is_current else 900.0,
+        )
+        month += 1
+        if month > 12:
+            month = 1
+            year += 1
+
+
+def test_backfill_skips_reprice_when_the_same_timeline_is_already_stored(tmp_path: Path) -> None:
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_timeline_service import backfill_monthly_portfolio_eur
+
+    db = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=db)
+    _store_priced_months(ctx, through=date.today(), current_value=1200.0)
+
+    with patch(
+        "services.portfolio_timeline_service.compute_monthly_portfolio_valuations",
+        return_value={},
+    ) as compute:
+        backfill_monthly_portfolio_eur(ctx, db_path=db)
+        updated, issues = backfill_monthly_portfolio_eur(ctx, db_path=db)
+
+    assert compute.call_count == 1
+    assert compute.call_args.kwargs["fetch_remote"] is False
+    assert updated == 0
+    assert issues == []
+
+    ctx.deposits.upsert_deposit(
+        year=2025,
+        month=1,
+        label="2025-01",
+        deposit_eur=1500.0,
+        deposit_usd=1600.0,
+        portfolio_eur=900.0,
+    )
+    with patch(
+        "services.portfolio_timeline_service.compute_monthly_portfolio_valuations",
+        return_value={},
+    ) as compute_again:
+        backfill_monthly_portfolio_eur(ctx, db_path=db)
+    assert compute_again.call_count == 1
+    assert compute_again.call_args.kwargs["fetch_remote"] is False
+
+
+def test_backfill_uses_library_prices_when_only_the_current_month_is_open(
+    tmp_path: Path,
+) -> None:
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_timeline_service import backfill_monthly_portfolio_eur
+
+    db = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=db)
+    today = date.today()
+    previous = date(today.year, today.month, 1)
+    if previous.month == 1:
+        previous = date(previous.year - 1, 12, 1)
+    else:
+        previous = date(previous.year, previous.month - 1, 1)
+    _store_priced_months(ctx, through=previous, current_value=900.0)
+
+    with patch(
+        "services.portfolio_timeline_service.compute_monthly_portfolio_valuations",
+        return_value={},
+    ) as compute:
+        backfill_monthly_portfolio_eur(ctx, db_path=db)
+
+    assert compute.call_args.kwargs["fetch_remote"] is False
+
+
 def test_close_for_month_end_prefers_in_month_then_falls_back() -> None:
     series = [
         (date(2025, 1, 31), 50.0),
@@ -694,7 +776,12 @@ def test_fx_rates_carry_forward_from_prior_deposit_month() -> None:
     assert rates["2025-02"] == pytest.approx(1000 / 1100)
 
 
-def test_evolution_chart_uses_full_cumulative_deposit_timeline(tmp_path: Path) -> None:
+def test_evolution_chart_uses_full_cumulative_deposit_timeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "services.fx_rate_service.load_eur_usd_market_series", lambda: [(date(2025, 12, 31), 0.8)]
+    )
     store = DepositsStore(db_path=tmp_path / "evo.db", seed=False)
     store.upsert_deposit(
         year=2026,
@@ -725,4 +812,4 @@ def test_evolution_chart_uses_full_cumulative_deposit_timeline(tmp_path: Path) -
     )
     assert chart is not None
     cumulative = chart.data[0].y
-    assert list(cumulative) == [1000.0, 1500.0]
+    assert list(cumulative) == [1250.0, 1875.0]

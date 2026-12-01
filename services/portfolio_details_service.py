@@ -8,12 +8,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from functools import lru_cache
-from typing import Any
+from typing import Any, Callable
 
 import yfinance as yf
 
 from data_ingestion.models import StockDocument
 from data_ingestion.portfolio_store import PortfolioHolding, PortfolioStore
+from data_ingestion.sp500_universe import yahoo_ticker
 from models.stock import StockData
 from services.live_price import fetch_latest_market_price, fetch_previous_close
 from services.portfolio_analysis_preload import PortfolioAnalysisPreload, preload_portfolio_analysis
@@ -90,6 +91,19 @@ class PortfolioDetailRow:
     # True when the symbol lacks enough price/dividend history for yield charts.
     history_thin: bool = False
 
+    @property
+    def has_dividend_income(self) -> bool:
+        """The holding has expected income or has received a dividend."""
+        return (self.annual_income or 0) > 0 or self.dividends_paid > 0
+
+    @property
+    def dividend_data_warning(self) -> str:
+        return (self.dividend_data_status or "") if self.has_dividend_income else ""
+
+    @property
+    def yield_history_thin(self) -> bool:
+        return self.history_thin and self.has_dividend_income
+
 
 class PortfolioDetailsService:
     """Merge portfolio holdings with market data for the details page."""
@@ -107,9 +121,22 @@ class PortfolioDetailsService:
         holdings: list[PortfolioHolding] | None = None,
         use_live_prices: bool = False,
         preload_analysis: bool = True,
+        progress_callback: Callable[[float, str], None] | None = None,
     ) -> tuple[list[PortfolioDetailRow], PortfolioAnalysisPreload]:
         holdings = holdings if holdings is not None else self.store.list_open_holdings()
         symbols = [holding.symbol for holding in holdings]
+        if symbols:
+            from data_ingestion.dividend_receipt_store import DividendReceiptStore
+
+            totals = DividendReceiptStore(
+                db_path=self.store.db_path
+            ).preferred_gross_totals_by_symbol(symbols=set(symbols))
+            holdings = [
+                replace(holding, dividends_paid=totals[holding.symbol.upper()])
+                if holding.symbol.upper() in totals
+                else holding
+                for holding in holdings
+            ]
         if use_live_prices:
             logger.info(
                 "Reloading portfolio market data (%d holdings): %s",
@@ -146,25 +173,47 @@ class PortfolioDetailsService:
                 previous_close_futures = {
                     executor.submit(fetch_previous_close, symbol): symbol for symbol in symbols
                 }
-            for future in as_completed(stats_futures):
+            for completed, future in enumerate(as_completed(stats_futures), start=1):
                 symbol = stats_futures[future]
                 try:
                     stats_cache[symbol] = future.result()
                 except Exception:  # noqa: BLE001
                     stats_cache[symbol] = None
+                if progress_callback:
+                    upper = 0.3 if use_live_prices else 0.8
+                    base = 0.1 if use_live_prices else 0.2
+                    progress_callback(
+                        base + (upper - base) * completed / len(symbols),
+                        f"Processed statistics {symbol} ({completed}/{len(symbols)})",
+                    )
             if use_live_prices:
-                for future in as_completed(price_futures):
+                for completed, future in enumerate(as_completed(price_futures), start=1):
                     symbol = price_futures[future]
                     try:
                         live_prices[symbol] = future.result()
                     except Exception:  # noqa: BLE001
                         live_prices[symbol] = None
-                for future in as_completed(previous_close_futures):
+                    if progress_callback:
+                        action = (
+                            "Fetched price"
+                            if live_prices[symbol] is not None
+                            else "Price unavailable for"
+                        )
+                        progress_callback(
+                            0.3 + 0.35 * completed / len(symbols),
+                            f"{action} {symbol} ({completed}/{len(symbols)})",
+                        )
+                for completed, future in enumerate(as_completed(previous_close_futures), start=1):
                     symbol = previous_close_futures[future]
                     try:
                         previous_closes[symbol] = future.result()
                     except Exception:  # noqa: BLE001
                         previous_closes[symbol] = None
+                    if progress_callback:
+                        progress_callback(
+                            0.65 + 0.15 * completed / len(symbols),
+                            f"Checked previous close {symbol} ({completed}/{len(symbols)})",
+                        )
                 # Never drop a holding from totals when Yahoo is briefly unavailable —
                 # fall back to library/snapshot so MTM stays comparable to Yahoo.
                 for symbol in symbols:
@@ -221,6 +270,7 @@ class PortfolioDetailsService:
                 symbol,
                 live_prices.get(symbol),
                 document,
+                fetch_remote=use_live_prices,
             )
             market_cache[symbol] = self._get_market_extras(
                 symbol,
@@ -294,6 +344,15 @@ class PortfolioDetailsService:
                 resolved_stock_cache,
                 documents,
                 dividend_statuses=dividend_statuses,
+                **(
+                    {
+                        "progress_callback": lambda value, message: progress_callback(
+                            0.8 + value * 0.14, message
+                        )
+                    }
+                    if progress_callback
+                    else {}
+                ),
             )
         else:
             preload = PortfolioAnalysisPreload(
@@ -602,6 +661,8 @@ class PortfolioDetailsService:
         symbol: str,
         live_price: float | None,
         document: StockDocument | None,
+        *,
+        fetch_remote: bool,
     ) -> PriceSnapshot:
         if document and document.price_history:
             snapshot = self._price_snapshot_from_history(
@@ -611,7 +672,9 @@ class PortfolioDetailsService:
             if snapshot is not None:
                 return snapshot
 
-        return self._fetch_price_snapshot(symbol)
+        if fetch_remote:
+            return self._fetch_price_snapshot(symbol)
+        return PriceSnapshot(None, None, None, None, None)
 
     @staticmethod
     def _price_snapshot_from_history(
@@ -652,7 +715,7 @@ class PortfolioDetailsService:
     @lru_cache(maxsize=128)
     def _fetch_price_snapshot(symbol: str) -> PriceSnapshot:
         try:
-            history = yf.Ticker(symbol).history(period="2y", auto_adjust=True)
+            history = yf.Ticker(yahoo_ticker(symbol)).history(period="2y", auto_adjust=True)
         except yahoo_network_errors():  # noqa: BLE001
             return PriceSnapshot(None, None, None, None, None)
 
@@ -708,7 +771,7 @@ class PortfolioDetailsService:
         ex_date: date | None,
     ) -> tuple[float | None, date | None, date | None]:
         try:
-            info = yf.Ticker(symbol).info or {}
+            info = yf.Ticker(yahoo_ticker(symbol)).info or {}
         except yahoo_network_errors():  # noqa: BLE001
             return None, ex_date, ex_date
 

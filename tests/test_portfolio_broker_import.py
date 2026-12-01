@@ -19,6 +19,16 @@ def sample_csv() -> str:
     return FIXTURE.read_text(encoding="utf-8")
 
 
+@pytest.fixture(autouse=True)
+def _offline_timeline_prices(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Month-end rebuild must not call Stooq or Yahoo during import tests."""
+    monkeypatch.setattr(
+        "services.portfolio_monthly_valuation._fetch_remote_price_series",
+        lambda *_args, **_kwargs: ([], "none"),
+    )
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+
+
 def test_preview_sample(sample_csv: str) -> None:
     preview = preview_import(sample_csv)
     assert preview.position_count == 2
@@ -40,6 +50,55 @@ def test_preview_without_open_positions_is_not_blocking() -> None:
     assert preview.deposit_month_count == 1
     assert preview.symbols == ["AAPL"]
     assert not preview.blocking
+
+
+@pytest.mark.parametrize("has_other_open_position", [False, True])
+def test_migrated_account_activity_preserves_unconfirmed_holdings(
+    tmp_path: Path,
+    sample_csv: str,
+    monkeypatch: pytest.MonkeyPatch,
+    has_other_open_position: bool,
+) -> None:
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+    monkeypatch.setattr(
+        "services.portfolio_monthly_valuation._fetch_remote_price_series",
+        lambda *_args, **_kwargs: ([], "none"),
+    )
+    db = tmp_path / "portfolio.db"
+    apply_import(sample_csv, mode=ImportMode.REPLACE, db_path=db)
+    workspace = create_portfolio_context(db_path=db)
+    workspace.portfolio.upsert_holding("VZ", shares=5, avg_cost_per_share=40)
+    workspace.journal.add_purchase("VZ", date(2025, 10, 1), 40, shares=5, side="sell")
+
+    transition = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Statement,Data,Period,"January 1, 2026 - January 31, 2026"\n'
+        "Account Information,Data,Account,U2222222\n"
+        "Account Information,Data,Base Currency,USD\n"
+        "Transfers,Data,Transfer,Stocks,USD,AAPL,2026-01-02,Internal Transfer from U1111111\n"
+        'Trades,Data,Order,Stocks,USD,AAPL,"2026-01-09, 09:30:00",-1,170,-170,USD,-1.00\n'
+        'Dividends,Data,USD,2026-01-16,"MSFT(US5949181045) Cash Dividend USD 0.50 per Share",2.50\n'
+        "Deposits & Withdrawals,Data,USD,2026-01-02,Internal Transfer from U1111111,1000\n"
+        "Deposits & Withdrawals,Data,USD,2026-01-12,Electronic Fund Transfer,250\n"
+    )
+    if has_other_open_position:
+        transition += "Open Positions,Data,Summary,Stocks,USD,KO,2,60,60,120\n"
+
+    result = apply_import(transition, mode=ImportMode.MERGE, db_path=db)
+
+    holdings = {row.symbol: row.shares for row in workspace.portfolio.list_holdings()}
+    assert {symbol: holdings[symbol] for symbol in ("AAPL", "MSFT", "VZ")} == {
+        "AAPL": 10,
+        "MSFT": 5,
+        "VZ": 5,
+    }
+    assert holdings.get("KO") == (2 if has_other_open_position else None)
+    assert result.trades_imported == 1
+    assert result.dividends_imported == 1
+    january = next(row for row in workspace.deposits.list_deposits() if row.period_key == "2026-01")
+    assert january.deposit_usd == 250
+    if not has_other_open_position:
+        assert any("keeps existing holdings" in issue.message for issue in result.issues)
 
 
 def test_apply_import_without_open_positions(tmp_path: Path) -> None:
@@ -98,7 +157,22 @@ def test_apply_import_reports_progress(sample_csv: str, tmp_path: Path) -> None:
     assert steps
     assert steps[0][0].startswith("Parsing")
     assert steps[-1] == ("Import complete", 1.0)
+    assert any("Imported position AAPL" in message for message, _ in steps)
+    assert any("Processed trade" in message and "MSFT" in message for message, _ in steps)
+    assert any("Processed dividend" in message and "AAPL" in message for message, _ in steps)
     assert all(0.0 <= fraction <= 1.0 for _, fraction in steps)
+    fractions = [fraction for _, fraction in steps]
+    assert fractions == sorted(fractions)
+
+    messages = [message for message, _ in steps]
+    timeline_start = messages.index("Building continuous monthly timeline…")
+    timeline_end = messages.index("Syncing monthly dividend totals…")
+    timeline_steps = steps[timeline_start:timeline_end]
+    assert any(message.startswith("Loading price history (1/2)") for message, _ in timeline_steps)
+    assert any(message.startswith("Loading price history (2/2)") for message, _ in timeline_steps)
+    assert any(message.startswith("Valuing month (") for message, _ in timeline_steps)
+    assert any(message.startswith("Saving monthly values (") for message, _ in timeline_steps)
+    assert len({int(fraction * 100) for _, fraction in timeline_steps}) >= 5
 
 
 def test_replace_import_loads_holdings_and_receipts(tmp_path: Path, sample_csv: str) -> None:
@@ -410,9 +484,135 @@ def test_merge_drops_fully_sold_holding_keeps_history(tmp_path: Path) -> None:
     aapl_trades = [
         p for p in ctx.journal.list_purchases(portfolio_only=False) if p.symbol == "AAPL"
     ]
-    assert len(aapl_trades) == 3
+    assert len([row for row in aapl_trades if row.source == "ibkr"]) == 3
+    assert len([row for row in aapl_trades if row.source == "ibkr-open"]) == 1
     assert {p.side for p in aapl_trades} == {"buy", "sell"}
     assert len(ctx.receipts.list_for_symbol("AAPL")) == 1
+
+
+def test_import_backfills_reported_sale_profit_without_duplicating_trades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+    db = tmp_path / "portfolio.db"
+    header = (
+        "Statement,Data,Title,Activity Statement\n"
+        "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,Quantity,"
+        "T. Price,C. Price,Proceeds,Comm/Fee,Basis,Realized P/L,Execution ID\n"
+    )
+    first_sale = 'Trades,Data,Order,Stocks,USD,AAPL,"2025-03-02, 11:00:00",-2,100,100,200,-1,-210,'
+    second_sale = 'Trades,Data,Order,Stocks,USD,KO,"2025-03-02, 11:10:00",-1,70,70,70,-1,-69,'
+    missing = header + first_sale + ",\n" + second_sale + ",\n"
+    reported = (
+        header + first_sale + "-11,first\n" + second_sale + "0,second\n" + second_sale + ",\n"
+    )
+    first = apply_import(missing, mode=ImportMode.MERGE, db_path=db)
+    ctx = create_portfolio_context(db_path=db)
+    assert first.trades_imported == 2
+    before = ctx.journal_service.summarize_realized_sales()
+    assert before.pnl_usd is None
+    assert before.incomplete_lots == 2
+
+    for activity in (reported, missing, reported):
+        result = apply_import(activity, mode=ImportMode.MERGE, db_path=db)
+        assert result.accepted
+        assert result.trades_imported == 0
+        sales = ctx.journal_service.summarize_realized_sales()
+        assert sales.pnl_usd == -11.0
+        assert sales.reported_lots == 2
+        assert sales.incomplete_lots == 0
+        assert sum(row.shares or 0 for row in ctx.journal.list_purchases(portfolio_only=False)) == 3
+
+
+def test_realized_sales_combines_reported_losses_and_commission_adjusted_fifo(
+    tmp_path: Path,
+) -> None:
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    journal = ctx.journal
+    first, second, third, fourth, fifth = (date(2025, 3, day) for day in range(1, 6))
+    journal.add_purchase("AAA", first, 100, shares=2, commission_usd=2, source="ibkr")
+    journal.add_purchase("AAA", first, 150, shares=2, commission_usd=2, source="ibkr")
+    journal.sync_broker_fills("AAA", second, 130, side="sell", fills={"reported": (1, 1, -5)})
+    journal.add_purchase("AAA", third, 110, shares=2, commission_usd=2, source="ibkr", side="sell")
+    journal.add_purchase("AAA", fourth, 125, shares=3, source="ibkr", side="sell")
+    journal.add_purchase("AAA", fifth, 50, shares=3, source="ibkr")
+    journal.add_purchase("BBB", first, 20, shares=4, source="ibkr-open")
+    journal.add_purchase(
+        "BBB", second, 14, shares=2, commission_usd=0.5, source="ibkr", side="sell"
+    )
+    journal.add_purchase("CCC", first, 10, shares=2, source="ibkr")
+    journal.sync_broker_fills(
+        "CCC", second, 20, side="sell", fills={"reported": (1, 0, 3), "missing": (1, 0, None)}
+    )
+
+    sales = ctx.journal_service.summarize_realized_sales()
+
+    assert sales.pnl_usd == -48.50  # -5 reported, -34 FIFO, -12.50 opening basis, +3 partial.
+    assert sales.reported_lots == 1
+    assert sales.estimated_lots == 2
+    assert sales.incomplete_lots == 2
+    assert sales.estimates_using_opening_balance == 1
+
+
+def test_complete_snapshot_closes_missing_broker_holdings_and_preserves_history(
+    tmp_path: Path, sample_csv: str
+) -> None:
+    db = tmp_path / "portfolio.db"
+    apply_import(sample_csv, mode=ImportMode.REPLACE, db_path=db)
+    ctx = create_portfolio_context(db_path=db)
+    ctx.portfolio.upsert_holding("VZ", shares=5, avg_cost_per_share=40)
+    aapl_lots = [
+        row for row in ctx.journal.list_purchases(portfolio_only=False) if row.symbol == "AAPL"
+    ]
+    aapl_receipts = ctx.receipts.list_for_symbol("AAPL")
+    current = (
+        "Statement,Data,Title,Activity Statement\n"
+        "Account Information,Data,Account,U2222222\n"
+        "Open Positions,Data,Summary,Stocks,USD,MSFT,4,400,400,1600\n"
+    )
+
+    apply_import(current, mode=ImportMode.MERGE, db_path=db)
+    assert {h.symbol for h in ctx.portfolio.list_open_holdings()} == {"AAPL", "MSFT", "VZ"}
+
+    result = apply_import(current, mode=ImportMode.MERGE, db_path=db, reconcile_positions=True)
+
+    assert {h.symbol: h.shares for h in ctx.portfolio.list_open_holdings()} == {"MSFT": 4, "VZ": 5}
+    assert [
+        row for row in ctx.journal.list_purchases(portfolio_only=False) if row.symbol == "AAPL"
+    ] == aapl_lots
+    assert ctx.receipts.list_for_symbol("AAPL") == aapl_receipts
+    assert any(
+        issue.section == "Holdings reconciliation" and "AAPL" in issue.message
+        for issue in result.issues
+    )
+
+
+@pytest.mark.parametrize(
+    "incomplete_row",
+    [None, "AAPL,10,150,,1500", "AAPL,,150,150,1500", "AAPL,nan,150,150,1500", "AAPL"],
+)
+def test_reconcile_positions_rejects_missing_or_incomplete_snapshot(
+    tmp_path: Path, incomplete_row: str | None
+) -> None:
+    db = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=db)
+    ctx.portfolio.upsert_holding("AAPL", shares=10, avg_cost_per_share=150)
+    ctx.journal.add_purchase("AAPL", date(2025, 1, 1), 150, shares=10, source="ibkr")
+    activity = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Trades,Data,Order,Stocks,USD,MSFT,"2025-03-01, 11:00:00",5,400,2000,USD,-1.50\n'
+    )
+    if incomplete_row is not None:
+        activity += (
+            "Open Positions,Data,Summary,Stocks,USD,MSFT,5,400,400,2000\n"
+            f"Open Positions,Data,Summary,Stocks,USD,{incomplete_row}\n"
+        )
+
+    assert not preview_import(activity).can_reconcile_positions
+    result = apply_import(activity, mode=ImportMode.MERGE, db_path=db, reconcile_positions=True)
+
+    assert not result.wrote_data
+    assert {h.symbol: h.shares for h in ctx.portfolio.list_open_holdings()} == {"AAPL": 10}
 
 
 def test_merge_imports_trades_for_symbols_not_in_open_positions(tmp_path: Path) -> None:
@@ -548,6 +748,74 @@ def test_merge_same_file_twice_is_idempotent(tmp_path: Path, sample_csv: str) ->
     assert len(ctx.journal.list_purchases(portfolio_only=False)) == trades_after_first
     assert len(ctx.deposits.list_deposits()) == deposits_after_first
     assert first.trades_imported > 0
+
+
+@pytest.mark.parametrize("first_mode", [ImportMode.REPLACE, ImportMode.MERGE])
+def test_import_trade_fills_deduplicate_across_migrated_accounts(
+    tmp_path: Path, first_mode: ImportMode
+) -> None:
+    header = (
+        "Statement,Data,Title,Activity Statement\n"
+        "Account Information,Data,Account,{account}\n"
+        "Trades,Header,DataDiscriminator,Asset Category,Currency,Symbol,Date/Time,"
+        "Quantity,T. Price,Proceeds,Comm/Fee,IB Execution ID\n"
+    )
+
+    def trade(when: str, execution_id: str = "") -> str:
+        return f'Trades,Data,Order,Stocks,USD,AAPL,"{when}",3,150,-450,-1,{execution_id}\n'
+
+    first_trade = trade("2025-02-13, 09:30:00")
+    second_trade = trade("2025-02-13, 09:31:00")
+    first = header.format(account="U1111111") + first_trade + first_trade + second_trade
+    overlap = (
+        header.format(account="U2222222")
+        + trade("2025-02-13 09:30:00", "execution-1")
+        + trade("2025-02-13 09:30:00", "execution-3")
+    )
+    db = tmp_path / "portfolio.db"
+    assert preview_import(first).trade_count == 2
+
+    initial = apply_import(first, mode=first_mode, db_path=db)
+    assert (initial.trades_imported, initial.trade_rows_duplicates) == (2, 1)
+    after_transition = apply_import(overlap, mode=ImportMode.MERGE, db_path=db)
+    assert (after_transition.trades_imported, after_transition.trade_rows_duplicates) == (1, 1)
+
+    repeated = apply_import(overlap, mode=ImportMode.MERGE, db_path=db)
+    assert (repeated.trades_imported, repeated.trade_rows_duplicates) == (0, 2)
+    assert repeated.accepted
+    again = apply_import(first, mode=ImportMode.MERGE, db_path=db)
+    assert (again.trades_imported, again.trade_rows_duplicates) == (0, 3)
+
+    lots = create_portfolio_context(db_path=db).journal.list_purchases(portfolio_only=False)
+    assert len(lots) == 1
+    assert lots[0].shares == 9
+    assert lots[0].commission_usd == 3
+
+
+@pytest.mark.parametrize("known_quantity", [3, 5])
+def test_trade_merge_checks_overlap_with_legacy_journal_lot(
+    tmp_path: Path, known_quantity: int
+) -> None:
+    db = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=db)
+    ctx.journal.add_purchase(
+        "AAPL", date(2025, 2, 13), 150, shares=known_quantity, commission_usd=1, source="ibkr"
+    )
+    statement = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Trades,Data,Order,Stocks,USD,AAPL,"2025-02-13, 09:30:00",3,150,-450,USD,-1\n'
+    )
+    result = apply_import(statement, mode=ImportMode.MERGE, db_path=db)
+
+    assert result.trades_imported == 0
+    (lot,) = ctx.journal.list_purchases(portfolio_only=False)
+    assert lot.shares == known_quantity
+    if known_quantity == 3:
+        assert result.trade_rows_duplicates == 1
+        assert result.accepted
+    else:
+        assert result.trade_rows_duplicates == 0
+        assert any("may overlap" in issue.message for issue in result.issues)
 
 
 def test_merge_does_not_overwrite_manual_journal_row(tmp_path: Path) -> None:
@@ -693,3 +961,96 @@ def test_replace_failure_after_clear_restores_previous_portfolio(
     monthly = restored.dividends.list_dividends()
     assert len(monthly) == 1
     assert monthly[0].net_usd == 2.76
+
+
+def test_share_reconciliation_discloses_estimated_openings_and_negative_trade_net(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from services.ibkr_activity_parser import ImportIssueLevel
+
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+    statement = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Statement,Data,Period,"January 1, 2025 - December 31, 2025"\n'
+        "Open Positions,Data,Summary,Stocks,USD,SWKS,50,60,60,3000\n"
+        "Open Positions,Data,Summary,Stocks,USD,VSNT,4,40,40,160\n"
+        'Trades,Data,Order,Stocks,USD,SWKS,"2025-02-13, 09:30:00",30,60,1800,USD,-1.00\n'
+        'Trades,Data,Order,Stocks,USD,VSNT,"2025-03-01, 09:30:00",-0.08,40,3.2,USD,-0.01\n'
+    )
+    db = tmp_path / "portfolio.db"
+    result = apply_import(statement, mode=ImportMode.REPLACE, db_path=db)
+    relevant = [issue for issue in result.issues if issue.section == "Open Positions"]
+    swks = next(issue for issue in relevant if issue.message.startswith("SWKS:"))
+    vsnt = next(issue for issue in relevant if issue.message.startswith("VSNT:"))
+    assert swks.level == ImportIssueLevel.INFO
+    assert "20 estimated opening shares" in swks.message
+    assert vsnt.level == ImportIssueLevel.WARNING
+    assert "4.08 estimated opening shares" in vsnt.message
+    assert "corporate actions" in vsnt.message
+    assert "acquisition date is unverified" in vsnt.message
+    ctx = create_portfolio_context(db_path=db)
+    lots = [
+        row for row in ctx.journal.list_purchases(portfolio_only=False) if row.source == "ibkr-open"
+    ]
+    assert {lot.symbol: lot.shares for lot in lots} == pytest.approx({"SWKS": 20, "VSNT": 4.08})
+    apply_import(statement, mode=ImportMode.MERGE, db_path=db)
+    lots = [
+        row for row in ctx.journal.list_purchases(portfolio_only=False) if row.source == "ibkr-open"
+    ]
+    assert {lot.symbol: lot.shares for lot in lots} == pytest.approx({"SWKS": 20, "VSNT": 4.08})
+    assert len(lots) == 2
+
+
+def test_merge_conflicting_deposit_is_reported_without_overwriting_existing_amounts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+    db = tmp_path / "portfolio.db"
+    ctx = create_portfolio_context(db_path=db)
+    ctx.deposits.upsert_deposit(
+        year=2025,
+        month=1,
+        label="January 2025",
+        deposit_eur=1000,
+        deposit_usd=1200,
+        portfolio_eur=0,
+    )
+    content = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Statement,Data,Period,"January 1, 2025 - January 31, 2025"\n'
+        "Base Currency Exchange Rate,Data,EUR,0.6923077\n"
+        "Deposits & Withdrawals,Data,USD,2025-01-15,Electronic Fund Transfer,1300\n"
+    )
+    result = apply_import(content, mode=ImportMode.MERGE, db_path=db)
+    month = ctx.deposits.list_deposits()[0]
+    assert month.deposit_eur == pytest.approx(1000)
+    assert month.deposit_usd == pytest.approx(1200)
+    assert any("conflict across currencies" in issue.message for issue in result.issues)
+    assert not any("stored deposit" in issue.message for issue in result.issues)
+
+
+def test_later_statement_preserves_estimated_opening_date_for_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("services.fx_rate_service.load_eur_usd_market_series", lambda: [])
+    first = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Statement,Data,Period,"January 1, 2025 - December 31, 2025"\n'
+        "Open Positions,Data,Summary,Stocks,USD,SWKS,50,60,60,3000\n"
+        'Trades,Data,Order,Stocks,USD,SWKS,"2025-02-13, 09:30:00",30,60,1800,USD,-1.00\n'
+    )
+    later = (
+        "Statement,Data,Title,Activity Statement\n"
+        'Statement,Data,Period,"January 1, 2026 - December 31, 2026"\n'
+        "Open Positions,Data,Summary,Stocks,USD,SWKS,50,60,60,3000\n"
+    )
+    db = tmp_path / "portfolio.db"
+    apply_import(first, mode=ImportMode.REPLACE, db_path=db)
+    apply_import(later, mode=ImportMode.MERGE, db_path=db)
+    ctx = create_portfolio_context(db_path=db)
+    opening = [
+        row for row in ctx.journal.list_purchases(portfolio_only=False) if row.source == "ibkr-open"
+    ]
+    assert len(opening) == 1
+    assert opening[0].purchase_date == date(2025, 1, 1)
+    assert opening[0].shares == pytest.approx(20)

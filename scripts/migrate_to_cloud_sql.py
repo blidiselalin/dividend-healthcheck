@@ -37,8 +37,8 @@ def _sqlite_rows(conn: sqlite3.Connection, table: str) -> list[sqlite3.Row]:
 
 
 def _import_users(data_dir: Path) -> int:
-    from auth.user_store import _parse_dt
     from db.connection import ensure_schema, get_connection, use_cloud_sql
+    from db.parsing import parse_datetime
 
     if not use_cloud_sql():
         raise RuntimeError("DATABASE_URL must be set")
@@ -72,8 +72,8 @@ def _import_users(data_dir: Path) -> int:
                     row["email"],
                     row["name"],
                     row["picture_url"],
-                    _parse_dt(row["created_at"]),
-                    _parse_dt(row["last_login_at"]),
+                    parse_datetime(row["created_at"]),
+                    parse_datetime(row["last_login_at"]),
                     bool(row["is_active"]),
                     bool(row["is_admin"]),
                 ),
@@ -102,8 +102,8 @@ def _import_users(data_dir: Path) -> int:
                             row["picture_url"],
                             row["status"],
                             row["message"],
-                            _parse_dt(row["requested_at"]),
-                            _parse_dt(row["reviewed_at"]),
+                            parse_datetime(row["requested_at"]),
+                            parse_datetime(row["reviewed_at"]) if row["reviewed_at"] else None,
                             row["reviewed_by"],
                         ),
                     )

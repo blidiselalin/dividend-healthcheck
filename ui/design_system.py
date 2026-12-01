@@ -1606,16 +1606,6 @@ def render_metric_strip(
     render_html(_metric_grid_markup(items, highlight_all=highlight_all, strip=True))
 
 
-def render_surface_card(title: str, subtitle: str = "", *, body_html: str = "") -> None:
-    """Presentational surface card. Escape dynamic text before passing body_html."""
-    render_html(
-        f'<section class="ds-surface-card">'
-        f"{_section_header_markup(title, subtitle)}"
-        f"{body_html}"
-        f"</section>"
-    )
-
-
 def render_info_panel(message: str) -> None:
     render_html(f'<div class="ds-info-panel" role="note">{html.escape(message)}</div>')
 
@@ -1737,16 +1727,6 @@ def render_ticker_chips(items: list[tuple[str, str]], *, kind: str | None = None
     render_html(f'<div class="ds-chip-row">{chips}</div>')
 
 
-def render_status_ticker_chips(items: list[tuple[str, str, str]]) -> None:
-    """Render chips with per-item status: (symbol, detail, kind)."""
-    chips = "".join(
-        f'<span class="ds-chip ds-chip-{html.escape(kind if kind in {"watch", "risky", "healthy"} else "healthy")}">'
-        f"<strong>{html.escape(symbol)}</strong> {html.escape(detail)}</span>"
-        for symbol, detail, kind in items
-    )
-    render_html(f'<div class="ds-chip-row">{chips}</div>')
-
-
 def render_payout_list(rows: list[tuple[str, str, str]]) -> None:
     """Render payout rows: (symbol, amount, meta)."""
     body = "".join(
@@ -1757,16 +1737,6 @@ def render_payout_list(rows: list[tuple[str, str, str]]) -> None:
         for symbol, amount, meta in rows
     )
     render_html(f'<div class="ds-list-card">{body}</div>')
-
-
-def render_yield_zone_headline(zone: str, emoji: str, subtitle: str, *, color: str) -> None:
-    render_html(
-        f'<div class="ds-yield-zone-wrap">'
-        f'<p class="ds-yield-zone" style="color:{html.escape(color)}">'
-        f"{html.escape(emoji)} {html.escape(zone)}</p>"
-        f'<p class="ds-yield-zone-sub">{html.escape(subtitle)}</p>'
-        f"</div>"
-    )
 
 
 def render_yield_channel_summary(
@@ -1850,10 +1820,6 @@ def render_section_header(title: str, subtitle: str = "") -> None:
     render_html(_section_header_markup(title, subtitle))
 
 
-def render_metric_card(label: str, value: str, hint: str = "", *, highlight: bool = False) -> None:
-    render_html(_metric_card_markup(label, value, hint, highlight=highlight))
-
-
 def render_metric_grid(
     items: list[tuple[str, str, str] | tuple[str, str, str, bool]],
     *,
@@ -1913,25 +1879,6 @@ def render_health_panel(
     render_html(_health_panel_markup(label, reasons, title=title))
 
 
-def render_dividend_detail_block(
-    title: str,
-    subtitle: str,
-    health_label: str,
-    reasons: tuple[str, ...] | list[str],
-    metrics: list[tuple[str, str, str] | tuple[str, str, str, bool]],
-    *,
-    health_title: str = "Dividend health",
-) -> None:
-    """Header, health, and metric grid in one HTML block for stock detail."""
-    render_html(
-        f'<div class="ds-dividend-section">'
-        f"{_section_header_markup(title, subtitle)}"
-        f"{_health_panel_markup(health_label, reasons, title=health_title)}"
-        f"{_metric_grid_markup(metrics)}"
-        f"</div>"
-    )
-
-
 def render_app_footer(*, show_pricing_hint: bool = True) -> None:
     pricing = (
         "<p>Free during beta · Planned Pro: $5/mo or $40/yr (no Stripe yet).</p>"
@@ -1947,24 +1894,3 @@ def render_app_footer(*, show_pricing_hint: bool = True) -> None:
         f"<p>{html.escape(PRODUCT_NAME)} — dividend tracking and research only. Not financial advice.</p>"
         f"</footer>"
     )
-
-
-def wrap_table_container() -> None:
-    """No-op: table styling is applied via global CSS on stDataFrame."""
-
-
-def close_table_container() -> None:
-    """No-op: table styling is applied via global CSS on stDataFrame."""
-
-
-def sparkline_bars(values: list[float], *, max_height: int = 44) -> str:
-    if not values:
-        return ""
-    peak = max(values) or 1.0
-    bars = []
-    for value in values:
-        height = max(4, int((value / peak) * max_height))
-        bars.append(
-            f'<div class="cc-spark-bar" style="height:{height}px" title="${value:,.0f}"></div>'
-        )
-    return f'<div class="cc-sparkline" aria-hidden="true">{"".join(bars)}</div>'

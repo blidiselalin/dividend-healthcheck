@@ -70,7 +70,7 @@ def _log_process_boot() -> None:
 
 
 from auth.login_view import render_login_page
-from auth.settings import auth_required
+from auth.settings import auth_configured, auth_required
 from auth.test_user import test_user_session_active
 from auth.user_context import ensure_user_session
 from config import DATA_SOURCES
@@ -141,15 +141,16 @@ st.set_page_config(
 
 
 def _require_authentication() -> bool:
-    if test_user_session_active():
+    required = auth_required()
+    if required and not auth_configured():
+        render_login_page()
+        return False
+
+    if test_user_session_active() or not required:
         ensure_user_session()
         return True
 
-    if not auth_required():
-        ensure_user_session()
-        return True
-
-    if not st.user.is_logged_in:
+    if not getattr(st.user, "is_logged_in", False):
         logger.debug("Auth: not signed in")
         render_login_page()
         return False
@@ -235,14 +236,15 @@ def main() -> None:
     if not _require_authentication():
         st.stop()
 
-    sync_portfolio_session_with_db()
+    from services.deferred_startup import JOB_IBKR_IMPORT, _job_running
     from services.portfolio_session import is_demo_session, user_has_holdings_in_db
 
     apply_background_results()
     from services.portfolio_ui_cache import ensure_portfolio_session_loaded
 
-    if ensure_portfolio_session_loaded():
-        rows = st.session_state.get("portfolio_details_rows") or []
+    loaded = not _job_running(JOB_IBKR_IMPORT) and ensure_portfolio_session_loaded()
+    sync_portfolio_session_with_db()
+    if loaded and (rows := st.session_state.get("portfolio_details_rows")):
         logger.info("Portfolio session ready (%d holdings)", len(rows))
 
     schedule_startup_tasks(
@@ -250,7 +252,8 @@ def main() -> None:
         has_holdings=user_has_holdings_in_db(),
     )
     # Follow backend price schedule even when optional auto-background tasks are off.
-    schedule_scheduled_price_ui_sync_if_needed()
+    if not _job_running(JOB_IBKR_IMPORT):
+        schedule_scheduled_price_ui_sync_if_needed()
     boot = _startup_db_light()
     st.session_state["db_price_refresh_stats"] = boot
     st.session_state["market_db_status"] = boot.get("market_db") or {}

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
+from math import isfinite
 from typing import TYPE_CHECKING, Any
 
 from data_ingestion.portfolio_store import PortfolioHolding
@@ -38,11 +39,6 @@ class MonthDividendCash:
     payer_count: int
     source: str
     net_is_estimate: bool = False
-
-
-def _symbol_keys(symbol: str) -> set[str]:
-    sym = symbol.strip().upper()
-    return {sym, symbol.strip()}
 
 
 def resolve_dividend_documents(
@@ -99,72 +95,39 @@ def resolve_month_dividend_cash(
     through: date,
     holdings: list[PortfolioHolding],
     vector_docs: dict[str, StockDocument],
+    receipt_store: Any | None = None,
 ) -> MonthDividendCash:
-    """
-    Gross/net cash for one month through ``through``.
-
-    Posted receipts are the received total for the symbols in ``holdings``.
-    Library history is an estimate used only when that month has no receipts.
-    """
+    """Use posted receipts for open holdings, or estimate a month without receipts."""
     from services.portfolio_month_dividends import (
-        _resolve_month_gross_and_net,
         compute_month_received_from_holdings,
-        gross_paid_in_calendar_month,
-        net_paid_from_receipts,
+        net_received_through,
+        receipt_totals_for_month,
     )
 
+    holdings = [holding for holding in holdings if holding.shares > 0]
     open_symbols = {holding.symbol.strip().upper() for holding in holdings}
-    symbol_filter = open_symbols or None
-    db_gross, db_count = gross_paid_in_calendar_month(
-        year,
-        month,
-        through=through,
-        symbols=symbol_filter,
+    if not open_symbols:
+        return MonthDividendCash(gross_usd=0.0, net_usd=None, payer_count=0, source="none")
+    gross, payer_count, net = receipt_totals_for_month(
+        year, month, through=through, store=receipt_store, symbols=open_symbols
     )
-    computed_gross = 0.0
-    computed_count = 0
-    if holdings:
-        computed_gross, computed_count = compute_month_received_from_holdings(
-            holdings,
-            vector_docs,
-            reference_date=through,
+    if payer_count:
+        return MonthDividendCash(
+            gross_usd=gross, net_usd=net, payer_count=payer_count, source="receipts"
         )
-    receipt_net = (
-        net_paid_from_receipts(
-            year,
-            month,
-            through=through,
-            symbols=symbol_filter,
+
+    computed_gross, computed_count = compute_month_received_from_holdings(
+        holdings, vector_docs, reference_date=through
+    )
+    if computed_gross > 0 and computed_count:
+        return MonthDividendCash(
+            gross_usd=computed_gross,
+            net_usd=net_received_through(computed_gross, year=year),
+            payer_count=computed_count,
+            source="computed",
+            net_is_estimate=True,
         )
-        if db_count > 0
-        else None
-    )
-
-    gross, payer_count, net, net_is_estimate = _resolve_month_gross_and_net(
-        year=year,
-        month=month,
-        through=through,
-        db_gross=db_gross,
-        db_count=db_count,
-        computed_gross=computed_gross,
-        computed_count=computed_count,
-        receipt_net=receipt_net,
-    )
-
-    if db_count > 0:
-        source = "receipts"
-    elif computed_count > 0 and computed_gross > 0:
-        source = "computed"
-    else:
-        source = "none"
-
-    return MonthDividendCash(
-        gross_usd=gross,
-        net_usd=net,
-        payer_count=payer_count,
-        source=source,
-        net_is_estimate=net_is_estimate,
-    )
+    return MonthDividendCash(gross_usd=0.0, net_usd=None, payer_count=0, source="none")
 
 
 def build_merged_dividend_income_records(
@@ -195,8 +158,11 @@ def build_merged_dividend_income_records(
     income_store = store or ctx.dividends
     receipts = receipt_store or ctx.receipts
     holdings = holdings if holdings is not None else ctx.portfolio.list_open_holdings()
+    today = date.today()
     by_key: dict[str, MonthlyNetDividend] = {
-        item.period_key: item for item in income_store.list_dividends()
+        item.period_key: item
+        for item in income_store.list_dividends()
+        if (item.year, item.month) <= (today.year, today.month)
     }
 
     def _upsert_month(year: int, month: int, gross: float, net: float | None = None) -> None:
@@ -213,7 +179,7 @@ def build_merged_dividend_income_records(
         existing = by_key.get(key)
         if (
             existing is not None
-            and existing.gross_usd >= gross - 0.01
+            and abs(existing.gross_usd - gross) <= 0.01
             and abs(existing.net_usd - net) <= 0.01
         ):
             return
@@ -228,9 +194,9 @@ def build_merged_dividend_income_records(
             tax_withheld_usd=round(gross - net, 2),
         )
 
-    gross_totals = receipts.monthly_gross_totals(posted_cash_only=True)
+    gross_totals = receipts.monthly_gross_totals(posted_cash_only=True, through=today)
     net_totals = (
-        receipts.monthly_net_totals(posted_cash_only=True)
+        receipts.monthly_net_totals(posted_cash_only=True, through=today)
         if hasattr(receipts, "monthly_net_totals")
         else {}
     )
@@ -239,7 +205,6 @@ def build_merged_dividend_income_records(
 
     if holdings:
         docs, _ = resolve_dividend_documents(holdings, preload)
-        today = date.today()
         recent_months = [(today.year, today.month)]
         if today.month == 1:
             recent_months.append((today.year - 1, 12))
@@ -268,48 +233,26 @@ def build_merged_dividend_income_records(
     return sorted(by_key.values(), key=lambda item: (item.year, item.month))
 
 
-def ensure_dividend_cash_materialized(*, force_sync: bool = False) -> bool:
-    """
-    Populate ``dividend_receipts`` / ``net_dividends`` when recent months are empty.
-
-    Returns True when a background sync was scheduled or ran inline.
-    Skips when IBKR import or a prior sync already stored receipts or monthly totals.
-    """
+def ensure_dividend_cash_materialized() -> bool:
+    """Schedule a background sync when dividend history is empty and auto-sync is enabled."""
+    from services.background_task_prefs import auto_background_tasks_enabled
+    from services.deferred_startup import schedule_forced_dividend_sync
     from services.portfolio_context import create_portfolio_context
-    from services.portfolio_month_dividends import gross_paid_in_calendar_month
+
+    if not auto_background_tasks_enabled():
+        return False
 
     ctx = create_portfolio_context()
-    holdings = ctx.portfolio.list_open_holdings()
-    if not holdings:
+    open_symbols = {holding.symbol for holding in ctx.portfolio.list_open_holdings()}
+    if not open_symbols:
+        return False
+    if ctx.receipts.monthly_gross_totals(symbols=open_symbols) or any(
+        item.gross_usd > 0 for item in ctx.dividends.list_dividends()
+    ):
         return False
 
-    today = date.today()
-    open_symbols = {holding.symbol.strip().upper() for holding in holdings}
-    _, receipt_count = gross_paid_in_calendar_month(
-        today.year,
-        today.month,
-        through=today,
-        store=ctx.receipts,
-        symbols=open_symbols or None,
-    )
-    has_receipt_history = bool(
-        ctx.receipts.monthly_gross_totals(symbols=open_symbols or None),
-    )
-    has_stored = any(item.gross_usd > 0 for item in ctx.dividends.list_dividends())
-
-    if not force_sync and (receipt_count > 0 or has_receipt_history or has_stored):
-        return False
-
-    try:
-        from services.deferred_startup import schedule_forced_dividend_sync
-
-        schedule_forced_dividend_sync()
-        return True
-    except ImportError:
-        from services.portfolio_dividend_sync_service import sync_received_dividends
-
-        sync_received_dividends(fetch_remote=force_sync)
-        return True
+    schedule_forced_dividend_sync()
+    return True
 
 
 def collect_dividend_data_warnings(
@@ -319,7 +262,7 @@ def collect_dividend_data_warnings(
     *,
     rows: list[PortfolioDetailRow] | None = None,
 ) -> list[DividendDataWarning]:
-    """Symbols missing payment history or relying on metadata-only estimates."""
+    """Find missing payment history for holdings with evidence of a payout."""
     warnings: list[DividendDataWarning] = []
     row_by_ticker = {row.ticker.strip().upper(): row for row in (rows or [])}
 
@@ -329,59 +272,32 @@ def collect_dividend_data_warnings(
         document = vector_docs.get(sym) or vector_docs.get(holding.symbol)
         row = row_by_ticker.get(sym)
 
-        if status and getattr(status, "uses_metadata_fallback", False):
-            message = status.missing_message or (
-                f"{sym}: no payment history in library — using annual dividend estimate only."
+        if document and any(
+            isfinite(record.amount) and record.amount > 0
+            for record in document.dividend_history or ()
+        ):
+            continue
+
+        annual_dividend = document.annual_dividend if document else None
+        expects_dividend = (
+            (status is not None and status.uses_metadata_fallback)
+            or (annual_dividend is not None and isfinite(annual_dividend) and annual_dividend > 0)
+            or (row is not None and (row.annual_income or 0) > 0)
+        )
+        if expects_dividend:
+            message = (
+                status.missing_message if status and status.uses_metadata_fallback else None
+            ) or (
+                f"{sym}: forward income uses an annual dividend estimate without dated "
+                "payment history."
             )
             warnings.append(DividendDataWarning(symbol=sym, level="metadata_only", message=message))
-            continue
-
-        history = document.dividend_history if document else None
-        history_count = len(history) if history else 0
-        if history_count == 0:
-            row_status = getattr(row, "dividend_data_status", None) if row else None
-            if row_status and "annual dividend estimate" in row_status.lower():
-                warnings.append(
-                    DividendDataWarning(
-                        symbol=sym,
-                        level="metadata_only",
-                        message=row_status,
-                    )
-                )
-            elif (row and (row.annual_income or 0) > 0) or (
-                status and getattr(status, "uses_metadata_fallback", False)
-            ):
-                warnings.append(
-                    DividendDataWarning(
-                        symbol=sym,
-                        level="metadata_only",
-                        message=(
-                            f"{sym}: forward income uses metadata but no dated payment "
-                            "history is stored — monthly cash may show $0."
-                        ),
-                    )
-                )
-            else:
-                message = (
-                    status.missing_message
-                    if status and status.missing_message
-                    else (
-                        f"{sym}: no dividend payment history in market library, Postgres, "
-                        "Nasdaq, or Yahoo — sync or import may be required."
-                    )
-                )
-                warnings.append(
-                    DividendDataWarning(symbol=sym, level="missing_history", message=message)
-                )
-            continue
-
-        if status and status.missing_message and not status.has_dividend_history:
+        elif holding.dividends_paid > 0:
+            message = (status.missing_message if status else None) or (
+                f"{sym}: dividend cash was recorded but no market payment history is available."
+            )
             warnings.append(
-                DividendDataWarning(
-                    symbol=sym,
-                    level="missing_history",
-                    message=status.missing_message,
-                )
+                DividendDataWarning(symbol=sym, level="missing_history", message=message)
             )
 
     return warnings

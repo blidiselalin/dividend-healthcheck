@@ -15,6 +15,7 @@ from data_ingestion.models import DataSource, DividendRecord, PriceHistory
 from data_ingestion.providers._numeric import as_float, as_percent, parse_unix_date
 from data_ingestion.providers.base import StockDataProvider
 from data_ingestion.providers.snapshot import StockSnapshot
+from data_ingestion.sp500_universe import yahoo_ticker
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +54,7 @@ class YahooFinanceProvider(BaseFetcher, StockDataProvider):
         symbol = symbol.upper().strip()
         self._rate_limit()
         try:
-            ticker = yf.Ticker(symbol)
+            ticker = yf.Ticker(yahoo_ticker(symbol))
             info = self._info(ticker)
             if not info:
                 return None

@@ -28,27 +28,36 @@ def store_portfolio_payload(
     preload: PortfolioAnalysisPreload,
     *,
     analysis_ready: bool = True,
+    loaded_at: datetime | None = None,
 ) -> None:
     """Keep portfolio session state in sync with the risk monitor."""
     from services.portfolio_open_holdings import (
         filter_open_portfolio_rows,
+        open_portfolio_symbols,
         trim_preload_for_symbols,
     )
+    from services.portfolio_session import is_demo_session
 
-    active_rows = filter_open_portfolio_rows(
-        rows,
-        allowed_symbols={row.ticker for row in rows if row.shares > 0},
+    allowed = (
+        {row.ticker for row in rows if row.shares > 0}
+        if is_demo_session()
+        else open_portfolio_symbols()
     )
+    active_rows = filter_open_portfolio_rows(rows, allowed_symbols=allowed)
     active_symbols = {row.ticker for row in active_rows}
     trimmed_preload = trim_preload_for_symbols(preload, active_symbols)
-    st.session_state["portfolio_details_rows"] = list(active_rows)
+    previous = st.session_state.get("portfolio_details_rows") or []
+    if {row.ticker for row in previous} != active_symbols:
+        for key in ("_month_paid_cache", "_month_paid_cache_day", "_month_paid_cache_fp"):
+            st.session_state.pop(key, None)
+    st.session_state["portfolio_details_rows"] = active_rows
     st.session_state["portfolio_stock_cache"] = trimmed_preload.stock_data
     st.session_state["portfolio_yield_cache"] = trimmed_preload.yield_channels
     st.session_state["portfolio_vector_docs"] = trimmed_preload.vector_docs
     st.session_state["portfolio_dividend_statuses"] = trimmed_preload.dividend_statuses or {}
-    st.session_state["portfolio_details_time"] = datetime.now()
-    st.session_state["portfolio_analysis_ready"] = analysis_ready
-    st.session_state["portfolio_show_analysis"] = True
+    st.session_state["portfolio_details_time"] = loaded_at or datetime.now()
+    st.session_state["portfolio_analysis_ready"] = analysis_ready and bool(active_rows)
+    st.session_state["portfolio_show_analysis"] = bool(active_rows)
     save_session_cache()
 
 
@@ -73,11 +82,17 @@ def get_cached_attention_summary() -> AttentionSummary | None:
     summary = normalize_attention_summary(st.session_state.get(SESSION_SUMMARY_KEY))
     if summary is None:
         return None
-    session_rows = st.session_state.get("portfolio_details_rows")
-    if session_rows:
-        allowed = {row.ticker for row in session_rows if row.shares > 0}
-    else:
-        allowed = open_portfolio_symbols()
+    from services.portfolio_session import is_demo_session
+
+    allowed = (
+        {
+            row.ticker
+            for row in st.session_state.get("portfolio_details_rows") or []
+            if row.shares > 0
+        }
+        if is_demo_session()
+        else open_portfolio_symbols()
+    )
     return filter_attention_summary(summary, allowed_symbols=allowed)
 
 

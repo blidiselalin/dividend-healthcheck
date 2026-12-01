@@ -209,7 +209,7 @@ DIVIDEND_ARISTOCRATS: Final[list[str]] = [
 # Combined list for full analysis (frozen for immutability)
 ALL_DIVIDEND_STOCKS: Final[list[str]] = sorted(set(DIVIDEND_KINGS + DIVIDEND_ARISTOCRATS))
 DIVIDEND_SYMBOLS_SET: Final[frozenset[str]] = frozenset(ALL_DIVIDEND_STOCKS)
-DELISTED_SYMBOLS: Final[frozenset[str]] = frozenset()
+DELISTED_SYMBOLS: Final[frozenset[str]] = frozenset({"WBA"})
 
 
 # =============================================================================

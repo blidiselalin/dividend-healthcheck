@@ -428,3 +428,9 @@ class PortfolioStore:
             else:
                 cursor = connection.execute("DELETE FROM holdings")
             return int(cursor.rowcount or 0)
+
+
+def open_portfolio_symbols(db_path: Path | None = None) -> set[str]:
+    """Tickers with an open position in the current portfolio."""
+    store = PortfolioStore(db_path=db_path, seed=False)
+    return {holding.symbol for holding in store.list_open_holdings()}

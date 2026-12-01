@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
+from datetime import date
 from typing import TYPE_CHECKING
 
 import streamlit as st
 
+from services.portfolio_context import create_portfolio_context
 from services.portfolio_details_service import PortfolioDetailRow, PortfolioDetailsService
 from services.portfolio_holdings_summary import HoldingsSummary, compute_holdings_summary
 from ui.design_system import (
@@ -226,8 +228,10 @@ def render_holdings_summary(
     cards.append(
         (
             "Total value",
-            f"${metrics.total_value_usd:,.2f}",
-            "Open equity × live/library price (cash excluded)",
+            f"${metrics.total_value_usd:,.2f}"
+            if metrics.positions > len(metrics.unpriced_symbols)
+            else "—",
+            "Market value of priced positions · cash excluded",
             True,
         )
     )
@@ -257,15 +261,48 @@ def render_holdings_summary(
     cards.append(
         (
             "Unrealized G/L",
-            f"${metrics.unrealized_gl_usd:+,.2f}",
-            _format_delta(metrics.unrealized_gl_usd, metrics.unrealized_gl_pct),
+            f"${metrics.unrealized_gl_usd:+,.2f}" if metrics.unrealized_gl_usd is not None else "—",
+            _format_delta(metrics.unrealized_gl_usd, metrics.unrealized_gl_pct)
+            if metrics.unrealized_gl_usd is not None
+            else "No current prices",
             True,
         )
     )
 
+    ctx = create_portfolio_context()
+    posted_dividends = ctx.receipts.monthly_net_totals(through=date.today())
+    sales = ctx.journal_service.summarize_realized_sales()
+    if posted_dividends:
+        cards.append(
+            (
+                "Net dividends received",
+                f"${sum(posted_dividends.values()):,.2f}",
+                "Posted cash after withholding · all imported dates",
+                True,
+            )
+        )
+    sale_coverage = (
+        (sales.reported_lots, "IBKR-reported"),
+        (sales.estimated_lots, "FIFO estimates"),
+        (sales.estimates_using_opening_balance, "using estimated opening balances"),
+        (sales.incomplete_lots, "with incomplete data"),
+    )
+    sale_hint = " · ".join(f"{count} {label}" for count, label in sale_coverage if count)
+    if sale_hint:
+        sale_pnl = sales.pnl_usd
+        value = (
+            f"{'-' if sale_pnl < 0 else '+'}${abs(sale_pnl):,.2f}" if sale_pnl is not None else "—"
+        )
+        cards.append(("Realized sales P/L", value, sale_hint, True))
+
     render_home_panel(
         "Portfolio snapshot",
-        "Market value and unrealized performance for open positions.",
+        "Open positions and realized amounts from your import history.",
         cards,
     )
+    if metrics.unpriced_symbols:
+        st.caption(
+            "Market value and unrealized P/L exclude positions without a price: "
+            + ", ".join(metrics.unpriced_symbols)
+        )
     return metrics

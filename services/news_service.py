@@ -327,6 +327,8 @@ class NewsService:
 
     def _fetch_yahoo_finance(self, symbol: str, days: int, max_results: int) -> list[NewsArticle]:  # noqa: C901
         """Fetch news from Yahoo Finance."""
+        from utils.yfinance_compat import yahoo_network_errors
+
         articles = []
 
         try:
@@ -389,8 +391,8 @@ class NewsService:
                 if len(articles) >= max_results:
                     break
 
-        except requests.exceptions.RequestException as e:
-            logger.debug(f"Yahoo Finance news fetch error for {symbol}: {e}")
+        except yahoo_network_errors() as exc:
+            logger.debug("Yahoo Finance news fetch error for %s: %s", symbol, exc)
 
         return articles
 

@@ -27,6 +27,7 @@ logger = get_logger("dividendscope.portfolio")
 
 # Discard cached portfolio snapshots older than this (or when library is newer).
 MAX_PORTFOLIO_CACHE_AGE = timedelta(hours=24)
+PORTFOLIO_CACHE_VERSION = 3
 
 # Dividend receipt sync is heavy (history per holding); run at most this often on app open.
 DIVIDEND_SYNC_INTERVAL = timedelta(hours=6)
@@ -183,7 +184,7 @@ def _write_session_cache() -> None:
     # Serialise only JSON-safe fields.  Complex analysis objects (stock_cache,
     # yield_cache, vector_docs) are excluded; they are rebuilt lazily on next load.
     bundle: dict[str, Any] = {
-        "version": 2,
+        "version": PORTFOLIO_CACHE_VERSION,
         "saved_at": datetime.now().isoformat(timespec="seconds"),
         "rows": [_row_to_dict(row) for row in rows],
         "attention_summary": st.session_state.get(SESSION_SUMMARY_KEY),
@@ -321,29 +322,37 @@ def hydrate_session_from_disk() -> bool:  # noqa: C901
             _schedule_portfolio_warm_from_empty_cache()
         return False
 
-    fp_mismatch = False
+    if bundle.get("version") != PORTFOLIO_CACHE_VERSION:
+        logger.info(
+            "Portfolio UI cache predates the dividend calculation update; loading current holdings."
+        )
+        from services.deferred_startup import schedule_portfolio_refresh
+
+        schedule_portfolio_refresh(live_prices=False)
+        return False
+
     try:
         from utils.portfolio_db import compute_portfolio_db_fingerprint
 
         current_fp = compute_portfolio_db_fingerprint(use_cache=True)
         bundle_fp = bundle.get("db_fingerprint")
         if bundle_fp and bundle_fp != current_fp:
-            fp_mismatch = True
-            logger.info("Portfolio UI cache fingerprint mismatch; showing cached rows.")
-            _schedule_hydrate_background_work(library_reload=False)
+            logger.info("Portfolio UI cache does not match the database; loading current holdings.")
+            from services.deferred_startup import schedule_portfolio_refresh
+
+            schedule_portfolio_refresh(live_prices=False)
+            return False
     except (SQLiteError, PostgresError, OSError) as exc:
         logger.debug("Portfolio DB fingerprint check skipped during hydrate: %s", exc)
 
-    if cache_is_stale(bundle) or fp_mismatch:
-        if cache_is_stale(bundle):
-            logger.info(
-                "Portfolio UI cache stale (saved_at=%s); utilizing as "
-                "fallback and scheduling background reload",
-                bundle.get("saved_at", "?"),
-            )
+    if cache_is_stale(bundle):
+        logger.info(
+            "Portfolio UI cache stale (saved_at=%s); utilizing as "
+            "fallback and scheduling background reload",
+            bundle.get("saved_at", "?"),
+        )
         st.session_state["_portfolio_stale_cache_loaded"] = True
-        if cache_is_stale(bundle) and not fp_mismatch:
-            _schedule_hydrate_background_work(library_reload=True)
+        _schedule_hydrate_background_work(library_reload=True)
 
     return _apply_disk_bundle(bundle, cache_path=cache_path)
 
@@ -510,6 +519,7 @@ def compute_fast_portfolio_payload(
     rows, preload = PortfolioDetailsService().build_rows_with_cache(
         use_live_prices=False,
         preload_analysis=False,
+        **({"progress_callback": progress_callback} if progress_callback else {}),
     )
     if progress_callback:
         progress_callback(0.9, f"{len(rows)} holdings ready")
@@ -533,6 +543,7 @@ def compute_live_portfolio_payload(
     rows, preload = PortfolioDetailsService().build_rows_with_cache(
         use_live_prices=True,
         preload_analysis=True,
+        **({"progress_callback": progress_callback} if progress_callback else {}),
     )
     if progress_callback:
         progress_callback(0.95, f"{len(rows)} holdings refreshed")
@@ -557,6 +568,7 @@ def compute_live_prices_payload(
     rows, preload = PortfolioDetailsService().build_rows_with_cache(
         use_live_prices=True,
         preload_analysis=False,
+        **({"progress_callback": progress_callback} if progress_callback else {}),
     )
     if progress_callback:
         progress_callback(0.95, f"{len(rows)} holdings refreshed")
@@ -569,34 +581,6 @@ def compute_live_prices_payload(
     }
 
 
-def ensure_portfolio_yield_preload() -> bool:
-    """Load yield-channel charts when the table was fast-loaded without them."""
-    import streamlit as st
-
-    if st.session_state.get("portfolio_analysis_ready"):
-        return False
-    rows = st.session_state.get("portfolio_details_rows")
-    if not rows:
-        return False
-
-    symbols = [row.ticker for row in rows]
-    stock_cache = st.session_state.get("portfolio_stock_cache") or {}
-    vector_docs = st.session_state.get("portfolio_vector_docs") or {}
-    payload = compute_yield_preload_payload(symbols, stock_cache, vector_docs)
-    st.session_state["portfolio_yield_cache"] = payload["yield_channels"]
-    st.session_state["portfolio_stock_cache"] = payload["stock_data"]
-    st.session_state["portfolio_vector_docs"] = payload["vector_docs"]
-    st.session_state["portfolio_dividend_statuses"] = payload.get("dividend_statuses") or {}
-    st.session_state["portfolio_analysis_ready"] = True
-    st.session_state.pop("portfolio_fast_loaded", None)
-    save_session_cache(force=True)
-    logger.info(
-        "Portfolio yield charts preloaded (%d channels)",
-        len(payload["yield_channels"]),
-    )
-    return True
-
-
 def clear_session_cache() -> None:
     """Remove on-disk cache (e.g. after portfolio structure changes)."""
     try:
@@ -605,47 +589,3 @@ def clear_session_cache() -> None:
             cache_path.unlink()
     except OSError as exc:
         logger.warning("Could not clear portfolio UI cache: %s", exc)
-
-
-def refresh_portfolio_after_library_update() -> bool:
-    """
-    Reload portfolio live data once when the market library is newer than the UI cache.
-
-    Returns True when a reload was performed.
-    """
-    import streamlit as st
-
-    from services.portfolio_session import is_demo_session, user_has_holdings_in_db
-
-    if is_demo_session() or not user_has_holdings_in_db():
-        return False
-    if st.session_state.get("portfolio_details_rows"):
-        return False
-    if st.session_state.get("_portfolio_library_sync_done"):
-        return False
-
-    library_at = market_library_latest_update()
-    if library_at is None:
-        return False
-
-    cache_path = _cache_path()
-    if cache_path.is_file():
-        try:
-            with cache_path.open("r", encoding="utf-8") as handle:
-                bundle = json.load(handle)
-            if not cache_is_stale(bundle):
-                return False
-        except (json.JSONDecodeError, OSError) as exc:
-            logger.debug("Could not read portfolio UI cache for staleness check: %s", exc)
-            clear_session_cache()
-
-    try:
-        from ui.portfolio_sidebar import _reload_live_data
-
-        logger.info("Auto-reloading portfolio after market library update")
-        _reload_live_data()
-        st.session_state["_portfolio_library_sync_done"] = True
-        return True
-    except (ImportError, AttributeError) as exc:
-        logger.warning("Auto portfolio reload failed: %s", exc)
-        return False

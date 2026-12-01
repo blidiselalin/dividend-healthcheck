@@ -17,7 +17,7 @@ import os
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +96,7 @@ _SCORE_LIMITS = {
 }
 _LABELS = {
     "valuation_view": {
+        "Insufficient evidence",
         "Exceptional Value",
         "Attractive",
         "Fair Value",
@@ -129,47 +130,204 @@ def screen_prompt() -> str:
     return _PROMPT_PATH.read_text(encoding="utf-8")
 
 
+def _candidate_exclusion(document: Any, *, as_of: date) -> str | None:
+    name = str(getattr(document, "name", "") or "").lower()
+    if any(word in name for word in ("etf", "fund", "preferred", "acquisition corp", "spac")):
+        return "Non-common security"
+    symbol = str(getattr(document, "symbol", "") or "").upper()
+    exchange = str(getattr(document, "exchange", "") or "").upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", symbol):
+        return "Invalid ticker"
+    if exchange not in {"NYSE", "NASDAQ", "NYQ", "NMS", "NGM", "NCM", "ASE", "AMEX"}:
+        return "Unsupported or missing exchange"
+    cap = _num(getattr(document, "market_cap", None))
+    price = _num(getattr(document, "current_price", None))
+    if cap is None or cap <= _MIN_MARKET_CAP:
+        return "Market cap missing or not above $2B"
+    if price is None or price <= 0:
+        return "Price missing or not positive"
+    dividend = _dividend_yield(document)
+    if dividend is None or dividend <= 0:
+        return "Dividend yield missing or not positive"
+    if getattr(document, "currency", "USD") != "USD":
+        return "Unsupported or missing currency"
+    try:
+        snapshot = parse_optional_date(getattr(document, "last_updated", None))
+    except (ValueError, TypeError):
+        return "Invalid snapshot date"
+    if snapshot is None or not 0 <= (as_of - snapshot).days <= 7:
+        return "Missing, stale or future-dated snapshot"
+    return None
+
+
+def prescreen_evidence(
+    document: Any, *, as_of: date | None = None
+) -> tuple[int, int, list[str], list[str], list[str]]:
+    """Rank disclosed indicators only; this is not a valuation or investment score."""
+    packet = candidate_packet(document, as_of=as_of)
+    points = 0
+    known = 0
+    positives: list[str] = []
+    needs_review: list[str] = []
+    missing: list[str] = []
+    checks = (
+        ("dividend_cagr_5y_pct", 20, lambda value: value >= 8),
+        ("dividend_growth_years", 10, lambda value: value >= 10),
+        ("payout_ratio_pct", 10, lambda value: 0 <= value < 50),
+        ("fcf_payout_ratio_pct", 10, lambda value: 0 <= value < 60),
+        ("revenue_growth_yoy_pct", 5, lambda value: value > 0),
+        ("eps_growth_yoy_pct", 5, lambda value: value > 0),
+        ("fcf_growth_yoy_pct", 5, lambda value: value > 0),
+        ("roe_pct", 5, lambda value: value > 0),
+        ("debt_to_ebitda", 5, lambda value: 0 <= value <= 3),
+        ("total_return_5y_pct", 5, lambda value: value > 0),
+    )
+    sector = str(packet.get("sector") or "").lower()
+    industry = str(packet.get("industry") or "").lower()
+    for name, weight, qualifies in checks:
+        value = _num(packet.get(name))
+        if name == "debt_to_ebitda" and ("real estate" in sector or "reit" in industry):
+            value = None
+        if value is None:
+            missing.append(name)
+        else:
+            known += 1
+            if qualifies(value):
+                points += weight
+                positives.append(f"{name}={value:g}")
+            else:
+                needs_review.append(f"{name}={value:g}")
+    return points, known, positives, needs_review, missing
+
+
 def select_screen_candidates(
-    documents: list[Any], *, limit: int = 40, held_symbols: set[str] | None = None
+    documents: list[Any],
+    *,
+    limit: int = 40,
+    held_symbols: set[str] | None = None,
+    as_of: date | None = None,
 ) -> list[Any]:
-    """US-listed common stocks above $2B. Highest stored dividend CAGR first."""
+    """Apply eligibility and a transparent multi-factor pre-screen before model review."""
     kept: dict[str, Any] = {}
+    screen_date = as_of or date.today()
     for document in documents:
-        name = str(getattr(document, "name", "") or "").lower()
-        if any(word in name for word in ("etf", "fund", "preferred", "acquisition corp", "spac")):
-            continue
-        symbol = str(getattr(document, "symbol", "") or "").upper()
-        exchange = str(getattr(document, "exchange", "") or "").upper()
-        if not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,14}", symbol):
-            continue
-        if exchange not in {"NYSE", "NASDAQ", "NYQ", "NMS", "NGM", "NCM", "ASE", "AMEX"}:
-            continue
-        cap = _num(getattr(document, "market_cap", None))
-        price = _num(getattr(document, "current_price", None))
-        dividend = _dividend_yield(document)
-        if cap is None or cap < _MIN_MARKET_CAP or price is None or price < 5:
-            continue
-        if dividend is None or dividend <= 0 or getattr(document, "currency", "USD") != "USD":
-            continue
-        try:
-            snapshot = parse_optional_date(getattr(document, "last_updated", None))
-        except (ValueError, TypeError):
-            continue
-        if snapshot is None or not 0 <= (date.today() - snapshot).days <= 7:
-            continue
-        kept[symbol] = document
+        if _candidate_exclusion(document, as_of=screen_date) is None:
+            kept[str(document.symbol).upper()] = document
     ordered = sorted(
         kept.values(),
         key=lambda item: (
             str(item.symbol).upper() not in (held_symbols or set()),
-            -(_num(getattr(item, "dividend_cagr_5y", None)) or 0),
-            -(_num(getattr(item, "dividend_streak_years", None)) or 0),
+            -prescreen_evidence(item, as_of=screen_date)[0],
+            -prescreen_evidence(item, as_of=screen_date)[1],
             str(item.symbol).upper(),
         ),
     )
     return ordered[
         : max(limit, sum(str(item.symbol).upper() in (held_symbols or set()) for item in ordered))
     ]
+
+
+def prepare_sp500_screen(
+    *, on_progress: Callable[[float, str], None] | None = None
+) -> tuple[list[Any], dict[str, Any]]:
+    """Fetch a run-time index snapshot, evaluate every constituent, and report gaps."""
+    from collections import Counter
+    from datetime import datetime, timezone
+
+    from data_ingestion.sp500_universe import (
+        _BUNDLED_REPO_PATH,
+        DEFAULT_CACHE_PATH,
+        fetch_sp500_from_wikipedia,
+        get_sp500_symbols,
+        load_cached_symbols,
+        yahoo_ticker,
+    )
+    from services.shared_market_db import load_documents
+
+    if on_progress:
+        on_progress(0.02, "Refreshing S&P 500 constituents…")
+    live = True
+    try:
+        symbols = sorted({yahoo_ticker(s) for s in fetch_sp500_from_wikipedia() if s})
+        if len(symbols) < 400:
+            raise ValueError("The live constituent list is incomplete")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not refresh S&P constituents: %s", type(exc).__name__)
+        live = False
+        symbols = sorted({yahoo_ticker(s) for s in get_sp500_symbols() if s})
+
+    run_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    snapshot_at = run_at if live else "unknown"
+    if not live:
+        for path in (DEFAULT_CACHE_PATH, _BUNDLED_REPO_PATH):
+            try:
+                cached = load_cached_symbols(path, enforce_ttl=False)
+                if cached and set(cached) == set(symbols):
+                    value = json.loads(path.read_text(encoding="utf-8")).get("updated")
+                    if value:
+                        snapshot_at = datetime.fromisoformat(str(value)).isoformat(
+                            timespec="seconds"
+                        )
+                    break
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+
+    if on_progress:
+        on_progress(0.07, f"Loading market data for {len(symbols)} index tickers…")
+    documents = load_documents(symbols)
+    documents = {str(key).upper(): value for key, value in documents.items()}
+    exclusions: dict[str, str] = {}
+    valid: list[Any] = []
+    screen_date = date.today()
+    for symbol in symbols:
+        document = documents.get(symbol)
+        if document is None:
+            exclusions[symbol] = "No market document"
+            continue
+        if str(getattr(document, "symbol", "")).upper() != symbol:
+            exclusions[symbol] = "Ticker does not match market document"
+            continue
+        reason = _candidate_exclusion(document, as_of=screen_date)
+        if reason:
+            exclusions[symbol] = reason
+        else:
+            valid.append(document)
+    candidates = select_screen_candidates(valid, limit=len(valid), as_of=screen_date)
+    prescreen = []
+    for document in candidates:
+        points, known, positives, needs_review, missing = prescreen_evidence(
+            document, as_of=screen_date
+        )
+        prescreen.append(
+            {
+                "ticker": str(document.symbol).upper(),
+                "company": str(getattr(document, "name", "") or ""),
+                "sector": str(getattr(document, "sector", "") or ""),
+                "dividend_yield_pct": _dividend_yield(document),
+                "dividend_cagr_5y_pct": _num(getattr(document, "dividend_cagr_5y", None)),
+                "pre_screen_points": points,
+                "known_factors": known,
+                "supporting_factors": ", ".join(positives),
+                "factors_to_review": ", ".join(needs_review),
+                "missing_or_not_applicable": ", ".join(missing),
+            }
+        )
+    report: dict[str, Any] = {
+        "symbols": symbols,
+        "constituent_source": "Wikipedia live fetch" if live else "Cached or bundled S&P list",
+        "constituents_live": live,
+        "snapshot_at": snapshot_at,
+        "run_at": run_at,
+        "as_of_date": screen_date.isoformat(),
+        "universe_count": len(symbols),
+        "library_count": len(symbols)
+        - sum(reason == "No market document" for reason in exclusions.values()),
+        "eligible_count": len(candidates),
+        "excluded_counts": dict(Counter(exclusions.values())),
+        "exclusions": exclusions,
+        "prescreen": prescreen,
+    }
+    return candidates, report
 
 
 def _num(value: Any) -> float | None:
@@ -262,6 +420,11 @@ def candidate_packet(document: Any, *, as_of: date | None = None) -> dict[str, A
             packet.pop(field, None)
     if "reit" in industry or "real estate" in sector:
         packet.pop("fcf_payout_ratio_pct", None)
+    if packet.get("dividend_cagr_5y_pct") is not None:
+        packet["data_warnings"] = (
+            "Stored dividend growth may include special payments or split effects; "
+            "verify the history."
+        )
     stored_yield = _num(getattr(document, "dividend_yield", None))
     calculated_yield = _num(packet["dividend_yield_pct"])
     if (
@@ -270,8 +433,9 @@ def candidate_packet(document: Any, *, as_of: date | None = None) -> dict[str, A
         and abs(stored_yield - calculated_yield) > 1
     ):
         packet["data_warnings"] = (
-            "Stored yield conflicts with annual dividend/price; calculated yield used."
-        )
+            str(packet.get("data_warnings") or "")
+            + " Stored yield conflicts with annual dividend/price; calculated yield used."
+        ).strip()
     return {key: value for key, value in packet.items() if value is not None}
 
 
@@ -392,6 +556,17 @@ def validate_screen_rows(
             raise ValueError(
                 "The screen returned an unsupported decision, valuation or role label."
             )
+        if (
+            row["valuation_view"] != "Insufficient evidence"
+            or _num(row["valuation_score"]) != 0
+            or _num(row["next_period_upside_score"]) != 0
+            or _num(row["business_growth_outlook_score"]) != 0
+            or _num(row["sector_diversification_score"]) != 0
+            or row["decision_label"] not in {"Watchlist only", "Avoid for now"}
+        ):
+            raise ValueError(
+                "The snapshot cannot support a fair-value or forward-upside recommendation."
+            )
         if not row["decision_reason"] or not row["key_risks"]:
             raise ValueError("Each ranked stock needs a decision reason and key risks.")
         if row["source_confidence"] != "Medium" or packet["confidence_limit"] == "Low":
@@ -465,7 +640,12 @@ def request_screen_csv(
     for column, labels in _LABELS.items():
         properties[column]["enum"] = sorted(labels)
     properties["ticker"]["enum"] = [packet["ticker"]]
+    properties["valuation_view"]["enum"] = ["Insufficient evidence"]
+    properties["valuation_score"]["enum"] = ["0"]
+    properties["business_growth_outlook_score"]["enum"] = ["0"]
+    properties["next_period_upside_score"]["enum"] = ["0"]
     properties["sector_diversification_score"]["enum"] = ["0"]
+    properties["decision_label"]["enum"] = ["Watchlist only", "Avoid for now"]
     body = {
         "model": target.model,
         "temperature": 0.1,
@@ -555,10 +735,13 @@ def run_screen(
     timeout: int = 60,
     as_of: date | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
+    max_results: int = 10,
 ) -> tuple[list[dict[str, str]], dict[str, str]]:
     """Review unique tickers sequentially and combine validated scores without another LLM call."""
     import requests
 
+    if not 1 <= max_results <= 600:
+        raise ValueError("The shortlist size must be between 1 and 600.")
     unique: dict[str, Any] = {}
     for document in candidates:
         unique.setdefault(str(document.symbol).strip().upper(), document)
@@ -603,8 +786,229 @@ def run_screen(
         if stop:
             break
     rows.sort(key=lambda row: (-float(row["total_score"]), row["ticker"]))
-    rows = rows[:10]
+    rows = rows[:max_results]
     for rank, row in enumerate(rows, 1):
         row["rank"] = str(rank)
     validate_screen_rows(rows, documents, as_of=screen_date)
     return rows, failures
+
+
+@dataclass(frozen=True)
+class GrowthScreenSnapshot:
+    """Saved run metadata; full result data is loaded only on request."""
+
+    run_id: str
+    name: str
+    run_at: datetime
+    saved_at: datetime
+
+
+class GrowthScreenSnapshotStore:
+    """Persist each user's Growth screen snapshots in their portfolio database."""
+
+    def __init__(self, db_path: Path | None = None) -> None:
+        from auth.user_context import resolve_portfolio_db_path
+        from db.connection import use_cloud_sql
+
+        self.db_path = Path(db_path or resolve_portfolio_db_path())
+        if not use_cloud_sql():
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._connect() as conn:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS growth_screen_snapshots (
+                      user_id TEXT NOT NULL,
+                      run_id TEXT NOT NULL,
+                      name TEXT NOT NULL,
+                      run_at TEXT NOT NULL,
+                      saved_at TEXT NOT NULL,
+                      report TEXT NOT NULL,
+                      PRIMARY KEY (user_id, run_id)
+                    )
+                    """
+                )
+                conn.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_growth_screen_snapshots_user_run "
+                    "ON growth_screen_snapshots (user_id, run_at DESC)"
+                )
+
+    def _connect(self) -> Any:
+        from db.connection import open_portfolio_db
+
+        return open_portfolio_db(self.db_path)
+
+    def save(self, report: dict[str, Any], *, name: str) -> GrowthScreenSnapshot:
+        from datetime import datetime, timezone
+
+        from db.connection import portfolio_user_id
+        from db.parsing import parse_datetime
+
+        run_id = str(report.get("run_id") or "").strip()
+        if not run_id or len(run_id) > 100:
+            raise ValueError("A valid run ID is required to save a list.")
+        if int(report.get("successful_count") or 0) <= 0:
+            raise ValueError("At least one model review must complete before saving.")
+        if not isinstance(report.get("rows"), list):
+            raise ValueError("The screen result is missing its shortlist.")
+        run_at = parse_datetime(report.get("run_at") or report.get("snapshot_at")).astimezone(
+            timezone.utc
+        )
+        saved_at = datetime.now(timezone.utc)
+        label = name.strip()[:120] or f"Growth {run_at.strftime('%Y-%m-%d %H:%M')} UTC"
+        allowed = (
+            "run_id",
+            "as_of_date",
+            "run_at",
+            "snapshot_at",
+            "constituent_source",
+            "constituents_live",
+            "symbols",
+            "universe_count",
+            "library_count",
+            "eligible_count",
+            "excluded_counts",
+            "exclusions",
+            "prescreen",
+            "shortlist_size",
+            "selected_count",
+            "attempted_count",
+            "successful_count",
+            "failures",
+            "rows",
+            "model_kind",
+            "model_name",
+            "prompt_fingerprint",
+            "prescreen_version",
+        )
+        payload = {key: report[key] for key in allowed if key in report}
+        serialized = json.dumps(payload, allow_nan=False, separators=(",", ":"))
+        with self._connect() as conn:
+            user_id = conn.user_id or portfolio_user_id()
+            json_value = "?::jsonb" if conn.is_postgres else "?"
+            conn.execute(
+                f"""
+                INSERT INTO growth_screen_snapshots
+                  (user_id, run_id, name, run_at, saved_at, report)
+                VALUES (?, ?, ?, ?, ?, {json_value})
+                ON CONFLICT (user_id, run_id) DO NOTHING
+                """,
+                (user_id, run_id, label, run_at.isoformat(), saved_at.isoformat(), serialized),
+            )
+            row = conn.execute(
+                "SELECT run_id, name, run_at, saved_at FROM growth_screen_snapshots "
+                "WHERE user_id = ? AND run_id = ?",
+                (user_id, run_id),
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("The Growth list could not be saved.")
+        return self._summary(row)
+
+    @staticmethod
+    def _summary(row: Any) -> GrowthScreenSnapshot:
+        from db.parsing import parse_datetime
+
+        return GrowthScreenSnapshot(
+            run_id=str(row["run_id"]),
+            name=str(row["name"]),
+            run_at=parse_datetime(row["run_at"]).astimezone(timezone.utc),
+            saved_at=parse_datetime(row["saved_at"]).astimezone(timezone.utc),
+        )
+
+    def list_snapshots(self) -> list[GrowthScreenSnapshot]:
+        from db.connection import portfolio_user_id
+
+        with self._connect() as conn:
+            user_id = conn.user_id or portfolio_user_id()
+            rows = conn.execute(
+                "SELECT run_id, name, run_at, saved_at FROM growth_screen_snapshots "
+                "WHERE user_id = ? ORDER BY run_at DESC, saved_at DESC, run_id DESC",
+                (user_id,),
+            ).fetchall()
+        return [self._summary(row) for row in rows]
+
+    def load(self, run_id: str) -> dict[str, Any] | None:
+        from db.connection import portfolio_user_id
+
+        with self._connect() as conn:
+            user_id = conn.user_id or portfolio_user_id()
+            row = conn.execute(
+                "SELECT report FROM growth_screen_snapshots WHERE user_id = ? AND run_id = ?",
+                (user_id, run_id),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = row["report"]
+        if isinstance(payload, str):
+            payload = json.loads(payload)
+        if not isinstance(payload, dict):
+            raise ValueError("Saved Growth list has an invalid format.")
+        return payload
+
+
+def growth_comparison_baseline(
+    snapshots: list[GrowthScreenSnapshot], current: GrowthScreenSnapshot, period: str
+) -> GrowthScreenSnapshot | None:
+    """Choose the most recent saved run at or before the requested UTC calendar date."""
+    import calendar
+    from datetime import timedelta
+
+    current_key = (current.run_at, current.saved_at, current.run_id)
+    older = [
+        item
+        for item in snapshots
+        if item.run_id != current.run_id and (item.run_at, item.saved_at, item.run_id) < current_key
+    ]
+    if period == "previous":
+        eligible = older
+    else:
+        day = current.run_at.date()
+        if period == "daily":
+            cutoff = day - timedelta(days=1)
+        elif period == "weekly":
+            cutoff = day - timedelta(days=7)
+        elif period == "monthly":
+            year, month = (day.year - 1, 12) if day.month == 1 else (day.year, day.month - 1)
+            cutoff = date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+        else:
+            raise ValueError("Unknown comparison period.")
+        eligible = [item for item in older if item.run_at.date() <= cutoff]
+    return max(eligible, key=lambda item: (item.run_at, item.saved_at, item.run_id), default=None)
+
+
+def compare_growth_screen_rows(
+    earlier: list[dict[str, Any]], later: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Compare saved shortlist membership, rank, scores and captured prices by ticker."""
+    old = {str(row.get("ticker") or "").upper(): row for row in earlier if row.get("ticker")}
+    new = {str(row.get("ticker") or "").upper(): row for row in later if row.get("ticker")}
+    ordered = sorted(new, key=lambda key: (_num(new[key].get("rank")) or float("inf"), key))
+    ordered.extend(sorted(set(old) - set(new)))
+    changes: list[dict[str, Any]] = []
+    for ticker in ordered:
+        previous = old.get(ticker, {})
+        current = new.get(ticker, {})
+        old_rank, new_rank = _num(previous.get("rank")), _num(current.get("rank"))
+        old_score, new_score = _num(previous.get("total_score")), _num(current.get("total_score"))
+        old_price, new_price = _num(previous.get("price_usd")), _num(current.get("price_usd"))
+        changes.append(
+            {
+                "ticker": ticker,
+                "status": "Retained" if previous and current else "Added" if current else "Removed",
+                "earlier_rank": old_rank,
+                "later_rank": new_rank,
+                "rank_change": old_rank - new_rank
+                if old_rank is not None and new_rank is not None
+                else None,
+                "earlier_score": old_score,
+                "later_score": new_score,
+                "score_change": round(new_score - old_score, 2)
+                if old_score is not None and new_score is not None
+                else None,
+                "earlier_price_usd": old_price,
+                "later_price_usd": new_price,
+                "price_change_pct": round((new_price / old_price - 1) * 100, 2)
+                if old_price is not None and old_price > 0 and new_price is not None
+                else None,
+            }
+        )
+    return changes

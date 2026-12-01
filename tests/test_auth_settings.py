@@ -8,13 +8,14 @@ import pytest
 from auth.settings import auth_configured, auth_required, invite_only_signup, is_email_allowed
 
 
-def test_auth_required_can_be_forced_without_oauth_or_despite_disable(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(("disable", "required"), [("", True), ("0", True), ("1", False)])
+def test_explicit_env_disable_takes_precedence_over_required_auth(
+    monkeypatch: pytest.MonkeyPatch, disable: str, required: bool
 ) -> None:
     monkeypatch.setenv("DIVIDENDSCOPE_AUTH_REQUIRED", "true")
-    monkeypatch.setenv("DIVIDENDSCOPE_AUTH_DISABLE", "1")
+    monkeypatch.setenv("DIVIDENDSCOPE_AUTH_DISABLE", disable)
     monkeypatch.setattr("auth.settings._auth_section", lambda: {"disable": True})
-    assert auth_required() is True
+    assert auth_required() is required
 
 
 def test_environment_oauth_values_do_not_fake_streamlit_secrets(

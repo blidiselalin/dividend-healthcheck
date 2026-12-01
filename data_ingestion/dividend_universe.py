@@ -265,7 +265,3 @@ def get_top_dividend_symbols(*, refresh: bool = False) -> list[str]:
             if symbol not in DELISTED_SYMBOLS
         }
     )
-
-
-def top_dividend_symbol_set(*, refresh: bool = False) -> set[str]:
-    return set(get_top_dividend_symbols(refresh=refresh))

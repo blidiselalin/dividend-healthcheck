@@ -33,6 +33,7 @@ class BackgroundJob:
     status: str = "queued"  # queued | running | done | error
     progress: float = 0.0
     message: str = ""
+    recent_activity: tuple[str, ...] = ()
     result: Any = None
     error: str | None = None
     applied: bool = False
@@ -84,12 +85,6 @@ def has_active_jobs(*, scope: str | None = None) -> bool:
     )
 
 
-def get_job(job_id: str, *, scope: str | None = None) -> BackgroundJob | None:
-    scope_key = scope or session_scope()
-    with _STORE_LOCK:
-        return _JOB_STORE.get(scope_key, {}).get(job_id)
-
-
 def _find_running_kind(scope: str, kind: str) -> BackgroundJob | None:
     with _STORE_LOCK:
         for job in _JOB_STORE.get(scope, {}).values():
@@ -136,6 +131,8 @@ def start_job(  # noqa: C901
             stored.progress = max(0.0, min(1.0, float(value)))
             if message:
                 stored.message = message
+                if not stored.recent_activity or stored.recent_activity[-1] != message:
+                    stored.recent_activity = (*stored.recent_activity, message)[-12:]
 
     def _run() -> None:
         from auth.user_context import bind_background_user_id

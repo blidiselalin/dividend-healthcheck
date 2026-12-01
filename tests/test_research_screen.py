@@ -7,8 +7,10 @@ import io
 import json
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
+from streamlit.testing.v1 import AppTest
 
 from services.research_screen import (
     ASSESSMENT_COLUMNS,
@@ -132,16 +134,16 @@ def _valid_row(doc=None, **overrides):
             "week_end": today.isoformat(),
             "portfolio_phase": "Phase 2 - Dividend Growth/Capital Gains",
             "drip_suitability": "Strong",
-            "valuation_view": "Fair Value",
+            "valuation_view": "Insufficient evidence",
             "historical_growth_score": "10",
             "dividend_quality_score": "16",
-            "business_growth_outlook_score": "10",
-            "valuation_score": "18",
-            "next_period_upside_score": "7",
+            "business_growth_outlook_score": "0",
+            "valuation_score": "0",
+            "next_period_upside_score": "0",
             "financial_strength_score": "8",
-            "sector_diversification_score": "3",
-            "total_score": "72",
-            "decision_label": "Good candidate",
+            "sector_diversification_score": "0",
+            "total_score": "34",
+            "decision_label": "Watchlist only",
             "source_confidence": "Medium",
             "decision_reason": "Review growth and valuation using the dated snapshot.",
             "key_risks": "Primary filing evidence and quote timestamp are unverified.",
@@ -226,7 +228,7 @@ def test_held_candidates_are_included_without_favoring_high_yield():
     "overrides",
     [
         {"exchange": "LSE"},
-        {"current_price": 1},
+        {"current_price": 0},
         {"currency": "EUR"},
         {"name": "Example Preferred Shares"},
         {"name": "Example Acquisition Corp"},
@@ -286,7 +288,7 @@ def test_request_uses_the_prompt_and_validates_the_response(monkeypatch, model):
     row = _valid_row(
         decision_reason='Review growth, coverage and "valuation".',
         sector_diversification_score="0",
-        total_score="69",
+        total_score="34",
     )
     assessment = {column: row[column] for column in ASSESSMENT_COLUMNS}
 
@@ -319,6 +321,11 @@ def test_request_uses_the_prompt_and_validates_the_response(monkeypatch, model):
     schema = captured["json"]["response_format"]["json_schema"]["schema"]
     assert tuple(schema["properties"]["rows"]["items"]["properties"]) == ASSESSMENT_COLUMNS
     assert schema["properties"]["rows"]["maxItems"] == 1
+    fields = schema["properties"]["rows"]["items"]["properties"]
+    assert fields["valuation_view"]["enum"] == ["Insufficient evidence"]
+    assert fields["valuation_score"]["enum"] == ["0"]
+    assert fields["business_growth_outlook_score"]["enum"] == ["0"]
+    assert fields["next_period_upside_score"]["enum"] == ["0"]
     assert "ONE supplied US stock" in messages[0]["content"]
     assert "INPUT_DATA" in messages[1]["content"]
     assert "portfolio_shares" not in messages[1]["content"]
@@ -352,7 +359,9 @@ def test_multiple_tickers_use_separate_calls_and_rank_the_top_ten(monkeypatch):
         calls.append([doc.symbol for doc in candidates])
         doc = candidates[0]
         score = int(doc.symbol[1:])
-        return _csv([_valid_row(doc, valuation_score=str(score), total_score=str(54 + score))])
+        return _csv(
+            [_valid_row(doc, historical_growth_score=str(score), total_score=str(24 + score))]
+        )
 
     monkeypatch.setattr("services.research_screen.request_screen_csv", review)
     rows, failures = run_screen(
@@ -407,3 +416,302 @@ def test_auth_and_rate_limits_stop_remaining_calls(monkeypatch, status):
     )
     assert calls == ["A"]
     assert rows == [] and set(failures) == {"A", "B", "C"}
+
+
+def _growth_screen_app() -> None:
+    from ui.research_screen_panel import render_research_screen
+
+    render_research_screen()
+
+
+def test_growth_screen_runs_real_prompt_and_retains_result_after_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import requests
+
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+
+    document = _doc()
+    assessment = {
+        key: value
+        for key, value in _valid_row(document, sector_diversification_score="0").items()
+        if key in ASSESSMENT_COLUMNS
+    }
+    requests_seen: list[dict[str, Any]] = []
+
+    def post(url: str, **kwargs: Any) -> SimpleNamespace:
+        assert url == "http://llm.invalid/v1/chat/completions"
+        requests_seen.append(kwargs["json"])
+        if len(requests_seen) > 1:
+            raise requests.ConnectionError("Test provider unavailable")
+        return SimpleNamespace(
+            raise_for_status=lambda: None,
+            json=lambda: {
+                "choices": [{"message": {"content": json.dumps({"rows": [assessment]})}}]
+            },
+        )
+
+    monkeypatch.setenv("DIVIDENDSCOPE_LOCAL_LLM_URL", "http://llm.invalid/v1")
+    import time
+
+    from services.background_jobs import list_jobs
+
+    report = {
+        "symbols": ["MSFT", "SMALL"],
+        "constituent_source": "Test live fetch",
+        "constituents_live": True,
+        "snapshot_at": datetime.now().isoformat(),
+        "as_of_date": date.today().isoformat(),
+        "universe_count": 2,
+        "library_count": 2,
+        "eligible_count": 1,
+        "excluded_counts": {"Market cap missing or not above $2B": 1},
+        "exclusions": {"SMALL": "Market cap missing or not above $2B"},
+        "prescreen": [{"ticker": "MSFT"}],
+    }
+    monkeypatch.setattr("services.background_jobs.session_scope", lambda: "growth-app-test")
+    monkeypatch.setattr(
+        "services.research_screen.prepare_sp500_screen", lambda **kwargs: ([document], dict(report))
+    )
+    monkeypatch.setattr(requests, "post", post)
+    at = AppTest.from_function(_growth_screen_app).run()
+    assert not at.exception, at.exception
+
+    at.button(key="research_screen_run").click().run()
+    deadline = time.monotonic() + 5
+    while (
+        any(job.status in ("queued", "running") for job in list_jobs(scope="growth-app-test"))
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    at.run()
+    assert not at.exception, at.exception
+    assert len(requests_seen) == 1
+    messages = requests_seen[0]["messages"]
+    assert messages[0]["content"] == screen_prompt()
+    assert "MSFT" in messages[1]["content"]
+    assert "SMALL" not in messages[1]["content"]
+    assert at.dataframe[-1].value["ticker"].tolist() == ["MSFT"]
+    saved = at.session_state[RESEARCH_SCREEN_RESULT_KEY]
+    assert tuple(saved[0]) == SCREEN_COLUMNS
+
+    at.button(key="research_screen_run").click().run()
+    deadline = time.monotonic() + 5
+    while (
+        any(job.status in ("queued", "running") for job in list_jobs(scope="growth-app-test"))
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    at.run()
+    assert not at.exception, at.exception
+    assert any("No reviews completed" in item.value for item in at.error)
+    assert at.session_state[RESEARCH_SCREEN_RESULT_KEY] == saved
+    assert at.dataframe[-1].value["ticker"].tolist() == ["MSFT"]
+
+
+def test_full_sp500_prescreen_covers_beyond_150_and_reports_missing(monkeypatch):
+    from services.research_screen import prepare_sp500_screen
+
+    symbols = [f"S{i:03d}" for i in range(401)]
+    documents = {symbol: _doc(symbol=symbol) for symbol in symbols[:200]}
+    documents["S199"] = _doc(symbol="S199", last_updated=datetime.now() - timedelta(days=30))
+    documents["S175"] = _doc(symbol="S175", dividend_cagr_5y=20, annual_dividend=2)
+    documents["S001"] = _doc(
+        symbol="S001",
+        dividend_cagr_5y=0,
+        payout_ratio=150,
+        fcf_payout_ratio=150,
+        revenue_growth=-5,
+        earnings_growth=-5,
+        roe=-5,
+        total_return_5y=-5,
+        annual_dividend=30,
+    )
+    documents["OUTSIDE"] = _doc(symbol="OUTSIDE", dividend_cagr_5y=50)
+    monkeypatch.setattr("data_ingestion.sp500_universe.fetch_sp500_from_wikipedia", lambda: symbols)
+    monkeypatch.setattr("services.shared_market_db.load_documents", lambda requested: documents)
+
+    candidates, report = prepare_sp500_screen()
+    selected = [doc.symbol for doc in candidates]
+    assert report["constituents_live"] is True
+    assert report["universe_count"] == 401
+    assert report["library_count"] == 200
+    assert report["eligible_count"] == 199
+    assert report["excluded_counts"]["No market document"] == 201
+    assert report["exclusions"]["S199"] == "Missing, stale or future-dated snapshot"
+    assert len(selected) == 199 and "S175" in selected and "OUTSIDE" not in selected
+    assert selected.index("S175") < selected.index("S001")
+    assert len(report["prescreen"]) == 199
+
+
+def test_sp500_snapshot_fallback_is_explicit(monkeypatch, tmp_path):
+    from services.research_screen import prepare_sp500_screen
+
+    def offline():
+        raise OSError("offline")
+
+    cache_path = tmp_path / "sp500.json"
+    cache_path.write_text(
+        json.dumps({"updated": "2026-06-10T09:36:00", "symbols": ["MSFT", "MISSING"]})
+    )
+    monkeypatch.setattr("data_ingestion.sp500_universe.DEFAULT_CACHE_PATH", cache_path)
+    monkeypatch.setattr("data_ingestion.sp500_universe._BUNDLED_REPO_PATH", tmp_path / "none.json")
+    monkeypatch.setattr("data_ingestion.sp500_universe.fetch_sp500_from_wikipedia", offline)
+    monkeypatch.setattr(
+        "data_ingestion.sp500_universe.get_sp500_symbols", lambda: ["MSFT", "MISSING"]
+    )
+    monkeypatch.setattr(
+        "services.shared_market_db.load_documents", lambda symbols: {"MSFT": _doc()}
+    )
+    candidates, report = prepare_sp500_screen()
+    assert [doc.symbol for doc in candidates] == ["MSFT"]
+    assert report["constituents_live"] is False
+    assert report["snapshot_at"] == "2026-06-10T09:36:00"
+    assert report["exclusions"] == {"MISSING": "No market document"}
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"valuation_view": "Attractive"},
+        {"decision_label": "Strong candidate"},
+        {"valuation_score": "1", "total_score": "35"},
+        {"next_period_upside_score": "1", "total_score": "35"},
+    ],
+)
+def test_unsupported_valuation_and_upside_claims_are_rejected(overrides):
+    with pytest.raises(ValueError, match="fair-value or forward-upside"):
+        validate_screen_rows([_valid_row(**overrides)], [_doc()])
+
+
+def test_background_screen_reports_partial_run_after_rate_limit(monkeypatch):
+    import time
+
+    import requests
+    import streamlit as st
+
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import (
+        JOB_RESEARCH_SCREEN,
+        apply_background_results,
+        schedule_research_screen,
+    )
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+
+    candidates = [_doc(symbol=s) for s in ("AAA", "BBB", "CCC")]
+    report = {
+        "symbols": ["AAA", "BBB", "CCC"],
+        "as_of_date": date.today().isoformat(),
+        "eligible_count": 3,
+    }
+    monkeypatch.setattr("services.background_jobs.session_scope", lambda: "growth-rate-limit")
+    monkeypatch.setattr(
+        "services.research_screen.prepare_sp500_screen", lambda **kwargs: (candidates, dict(report))
+    )
+    response = requests.Response()
+    response.status_code = 429
+
+    def rate_limit(*args, **kwargs):
+        raise requests.HTTPError(response=response)
+
+    monkeypatch.setattr("services.research_screen.request_screen_csv", rate_limit)
+    session: dict[str, Any] = {RESEARCH_SCREEN_RESULT_KEY: [{"ticker": "PRIOR"}]}
+    monkeypatch.setattr(st, "session_state", session)
+    assert schedule_research_screen(
+        target=LlmTarget("http://local", "test", "", "local"), review_limit=3
+    )
+    job = list_jobs(scope="growth-rate-limit")[-1]
+    deadline = time.monotonic() + 5
+    while job.status in ("queued", "running") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert job.status == "done"
+    assert apply_background_results() == [JOB_RESEARCH_SCREEN]
+    outcome = session["research_screen_report"]
+    assert outcome["selected_count"] == 3
+    assert outcome["attempted_count"] == 1
+    assert outcome["successful_count"] == 0
+    assert len(outcome["failures"]) == 3
+    assert session[RESEARCH_SCREEN_RESULT_KEY] == [{"ticker": "PRIOR"}]
+
+
+def test_low_share_price_does_not_exclude_large_cap_dividend_stock():
+    assert select_screen_candidates([_doc(current_price=1, market_cap=3_000_000_000)])
+    assert not select_screen_candidates([_doc(market_cap=2_000_000_000)])
+
+
+def test_missing_constituents_action_uses_the_reported_snapshot(monkeypatch):
+    from services.research_screen import LlmTarget
+
+    monkeypatch.setattr(
+        "ui.research_screen_panel.resolve_llm_target",
+        lambda: LlmTarget("http://llm.invalid/v1", "test", "", "local"),
+    )
+    monkeypatch.setattr("auth.user_context.is_app_admin", lambda: True)
+    monkeypatch.setattr("services.background_jobs.session_scope", lambda: "growth-missing-test")
+    calls = []
+    monkeypatch.setattr(
+        "services.deferred_startup.schedule_ensure_sp500",
+        lambda **kwargs: calls.append(kwargs) or "job",
+    )
+    at = AppTest.from_function(_growth_screen_app)
+    at.session_state["research_screen_report"] = {
+        "symbols": ["CURRENT", "MISSING"],
+        "constituent_source": "Cached or bundled S&P list",
+        "constituents_live": False,
+        "snapshot_at": "2026-06-10T09:36:00",
+        "universe_count": 2,
+        "library_count": 1,
+        "eligible_count": 0,
+        "excluded_counts": {"No market document": 1},
+        "exclusions": {"MISSING": "No market document"},
+        "prescreen": [],
+        "selected_count": 0,
+        "attempted_count": 0,
+        "successful_count": 0,
+        "failures": {},
+        "rows": [],
+    }
+    at.run()
+    assert not at.exception
+    assert any("cached or bundled list" in item.value for item in at.warning)
+    at.button(key="research_screen_load_missing").click().run()
+    assert not at.exception
+    assert calls == [{"symbols": ["CURRENT", "MISSING"]}]
+
+
+def test_old_results_without_coverage_are_not_presented_as_current(monkeypatch):
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+
+    monkeypatch.setattr(
+        "ui.research_screen_panel.resolve_llm_target",
+        lambda: LlmTarget("http://llm.invalid/v1", "test", "", "local"),
+    )
+    monkeypatch.setattr("services.background_jobs.session_scope", lambda: "growth-old-result")
+    at = AppTest.from_function(_growth_screen_app)
+    at.session_state[RESEARCH_SCREEN_RESULT_KEY] = [_valid_row(valuation_view="Fair Value")]
+    at.run()
+    assert not at.exception
+    assert any("Earlier results" in item.value for item in at.warning)
+    assert not at.dataframe
+
+
+def test_configurable_shortlist_can_keep_more_than_ten(monkeypatch):
+    documents = [_doc(symbol=f"S{i:02d}") for i in range(12)]
+
+    def review(candidates, **kwargs):
+        doc = candidates[0]
+        score = int(doc.symbol[1:])
+        return _csv(
+            [_valid_row(doc, historical_growth_score=str(score), total_score=str(24 + score))]
+        )
+
+    monkeypatch.setattr("services.research_screen.request_screen_csv", review)
+    rows, failures = run_screen(
+        documents, target=LlmTarget("http://local/v1", "test", "", "local"), max_results=12
+    )
+    assert not failures
+    assert len(rows) == 12
+    assert rows[0]["ticker"] == "S11" and rows[-1]["ticker"] == "S00"
+    assert [row["rank"] for row in rows] == [str(i) for i in range(1, 13)]
+    with pytest.raises(ValueError, match="shortlist size"):
+        run_screen(documents, target=LlmTarget("http://local", "test", "", "local"), max_results=0)
