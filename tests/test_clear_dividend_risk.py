@@ -43,6 +43,7 @@ from services.clear_dividend_risk import (
     assess_holdings_dividend_risk,
     assess_portfolio_dividend_income_risk,
     build_high_value_dividend_risk_alerts,
+    dividend_growth_streak,
     dividend_history_alerts,
     infer_security_type,
 )
@@ -317,6 +318,62 @@ def test_dividend_history_alerts_flag_overdue_data_without_inferring_a_cut_or_fr
 
     resumed = (*payments, _pay(2026, 8, 1, 1.00))
     assert dividend_history_alerts(_healthy(dividend_payments=resumed), today=TODAY) == ()
+
+
+def test_growth_streak_uses_regular_comparable_payouts() -> None:
+    payments = tuple(
+        _pay(year, month, 1, amount)
+        for year, amount in [(2023, 1.0), (2024, 1.2), (2025, 1.26), (2026, 1.30)]
+        for month in (2, 5, 8, 11)
+    ) + (
+        _pay(2026, 11, 1, 3.0),
+        _pay(2026, 11, 15, 5.0, "special"),
+        _pay(2027, 2, 1, 1.32),
+    )
+    evidence = _healthy(dividend_payments=payments)
+
+    streak = dividend_growth_streak(evidence, today=date(2026, 12, 1))
+
+    assert streak is not None
+    assert streak.symbol == "KO"
+    assert streak.increase_years == 3
+    assert streak.annual_dividend_per_share == 5.2
+    assert round(streak.year_over_year_pct, 2) == 3.17
+    assert round(streak.streak_cagr_pct, 2) == 9.14
+    assert streak.last_raise_ex_date == date(2026, 2, 1)
+    assert any(
+        alert.title == "Dividend growth slowed"
+        for alert in dividend_history_alerts(evidence, today=date(2026, 12, 1))
+    )
+
+
+def test_growth_streak_requires_a_new_raise_in_each_year() -> None:
+    payments = tuple(
+        _pay(year, month, 1, 1.25 if (year, month) >= (2024, 11) else 1.0)
+        for year in (2023, 2024, 2025)
+        for month in (2, 5, 8, 11)
+    )
+    assert (
+        dividend_growth_streak(_healthy(dividend_payments=payments), today=date(2025, 12, 1))
+        is None
+    )
+
+
+def test_growth_streak_stops_at_missing_payouts_splits_or_stale_history() -> None:
+    history = tuple(
+        _pay(year, month, 1, amount)
+        for year, amount in ((2023, 1.0), (2024, 1.10), (2025, 1.20))
+        for month in (2, 5, 8, 11)
+    )
+    incomplete = tuple(item for item in history if item.ex_date != date(2024, 5, 1))
+    split = history[:-4] + tuple(_pay(2025, month, 1, 2.2) for month in (2, 5, 8, 11))
+    cut = history[:-1] + (_pay(2025, 11, 1, 1.15),)
+    for payments in (incomplete, split, cut):
+        assert (
+            dividend_growth_streak(_healthy(dividend_payments=payments), today=date(2025, 12, 1))
+            is None
+        )
+    assert dividend_growth_streak(_healthy(dividend_payments=history), today=TODAY) is None
 
 
 def test_negative_dividend_growth_monitor_not_high() -> None:

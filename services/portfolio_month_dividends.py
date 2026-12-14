@@ -12,7 +12,6 @@ from data_ingestion.dividend_income_store import MONTH_LABELS
 from data_ingestion.dividend_receipt_store import DividendReceiptStore
 from data_ingestion.portfolio_store import PortfolioHolding
 from services.portfolio_context import create_portfolio_context
-from services.portfolio_dividend_calendar import build_portfolio_dividend_calendar
 
 if TYPE_CHECKING:
     from data_ingestion.models import StockDocument
@@ -203,35 +202,13 @@ def current_month_paid_dividends(
         vector_docs=vector_docs,
         receipt_store=getattr(ctx, "receipts", None),
     )
-    gross, payer_count, net = (
-        month_cash.gross_usd,
-        month_cash.payer_count,
-        month_cash.net_usd,
-    )
-    net_is_estimate = month_cash.net_is_estimate
-    if gross <= 0 and rows and preload:
-        row_dates = {row.ticker: (row.ex_dividend_date, row.dividend_pay_date) for row in rows}
-        calendar = build_portfolio_dividend_calendar(
-            holdings,
-            vector_docs=vector_docs,
-            stock_data=preload.stock_data,
-            row_dates=row_dates,
-            reference_date=today,
-        )
-        fallback_gross = calendar.current_month.received_cash
-        if fallback_gross > 0:
-            gross = fallback_gross
-            payer_count = calendar.current_month.received_payer_count
-            net = net_received_through(gross, year=today.year)
-            net_is_estimate = True
-
     return CurrentMonthPaidDividends(
         month_label=month_label_for(today),
         through_date=today,
-        gross_usd=gross,
-        net_usd=net,
-        payer_count=payer_count,
-        net_is_estimate=net_is_estimate,
+        gross_usd=month_cash.gross_usd,
+        net_usd=month_cash.net_usd,
+        payer_count=month_cash.payer_count,
+        net_is_estimate=month_cash.net_is_estimate,
         scope="open_holdings",
     )
 

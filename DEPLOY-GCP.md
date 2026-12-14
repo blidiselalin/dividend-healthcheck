@@ -1,14 +1,6 @@
 # Deploy DividendScope on Google Cloud (free trial)
 
-Use a **Compute Engine VM** with a **persistent boot disk**. Your ChromaDB (`vectordb/`) and SQLite (`portfolio.db`) live on disk and survive reboots.
-
-**Do not set** `DIVIDENDSCOPE_CLOUD=true` on GCP — that mode is only for Streamlit Community Cloud. Use:
-
-```bash
-DIVIDENDSCOPE_DATA_DIR=/data
-```
-
-(Docker Compose sets this automatically.)
+Use a **Compute Engine VM** with a persistent boot disk, Docker Compose, and Caddy. Compose runs the Streamlit app and PostgreSQL 16. The authoritative database lives at `/data/postgres` on the `dividendscope-persistent-data` volume. Archived SQLite or Chroma data can serve as migration input.
 
 ---
 
@@ -43,22 +35,13 @@ DIVIDENDSCOPE_DATA_DIR=/data
 | Name | `dividendscope` |
 | Region | `us-central1` (or any you prefer) |
 | Zone | Any |
-| Machine type | **e2-small** (2 vCPU, 2 GB) — minimum for ChromaDB |
+| Machine type | **e2-small** (2 vCPU, 2 GB) |
 | Boot disk | **Ubuntu 22.04 LTS**, **30–50 GB** Balanced persistent disk |
-| Firewall | Check **Allow HTTP traffic** (we add 8501 next) |
+| Firewall | Allow HTTP and HTTPS for Caddy |
 
 2. **Create**.
 
-3. **VPC network** → **Firewall** → **Create firewall rule**:
-
-| Field | Value |
-|-------|--------|
-| Name | `allow-streamlit-8501` |
-| Targets | All instances in the network (or use network tag `streamlit` on the VM) |
-| Source IPv4 | `0.0.0.0/0` (or your home IP for more security) |
-| Protocols | tcp **8501** |
-
-4. On the VM row, note the **External IP** (e.g. `34.x.x.x`).
+3. On the VM row, note the **External IP**. Keep the app and PostgreSQL on the loopback ports published by Compose. Caddy uses ports 80 and 443 for web traffic.
 
 Optional: **VPC network** → **IP addresses** → **Reserve** static external IP and attach it to the VM so the URL does not change after stop/start.
 
@@ -100,42 +83,22 @@ cd ~/dividend-healthcheck
 
 ## Step 6 — Start the app
 
+Copy `.env.example` to `.env` and set a unique `POSTGRES_PASSWORD` before the first start. Keep Google sign-in enabled and configure the OAuth credentials in `.streamlit/secrets.toml` using the example file.
+
 ```bash
 cd ~/dividend-healthcheck
 docker compose up -d --build
 docker compose ps
+curl -fsS http://127.0.0.1:8501/_stcore/health
 ```
 
-Streamlit listens on **`127.0.0.1:8501`** only (not public `:8501`). **Caddy** on the VM serves **HTTPS** on 443 and proxies to that port.
+Compose waits for PostgreSQL, then the app entrypoint applies pending migrations before launching Streamlit. The VM publishes Streamlit at `127.0.0.1:8501`. Caddy serves HTTPS on 443 and proxies to that listener.
 
 Production URL (DuckDNS example):
 
 ```text
 https://pulse-dividend.duckdns.org
 ```
-
-Manual run (same flags as `docker compose`; image must be built first):
-
-```bash
-./deploy/gcp/docker-run.sh
-```
-
-Or:
-
-```bash
-docker compose build
-docker run -d --name dividendscope --restart unless-stopped \
-  -p 127.0.0.1:8501:8501 \
-  -e DIVIDENDSCOPE_DATA_DIR=/data \
-  -e DATABASE_URL=postgresql://dividendscope:${POSTGRES_PASSWORD:-dividendscope}@localhost:5432/dividendscope \
-  -v dividendscope-persistent-data:/data \
-  dividend-healthcheck-dividendscope \
-  streamlit run app.py --server.port=8501 --server.address=0.0.0.0 \
-  --server.headless=true \
-  --server.enableCORS=false --server.enableXsrfProtection=false
-```
-
-Direct IP (debug only, if firewall allows **8501**): `http://EXTERNAL_IP:8501`
 
 ### Persistent data
 
@@ -240,8 +203,8 @@ Or from your Mac into the running stack:
 | Data | PostgreSQL table(s) |
 |------|---------------------|
 | Users & access requests | `users`, `access_requests` |
-| Per-user portfolio | `holdings`, `purchase_journal`, `monthly_deposits`, `net_dividends`, `dividend_receipts` (+ `user_id`) |
-| Shared S&P library | `stock_documents` (JSONB per symbol) |
+| Per-user portfolio | `holdings`, `purchase_journal`, `monthly_deposits`, `net_dividends`, `dividend_receipts`, `ibkr_dividend_accruals`, `user_sector_targets` |
+| Shared market data | `stock_documents`, normalized stock and dividend history, benchmark history, S&P 500 constituent snapshots |
 
 Postgres uses the same volume as the app (`/data/postgres`).  
 **Never run** `docker compose down -v` — that wipes all data.
@@ -252,7 +215,7 @@ Admin/debug (VM only, localhost):
 docker compose exec postgres psql -U dividendscope -d dividendscope -c '\dt'
 ```
 
-Hourly ingest and live prices write to `stock_documents` automatically when the app starts with `DATABASE_URL` (default in compose).
+With `DATABASE_URL` set, the in-app price daemon defaults to every 30 minutes. Install the optional hourly enrichment cron separately if the VM will run it.
 
 ### Migrate legacy local data to PostgreSQL (one-time)
 
@@ -265,7 +228,7 @@ cd ~/dividend-healthcheck
 ./scripts/update_cloud_docker.sh --migrate-files
 ```
 
-This imports `users.db`, per-user `portfolio.db`, and any readable Chroma at `/data/vectordb` into Postgres tables.
+The migration can read `users.db`, per-user `portfolio.db`, and legacy market archives. The default image supports JSON fallback imports. Chroma-only archives require a separate migration environment with the Chroma dependency.
 
 Check row counts:
 
@@ -295,11 +258,10 @@ Or use the update script shorthand: `./scripts/update_cloud_docker.sh --ingest -
 
 Restart is optional; refresh the browser. Sidebar should show **Shared S&P library: N tickers · S&P X/500**.
 
-Check data on disk:
+Check the persistent volume:
 
 ```bash
-docker compose exec dividendscope ls -la /data
-docker compose exec dividendscope ls -la /data/vectordb
+./scripts/docker_volume_status.sh
 ```
 
 ---
@@ -445,7 +407,7 @@ dig +short app.yourdomain.com
 | `allow-http-80` | tcp **80** | `0.0.0.0/0` |
 | `allow-https-443` | tcp **443** | `0.0.0.0/0` |
 
-Keep **8501** only if you still want direct IP access; for production, prefer **only 80/443** via Caddy.
+Serve web traffic through Caddy on 80 and 443. Streamlit and PostgreSQL use host loopback bindings.
 
 ### D. HTTPS reverse proxy (Caddy on the VM)
 
@@ -517,12 +479,6 @@ pulse-dividend.duckdns.org {
 | OAuth redirect | `https://pulse-dividend.duckdns.org/oauth2callback` in Google Console + secrets |
 | OAuth redirect | Google login completes without redirect mismatch |
 
-### Alternative — Cloudflare only (no Caddy)
-
-1. Add site in Cloudflare, DNS **A** `app` → VM static IP (orange cloud **Proxied**).
-2. **SSL/TLS** → **Full** (or **Full (strict)** if you install a cert on the VM).
-3. Still run Caddy on the VM for origin TLS, or use Cloudflare → `http://VM_IP:8501` (not recommended; use Caddy on 443).
-
 ---
 
 ## HTTPS (reference)
@@ -568,28 +524,12 @@ pulse-dividend.duckdns.org {
 | `Server: nginx` on https://pulse-dividend.duckdns.org | Run `sudo ./deploy/gcp/setup-https-caddy.sh` on VM (stops nginx, starts Caddy) |
 | Default nginx welcome page (615 bytes) | Same — Caddy must proxy to `localhost:8501`, not nginx |
 | `container name "/dividendscope" is already in use` | `docker rm -f dividendscope` then `docker compose up -d --build` (data volume is kept) |
-| Page does not load | Firewall rule tcp **8501**; VM running; `docker compose ps` |
+| Page does not load | Check Caddy and the firewall for TCP 80/443. On the VM, check `docker compose ps` and `curl -fsS http://127.0.0.1:8501/_stcore/health`. |
 | Out of memory | Use **e2-small** or **e2-medium** |
-| Empty vector DB | Run ingest commands in Step 7 |
+| Empty shared market library | Run the ingest commands in Step 7 |
 | Permission denied (docker) | Log out/in after `vm-bootstrap.sh` |
 | App slow first load | Normal during ingest; wait for Step 7 to finish |
 
 ---
 
-## Alternative: run without Docker
-
-```bash
-sudo apt-get update && sudo apt-get install -y python3.12-venv git
-git clone https://github.com/blidiselalin/dividend-healthcheck.git
-cd dividend-healthcheck
-python3 -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-export DIVIDENDSCOPE_DATA_DIR=$HOME/dividendscope-data
-mkdir -p "$DIVIDENDSCOPE_DATA_DIR"
-python ingest_data.py --ensure-sp500
-python ingest_data.py --enrich-existing
-python ingest_data.py --sync-portfolio
-streamlit run app.py --server.port 8501 --server.address 0.0.0.0
-```
-
-Data persists under `$HOME/dividendscope-data` on the VM boot disk.
+For local development in a virtual environment, see [Load the app locally without Docker](README.md#load-the-app-locally-without-docker).

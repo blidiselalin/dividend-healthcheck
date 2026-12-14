@@ -83,12 +83,6 @@ class MonthDividendExposure:
         )
 
     @property
-    def estimated_paid_payer_count(self) -> int:
-        return len(
-            {item.symbol.strip().upper() for item in self.holdings if item.status == "estimated"}
-        )
-
-    @property
     def scheduled_cash(self) -> float:
         return round(
             sum(item.expected_cash for item in self.holdings if item.status == "scheduled"),
@@ -106,16 +100,6 @@ class MonthDividendExposure:
     def confirmed_cash(self) -> float:
         """Received or announced this month — excludes pattern projections."""
         return round(self.received_cash + self.scheduled_cash, 2)
-
-    @property
-    def confirmed_payer_count(self) -> int:
-        return len(
-            {
-                item.symbol.strip().upper()
-                for item in self.holdings
-                if item.status in {"received", "scheduled"}
-            }
-        )
 
 
 @dataclass
@@ -168,7 +152,6 @@ def _shares_for_payment(
     as_of: date,
     reference_date: date,
     detail_service: Any,
-    allow_current_fallback: bool = True,
 ) -> float:
     """Use current holdings for future ex-dates and the journal for past ex-dates."""
     from services.portfolio_holding_detail_service import shares_as_of
@@ -177,25 +160,8 @@ def _shares_for_payment(
         return holding.shares
     lots = detail_service.estimated_lots_for_symbol(holding.symbol)
     if not lots:
-        return holding.shares if allow_current_fallback else 0.0
+        return holding.shares
     return shares_as_of(lots, as_of, fallback_shares=0.0)
-
-
-def _collapse_symbol_payments(
-    payments: list[HoldingMonthDividend],
-) -> list[HoldingMonthDividend]:
-    """Remove duplicate records for one payment event without dropping other payouts."""
-    merged: dict[tuple[str, date | None, date | None], HoldingMonthDividend] = {}
-    for item in payments:
-        key = (
-            item.symbol.strip().upper(),
-            item.ex_date,
-            item.payment_date,
-        )
-        existing = merged.get(key)
-        if existing is None or item.per_share < existing.per_share:
-            merged[key] = item
-    return list(merged.values())
 
 
 def _forecast_regular_payment(
@@ -291,7 +257,6 @@ def _holding_payments_for_month(  # noqa: C901
         or holding.symbol
     )
     current_month = month_start(reference_date)
-    is_past_month = target_month < current_month
     is_future_month = target_month > current_month
 
     results: list[HoldingMonthDividend] = []
@@ -308,34 +273,22 @@ def _holding_payments_for_month(  # noqa: C901
         if shares <= 0 or per_share_amount <= 0:
             return
         key = (ex_date, pay_date)
-        existing_index = seen_keys.get(key)
-        if existing_index is not None:
-            existing = results[existing_index]
-            if per_share_amount < existing.per_share:
-                results[existing_index] = HoldingMonthDividend(
-                    symbol=holding.symbol,
-                    company=company,
-                    shares=round(shares, 4),
-                    expected_cash=round(per_share_amount * shares, 2),
-                    per_share=round(per_share_amount, 4),
-                    payment_date=pay_date,
-                    ex_date=ex_date,
-                    status=status,
-                )
-            return
-        seen_keys[key] = len(results)
-        results.append(
-            HoldingMonthDividend(
-                symbol=holding.symbol,
-                company=company,
-                shares=round(shares, 4),
-                expected_cash=round(per_share_amount * shares, 2),
-                per_share=round(per_share_amount, 4),
-                payment_date=pay_date,
-                ex_date=ex_date,
-                status=status,
-            )
+        item = HoldingMonthDividend(
+            symbol=holding.symbol,
+            company=company,
+            shares=round(shares, 4),
+            expected_cash=round(per_share_amount * shares, 2),
+            per_share=round(per_share_amount, 4),
+            payment_date=pay_date,
+            ex_date=ex_date,
+            status=status,
         )
+        existing_index = seen_keys.get(key)
+        if existing_index is None:
+            seen_keys[key] = len(results)
+            results.append(item)
+        elif per_share_amount < results[existing_index].per_share:
+            results[existing_index] = item
 
     if is_future_month:
         announced_payments = [
@@ -433,9 +386,8 @@ def _holding_payments_for_month(  # noqa: C901
             as_of=record.ex_date,
             reference_date=reference_date,
             detail_service=detail_service,
-            allow_current_fallback=not is_past_month,
         )
-        status = "estimated" if is_past_month or pay_date <= reference_date else "scheduled"
+        status = "estimated" if pay_date <= reference_date else "scheduled"
         _add(
             ex_date=record.ex_date,
             pay_date=pay_date,
@@ -444,12 +396,9 @@ def _holding_payments_for_month(  # noqa: C901
             shares=shares,
         )
 
-    if is_past_month:
-        return _collapse_symbol_payments(results)
-
     per_share = _per_share_payment(records, document, stock)
     if per_share is None or per_share <= 0:
-        return _collapse_symbol_payments(results)
+        return results
 
     if not results:
         announced_ex = row_ex_date or (document.ex_dividend_date if document else None)
@@ -476,7 +425,7 @@ def _holding_payments_for_month(  # noqa: C901
                     )
 
     if results:
-        return _collapse_symbol_payments(results)
+        return results
 
     payment_months = expected_payment_months(
         records,
@@ -513,7 +462,7 @@ def _holding_payments_for_month(  # noqa: C901
         status="scheduled",
         shares=shares,
     )
-    return _collapse_symbol_payments(results)
+    return results
 
 
 def _summarize_month(
@@ -562,23 +511,33 @@ def _summarize_month(
 def build_month_exposure_from_receipts(
     holdings: Sequence[PortfolioHolding],
     target_month: date,
-    receipts: Sequence[Any],
+    receipts: Sequence[DividendReceipt],
     *,
     reference_date: date,
+    estimated: bool = False,
 ) -> MonthDividendExposure:
-    """Build month exposure from posted receipts for open positions."""
+    """Build month exposure from recorded payments or estimates for open positions."""
     holding_by_symbol = {
         holding.symbol.strip().upper(): holding for holding in holdings if holding.shares > 0
     }
     payments: list[HoldingMonthDividend] = []
 
+    net_paid: float | None = None
     for receipt in receipts:
         sym = receipt.symbol.strip().upper()
         holding = holding_by_symbol.get(sym)
         if holding is None:
             continue
         company = holding.company_name or receipt.symbol
-        status = "received" if receipt.pay_date <= reference_date else "scheduled"
+        if estimated:
+            status = "estimated"
+        else:
+            status = "received" if receipt.pay_date <= reference_date else "scheduled"
+        if status == "received":
+            net = receipt.net_usd
+            if net is None:
+                net = receipt.gross_usd - receipt.withholding_usd
+            net_paid = (net_paid or 0.0) + net
         payments.append(
             HoldingMonthDividend(
                 symbol=receipt.symbol,
@@ -598,104 +557,35 @@ def build_month_exposure_from_receipts(
         label=target_month.strftime("%B %Y"),
         total_cash=round(sum(item.expected_cash for item in payments), 2),
         holdings=payments,
+        posted_net_cash=round(net_paid, 2) if net_paid is not None else None,
     )
 
 
-def merge_current_month_with_receipts(
+def _merge_current_month_with_receipts(
     library_month: MonthDividendExposure,
     receipt_month: MonthDividendExposure,
-    *,
-    reference_date: date,
+    posted: Sequence[DividendReceipt],
 ) -> MonthDividendExposure:
-    """
-    Prefer imported receipt cash for received payments; keep library scheduled/projected rows.
-    """
-    receipt_events = {
-        (item.symbol.strip().upper(), item.ex_date, item.payment_date)
-        for item in receipt_month.holdings
-    }
-    supplemental = [
-        item
-        for item in library_month.holdings
-        if (item.symbol.strip().upper(), item.ex_date, item.payment_date) not in receipt_events
-        and item.payment_date is not None
-        and (
-            (item.status == "estimated" and item.payment_date <= reference_date)
-            or (item.status in {"scheduled", "projected"} and item.payment_date > reference_date)
-        )
-    ]
-    holdings = list(receipt_month.holdings) + supplemental
-    holdings.sort(key=lambda item: item.expected_cash, reverse=True)
-    return MonthDividendExposure(
-        month_start=library_month.month_start,
-        label=library_month.label,
-        total_cash=round(sum(item.expected_cash for item in holdings), 2),
-        holdings=holdings,
-    )
+    from services.portfolio_dividend_cash import matches_posted_dividend
 
-
-def enrich_calendar_with_receipts(
-    calendar: PortfolioDividendCalendar,
-    holdings: Sequence[PortfolioHolding],
-    receipt_store: Any | None = None,
-) -> PortfolioDividendCalendar:
-    """
-    Overlay posted receipts for open holdings on last/current months.
-
-    Library history drives forward projections; receipts are authoritative for paid cash.
-    """
-    from data_ingestion.dividend_receipt_store import DividendReceiptStore
-
-    symbols = {holding.symbol.strip().upper() for holding in holdings if holding.shares > 0}
-    if not symbols:
-        return calendar
-    store = receipt_store or DividendReceiptStore()
-    today = calendar.reference_date
-
-    previous = calendar.last_month.month_start
-    last_end = month_end(previous)
-    posted = [
-        receipt
-        for receipt in store.list_for_month(
-            previous.year, previous.month, through=last_end, symbols=symbols
-        )
-        if receipt.source == "ibkr"
-    ]
-    if posted:
-        calendar.last_month = build_month_exposure_from_receipts(
-            holdings,
-            previous,
-            posted,
-            reference_date=last_end,
-        )
-        calendar.last_month.posted_net_cash = round(
-            sum(
-                receipt.net_usd if receipt.net_usd is not None else receipt.gross_usd
-                for receipt in posted
-            ),
-            2,
-        )
-
-    current_receipts = store.list_for_month(
-        calendar.current_month.month_start.year,
-        calendar.current_month.month_start.month,
-        through=today,
-        symbols=symbols,
-    )
-    if current_receipts:
-        receipt_current = build_month_exposure_from_receipts(
-            holdings,
-            calendar.current_month.month_start,
-            current_receipts,
-            reference_date=today,
-        )
-        calendar.current_month = merge_current_month_with_receipts(
-            calendar.current_month,
-            receipt_current,
-            reference_date=today,
-        )
-
-    return calendar
+    posted_by_symbol: dict[str, list[DividendReceipt]] = defaultdict(list)
+    for receipt in posted:
+        posted_by_symbol[receipt.symbol.strip().upper()].append(receipt)
+    for item in library_month.holdings:
+        if item.payment_date is None or any(
+            matches_posted_dividend(
+                receipt,
+                ex_date=item.ex_date,
+                pay_date=item.payment_date,
+                per_share_usd=item.per_share,
+            )
+            for receipt in posted_by_symbol[item.symbol.strip().upper()]
+        ):
+            continue
+        receipt_month.holdings.append(item)
+    receipt_month.holdings.sort(key=lambda item: item.expected_cash, reverse=True)
+    receipt_month.total_cash = round(sum(item.expected_cash for item in receipt_month.holdings), 2)
+    return receipt_month
 
 
 def build_portfolio_dividend_calendar(
@@ -707,55 +597,74 @@ def build_portfolio_dividend_calendar(
     reference_date: date | None = None,
     receipt_store: DividendReceiptStore | None = None,
 ) -> PortfolioDividendCalendar:
-    """Build last / current / next month dividend exposure for open holdings."""
+    """Build the receipt-backed calendar for previous, current, and next month."""
     from services.portfolio_context import create_portfolio_context
+    from services.portfolio_dividend_cash import completed_dividend_estimates
 
     today = reference_date or date.today()
-    current = month_start(today)
-    last_month = add_months(current, -1)
-    next_month = add_months(current, 1)
+    current_month = month_start(today)
+    last_month = add_months(current_month, -1)
     holdings = [holding for holding in holdings if holding.shares > 0]
     ctx = create_portfolio_context(db_path=receipt_store.db_path if receipt_store else None)
-    detail_service = ctx.detail
-    receipts: dict[str, list[DividendReceipt]] = defaultdict(list)
-    if holdings:
-        symbols = {holding.symbol.strip().upper() for holding in holdings}
-        store = receipt_store or ctx.receipts
-        for receipt in store.list_posted_between(add_months(current, -15), today, symbols=symbols):
-            if receipt.source == "ibkr":
-                receipts[receipt.symbol.strip().upper()].append(receipt)
+    store = receipt_store or ctx.receipts
+    symbols = {holding.symbol.strip().upper() for holding in holdings}
+    posted = store.list_posted_between(date.min, today) if holdings else []
+    active_receipts = [row for row in posted if row.symbol.strip().upper() in symbols]
+    last_receipts = [row for row in active_receipts if _in_month(row.pay_date, last_month)]
+    current_receipts = [row for row in active_receipts if _in_month(row.pay_date, current_month)]
+    recent_receipts: dict[str, list[DividendReceipt]] = defaultdict(list)
+    recent_start = add_months(current_month, -15)
+    for receipt in active_receipts:
+        if receipt.source == "ibkr" and receipt.pay_date >= recent_start:
+            recent_receipts[receipt.symbol.strip().upper()].append(receipt)
 
-    return PortfolioDividendCalendar(
-        reference_date=today,
-        last_month=_summarize_month(
-            holdings,
-            last_month,
-            vector_docs=vector_docs,
-            stock_data=stock_data,
-            row_dates=row_dates,
-            reference_date=today,
-            detail_service=detail_service,
-        ),
-        current_month=_summarize_month(
-            holdings,
-            current,
-            vector_docs=vector_docs,
-            stock_data=stock_data,
-            row_dates=row_dates,
-            reference_date=today,
-            detail_service=detail_service,
-        ),
-        next_month=_summarize_month(
-            holdings,
-            next_month,
-            vector_docs=vector_docs,
-            stock_data=stock_data,
-            row_dates=row_dates,
-            broker_receipts=receipts,
-            reference_date=today,
-            detail_service=detail_service,
-        ),
+    last_end = month_end(last_month)
+    previous = build_month_exposure_from_receipts(
+        holdings, last_month, last_receipts, reference_date=last_end
     )
+    if holdings:
+        estimates = completed_dividend_estimates(
+            receipts=store,
+            posted=posted,
+            holdings=holdings,
+            documents=vector_docs,
+            detail=ctx.detail,
+            through=last_end,
+            since=last_month,
+        )
+        estimated = build_month_exposure_from_receipts(
+            holdings, last_month, estimates, reference_date=last_end, estimated=True
+        )
+        previous.holdings.extend(estimated.holdings)
+        previous.holdings.sort(key=lambda item: item.expected_cash, reverse=True)
+        previous.total_cash = round(previous.total_cash + estimated.total_cash, 2)
+
+    current = _merge_current_month_with_receipts(
+        _summarize_month(
+            holdings,
+            current_month,
+            vector_docs=vector_docs,
+            stock_data=stock_data,
+            row_dates=row_dates,
+            reference_date=today,
+            detail_service=ctx.detail,
+        ),
+        build_month_exposure_from_receipts(
+            holdings, current_month, current_receipts, reference_date=today
+        ),
+        last_receipts + current_receipts,
+    )
+    upcoming = _summarize_month(
+        holdings,
+        add_months(current_month, 1),
+        vector_docs=vector_docs,
+        stock_data=stock_data,
+        row_dates=row_dates,
+        broker_receipts=recent_receipts,
+        reference_date=today,
+        detail_service=ctx.detail,
+    )
+    return PortfolioDividendCalendar(previous, current, upcoming, today)
 
 
 def month_comparison_change_pct(current: float, other: float) -> float | None:
@@ -779,10 +688,14 @@ def create_month_comparison_chart(calendar: PortfolioDividendCalendar) -> Any:
 
     months = [calendar.last_month, calendar.current_month, calendar.next_month]
     labels = [month.label for month in months]
-    bases = [
-        "Posted gross" if month.posted_net_cash is not None else "Estimated gross"
-        for month in months
-    ]
+    bases = []
+    for month in months:
+        if month.posted_net_cash is None:
+            bases.append("Estimated gross")
+        elif any(item.status != "received" for item in month.holdings):
+            bases.append("Posted and estimated gross")
+        else:
+            bases.append("Posted gross")
     totals = [month.total_cash for month in months]
     colors = ["#90a4ae", "#1976d2", "#43a047"]
 

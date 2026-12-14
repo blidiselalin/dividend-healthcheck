@@ -42,7 +42,6 @@ def maybe_sync_received_dividends(
     force: bool = False,
     db_path: Path | None = None,
     symbols: list[str] | None = None,
-    fetch_nasdaq: bool | None = None,
     fetch_remote: bool | None = None,
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> DividendSyncStats | None:
@@ -61,7 +60,7 @@ def maybe_sync_received_dividends(
         except Exception:  # noqa: S110
             pass
     if fetch_remote is None:
-        fetch_remote = fetch_nasdaq if fetch_nasdaq is not None else force
+        fetch_remote = force
     stats = sync_received_dividends(
         db_path=db_path,
         symbols=symbols,
@@ -82,7 +81,6 @@ def sync_received_dividends(
     db_path: Path | None = None,
     symbols: list[str] | None = None,
     fetch_remote: bool = False,
-    fetch_nasdaq: bool | None = None,  # deprecated alias for fetch_remote
     progress_callback: Callable[[float, str], None] | None = None,
 ) -> DividendSyncStats:
     """
@@ -96,10 +94,8 @@ def sync_received_dividends(
     Remote Yahoo/Nasdaq lookups are off by default so background sync does not
     block on live network calls; pass ``fetch_remote=True`` for explicit refresh.
     """
-    if fetch_nasdaq is not None:
-        fetch_remote = fetch_nasdaq
     from services.dividend_payment_dates import (
-        clear_nasdaq_payment_cache,
+        clear_payment_date_cache,
         reconcile_receipt_dates,
     )
 
@@ -111,7 +107,7 @@ def sync_received_dividends(
     if not holdings:
         return DividendSyncStats(0, 0, 0, 0, 0)
 
-    clear_nasdaq_payment_cache()
+    clear_payment_date_cache()
     documents = _load_documents([holding.symbol for holding in holdings], fetch_remote=fetch_remote)
     today = date.today()
 

@@ -1090,3 +1090,98 @@ def test_later_statement_preserves_estimated_opening_date_for_history(
     assert len(opening) == 1
     assert opening[0].purchase_date == date(2025, 1, 1)
     assert opening[0].shares == pytest.approx(20)
+
+
+def test_november_income_uses_ibkr_accruals_until_cash_posts(tmp_path: Path) -> None:
+    from services.portfolio_dividend_cash import build_merged_dividend_income_records
+
+    db = tmp_path / "portfolio.db"
+    position_rows = (
+        "Open Positions,Data,Summary,Stocks,USD,AFG,35,100,100,3500\n"
+        "Open Positions,Data,Summary,Stocks,USD,SBUX,50,80,80,4000\n"
+    )
+    receipt_row = (
+        'Dividends,Data,USD,2026-11-16,"AFG(US0259321042) Cash Dividend USD 1.00 per Share",35\n'
+    )
+    accrual_header = (
+        "Change in Dividend Accruals,Header,Asset Category,Currency,Symbol,Date,Ex Date,"
+        "Pay Date,Quantity,Tax,Fee,Gross Rate,Gross Amount,Net Amount,Code\n"
+    )
+
+    def statement(period: str, rows: str) -> str:
+        return (
+            "Statement,Data,Title,Activity Statement\n"
+            f'Statement,Data,Period,"{period}"\n'
+            "Account Information,Data,Account,U1234567\n"
+            "Account Information,Data,Base Currency,USD\n"
+            + position_rows
+            + receipt_row
+            + accrual_header
+            + rows
+        )
+
+    initial = statement(
+        "November 1, 2026 - November 24, 2026",
+        "Change in Dividend Accruals,Data,Stocks,USD,AFG,2026-11-09,2026-11-10,"
+        "2026-11-25,35,12.25,0,3.50,122.50,110.25,Po\n"
+        "Change in Dividend Accruals,Data,Stocks,USD,SBUX,2026-11-12,2026-11-13,"
+        "2026-11-27,50,3.15,0,0.63,31.50,28.35,Po\n"
+        "Change in Dividend Accruals,Data,Stocks,USD,SBUX,2026-11-12,2026-11-13,"
+        "2026-11-26,50,3.15,0,0.63,31.50,28.35,Po\n"
+        "Change in Dividend Accruals,Data,Stocks,USD,SBUX,2026-11-13,2026-11-13,"
+        "2026-11-26,50,-3.15,0,0.63,-31.50,-28.35,Re\n",
+    )
+    ctx = create_portfolio_context(db_path=db)
+    assert apply_import(initial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
+    assert not apply_import(initial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
+
+    # A cached forecast from a closed position must stay out of the total.
+    ctx.receipts.sync_receipt(
+        "OHI",
+        ex_date=date(2026, 11, 12),
+        pay_date=date(2026, 11, 25),
+        per_share_usd=0.68,
+        shares_held=10,
+        gross_usd=6.8,
+    )
+
+    def november():
+        with (
+            patch("services.portfolio_context.create_portfolio_context", return_value=ctx),
+            patch(
+                "services.portfolio_dividend_cash.resolve_dividend_documents", return_value=({}, {})
+            ),
+        ):
+            records = build_merged_dividend_income_records(reference_date=date(2026, 12, 2))
+        return next(record for record in records if record.period == date(2026, 11, 1))
+
+    assert len(ctx.receipts.list_posted_between(date(2026, 11, 1), date(2026, 11, 30))) == 1
+    assert november().gross_usd == 189.0
+    assert november().net_usd == 173.6
+    assert november().source == "Broker receipts + IBKR accruals"
+
+    partial = statement(
+        "November 25, 2026 - November 26, 2026",
+        "",
+    ) + (
+        "Dividends,Data,USD,2026-11-25,"
+        '"AFG(US0259321042) Cash Dividend USD 3.50 per Share",122.50\n'
+        'Withholding Tax,Data,USD,2026-11-25,"AFG(US0259321042) Cash Dividend - US Tax",-12.25\n'
+    )
+    assert apply_import(partial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
+    assert not apply_import(initial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
+    assert november().gross_usd == 189.0
+    assert november().net_usd == 173.6
+
+    final = statement(
+        "November 27, 2026 - November 30, 2026",
+        "",
+    ) + (
+        "Dividends,Data,USD,2026-11-27,"
+        '"SBUX(US8552441094) Cash Dividend USD 0.63 per Share",31.50\n'
+        'Withholding Tax,Data,USD,2026-11-27,"SBUX(US8552441094) Cash Dividend - US Tax",-3.15\n'
+    )
+    assert apply_import(final, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
+    assert november().gross_usd == 189.0
+    assert november().net_usd == 173.6
+    assert november().source == "Broker receipts"

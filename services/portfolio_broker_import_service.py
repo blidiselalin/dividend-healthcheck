@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from enum import Enum
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from data_ingestion.purchase_journal_store import BrokerFill
 from services.ibkr_activity_parser import (
@@ -36,6 +37,9 @@ from services.portfolio_import_pipeline import (
     trade_execution_key,
 )
 from services.portfolio_timeline_service import sync_monthly_portfolio_timeline
+
+if TYPE_CHECKING:
+    from data_ingestion.dividend_receipt_store import DividendReceiptStore
 
 logger = logging.getLogger(__name__)
 
@@ -94,6 +98,7 @@ class ImportApplyResult:
     dividend_rows_duplicates: int = 0
     dividend_rows_rejected: int = 0
     dividend_net_imported_usd: float = 0.0
+    dividend_schedule_updated: bool = False
     excluded_dividends: list[dict[str, str]] = field(default_factory=list)
 
     @property
@@ -103,6 +108,7 @@ class ImportApplyResult:
             or self.trades_imported > 0
             or self.dividends_imported > 0
             or self.deposits_imported > 0
+            or self.dividend_schedule_updated
         )
 
     @property
@@ -353,6 +359,7 @@ def _apply_import_body(  # noqa: C901
     from services.dividend_receipt_dedup_service import reconcile_dividend_receipts
 
     reconcile_dividend_receipts(ctx.receipts)
+    schedule_updated = save_dividend_schedule(ctx.receipts, statement)
 
     _report(progress, "Updating dividend totals on holdings…", 0.60)
     for symbol in open_symbols:
@@ -491,6 +498,59 @@ def _apply_import_body(  # noqa: C901
         dividend_rows_rejected=dividend_stats["rejected"],
         dividend_net_imported_usd=round(dividend_stats["net_usd"], 2),
         excluded_dividends=excluded_dividends,
+        dividend_schedule_updated=schedule_updated,
+    )
+
+
+def save_dividend_schedule(
+    receipts: DividendReceiptStore, statement: IBKRActivityStatement
+) -> bool:
+    """Save remaining accruals as scheduled amounts, separate from cash receipts."""
+    from data_ingestion.dividend_receipt_store import DividendReceipt
+    from services.ibkr_activity_parser import (
+        IBKRDividendAccrual,
+        _statement_eur_per_usd,
+        parse_statement_period,
+    )
+
+    period = parse_statement_period(statement.meta.period or "")
+    if period is None or not statement.has_dividend_accruals_section:
+        return False
+
+    start, end = period
+    account = (statement.meta.account or "").strip()
+    fx = _statement_eur_per_usd(statement)
+    balances: dict[tuple[str, date, date, str], list[IBKRDividendAccrual]] = defaultdict(list)
+    for row in statement.dividend_accruals:
+        if row.pay_date > end and (row.currency == "USD" or (row.currency == "EUR" and fx)):
+            balances[(row.symbol, row.ex_date, row.pay_date, row.currency)].append(row)
+
+    payments = []
+    for (symbol, ex_date, pay_date, currency), rows in balances.items():
+        usd_scale = 1.0 / fx if currency == "EUR" and fx else 1.0
+        gross = round(sum(row.gross for row in rows) * usd_scale, 2)
+        shares = sum(row.shares for row in rows)
+        if gross <= 0 or shares <= 0:
+            continue
+        net = round(sum(row.net for row in rows) * usd_scale, 2)
+        payments.append(
+            DividendReceipt(
+                symbol=symbol,
+                ex_date=ex_date,
+                pay_date=pay_date,
+                per_share_usd=round(gross / shares, 6),
+                shares_held=shares,
+                gross_usd=gross,
+                net_usd=net,
+            )
+        )
+
+    return receipts.save_broker_dividend_schedule(
+        account=account,
+        period_start=start,
+        period_end=end,
+        payments=payments,
+        updated_events={(symbol, ex_date) for symbol, ex_date, _, _ in balances},
     )
 
 

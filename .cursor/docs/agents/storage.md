@@ -6,8 +6,9 @@
 |-------|------------|--------|
 | App | Streamlit (`app.py`) | HTTPS via host Caddy → `127.0.0.1:8501` |
 | Database | **PostgreSQL 16** (Docker) | `DATABASE_URL` — **source of truth** |
-| Market library | `stock_documents` (JSONB) | Shared S&P data; hourly refresh |
-| Legacy import | `/data/users/`, `/data/vectordb/` | **Import only** — not runtime |
+| Market library | `stock_documents` (JSONB) | Shared S&P data. The in-app price daemon defaults to every 30 minutes with PostgreSQL. |
+| Persistence | `dividendscope-persistent-data` | Compose volume. The PostgreSQL cluster lives under `/data/postgres`. |
+| Legacy import | `/data/users/`, `/data/vectordb/` | Optional archive inputs for a one-time migration |
 
 **Do not** add runtime paths that write portfolio or market data to SQLite files or Chroma when `DATABASE_URL` is set.
 
@@ -17,15 +18,19 @@
 |------|----------------|-----------|
 | Users | `users`, `access_requests` | global |
 | Holdings | `holdings` | `user_id` |
-| Purchases | `purchase_journal` | `user_id` |
-| Deposits | `monthly_deposits` | `user_id` |
-| Net dividends | `net_dividends` | `user_id` |
-| Dividend receipts | `dividend_receipts` | `user_id` + symbol |
+| Trade fills and opening lots | `purchase_journal` | `user_id` |
+| Deposits and month-end portfolio values | `monthly_deposits` | `user_id` |
+| Monthly dividend totals | `net_dividends` | `user_id` |
+| Cash receipts and computed payment history | `dividend_receipts` | `user_id` + symbol |
+| IBKR accruals and statement coverage | `ibkr_dividend_accruals` | `user_id` + broker account |
+| Sector targets | `user_sector_targets` | `user_id` |
 | Market docs | `stock_documents` | symbol (shared) |
 | Price history | `stock_price_history` | symbol (shared) |
 | Dividend history | `stock_dividend_history` | symbol (shared) |
+| Benchmark prices and metadata | `benchmark_price_history`, `benchmark_etf_info` | benchmark symbol (shared) |
+| S&P 500 constituent snapshots | `sp500_constituent_snapshots` | snapshot ID and capture timestamp (shared) |
 
-**Chroma legacy:** time series in JSONB map to `stock_price_history` and `stock_dividend_history`.
+Cash totals use the posted-receipt filters to exclude computed rows. Migration 018 keeps IBKR accruals and their statement cutoff in a separate account-scoped table. Portfolio resets and import rollback include schedules, and schedule updates participate in the portfolio fingerprint. Stock time series can be backfilled from document JSONB into the normalized history tables.
 
 ## Required patterns
 

@@ -6,6 +6,7 @@ from datetime import date
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from data_ingestion.dividend_receipt_store import DividendReceipt
 from data_ingestion.models import DividendRecord, StockDocument
 from data_ingestion.portfolio_store import PortfolioHolding
 from services.portfolio_dividend_cash import (
@@ -161,11 +162,14 @@ def test_resolve_month_dividend_cash_estimates_when_receipts_are_absent() -> Non
 def test_build_merged_dividend_income_records_fills_current_month_from_compute() -> None:
     today = date.today()
     store = SimpleNamespace(list_dividends=lambda: [])
-    receipts = SimpleNamespace(monthly_gross_totals=lambda **kwargs: {})
+    receipts = SimpleNamespace(
+        list_posted_between=lambda *args, **kwargs: [], list_broker_dividend_schedules=list
+    )
     ctx = SimpleNamespace(
         dividends=store,
         receipts=receipts,
         portfolio=SimpleNamespace(list_open_holdings=lambda: [_holding()]),
+        detail=None,
     )
 
     with (
@@ -200,8 +204,14 @@ def test_build_merged_dividend_income_records_fills_current_month_from_compute()
 def test_merged_records_keep_broker_withholding() -> None:
     store = SimpleNamespace(list_dividends=lambda: [])
     receipts = SimpleNamespace(
-        monthly_gross_totals=lambda **kwargs: {(2026, 5): 100.0},
-        monthly_net_totals=lambda **kwargs: {(2026, 5): 85.0},
+        list_broker_dividend_schedules=list,
+        list_posted_between=lambda *args, computed_only=False: []
+        if computed_only
+        else [
+            DividendReceipt(
+                "KO", date(2026, 5, 1), date(2026, 5, 15), 1.0, 100, 100.0, net_usd=85.0
+            )
+        ],
     )
     ctx = SimpleNamespace(
         dividends=store,
@@ -238,8 +248,14 @@ def test_posted_receipts_replace_inflated_month_and_exclude_future_months() -> N
         ]
     )
     receipts = SimpleNamespace(
-        monthly_gross_totals=lambda **kwargs: {(this_year, 1): 10.0},
-        monthly_net_totals=lambda **kwargs: {(this_year, 1): 9.0},
+        list_broker_dividend_schedules=list,
+        list_posted_between=lambda *args, computed_only=False: []
+        if computed_only
+        else [
+            DividendReceipt(
+                "KO", date(this_year, 1, 1), date(this_year, 1, 15), 1.0, 10, 10.0, net_usd=9.0
+            )
+        ],
     )
     ctx = SimpleNamespace(dividends=store, receipts=receipts)
     with patch("services.portfolio_context.create_portfolio_context", return_value=ctx):
@@ -251,3 +267,109 @@ def test_posted_receipts_replace_inflated_month_and_exclude_future_months() -> N
     assert records[0].gross_usd == 10.0
     assert records[0].net_usd == 9.0
     assert records[0].tax_withheld_usd == 1.0
+
+
+def test_completed_months_use_estimates_for_missing_payments(tmp_path) -> None:
+    from services.portfolio_context import create_portfolio_context
+    from services.portfolio_dividend_calendar import (
+        build_portfolio_dividend_calendar,
+        create_month_comparison_chart,
+    )
+
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    for symbol in ("KO", "IBM", "SBUX"):
+        ctx.portfolio.upsert_holding(symbol, shares=10, avg_cost_per_share=40)
+        ctx.journal.add_purchase(symbol, date(2026, 1, 1), 40, shares=10)
+
+    def save_payment(symbol, ex_date, pay_date, gross, *, imported=False, net=None):
+        if imported:
+            ctx.receipts.upsert_broker_receipt(
+                symbol=symbol,
+                ex_date=ex_date,
+                pay_date=pay_date,
+                per_share_usd=gross / 10,
+                shares_held=10,
+                gross_usd=gross,
+                withholding_usd=gross - net,
+                net_usd=net,
+                dedup_key=f"{symbol}-{pay_date}",
+            )
+        else:
+            ctx.receipts.sync_receipt(
+                symbol,
+                ex_date=ex_date,
+                pay_date=pay_date,
+                per_share_usd=gross / 10,
+                shares_held=10,
+                gross_usd=gross,
+            )
+
+    save_payment("IBM", date(2026, 6, 10), date(2026, 6, 10), 10, imported=True, net=9)
+    save_payment("IBM", date(2026, 9, 10), date(2026, 9, 10), 10, imported=True, net=9)
+    save_payment("KO", date(2026, 9, 21), date(2026, 10, 15), 20)
+    save_payment("KO", date(2026, 11, 1), date(2026, 11, 16), 100, imported=True, net=85)
+    save_payment("KO", date(2026, 11, 1), date(2026, 11, 20), 101)
+    # This cached estimate used a generic two-week lag. The broker history puts it in December.
+    save_payment("IBM", date(2026, 11, 10), date(2026, 11, 24), 10)
+
+    docs = {
+        "IBM": StockDocument(
+            symbol="IBM",
+            name="IBM",
+            dividend_history=[
+                DividendRecord(date(2026, 5, 10), None, 1),
+                DividendRecord(date(2026, 8, 10), None, 1),
+                DividendRecord(date(2026, 11, 10), None, 1),
+            ],
+        ),
+        "SBUX": StockDocument(
+            symbol="SBUX",
+            name="Starbucks",
+            dividend_history=[
+                DividendRecord(date(2026, 11, 13), date(2026, 11, 27), 0.6),
+            ],
+        ),
+    }
+    reference = date(2026, 12, 1)
+    holdings = ctx.portfolio.list_open_holdings()
+
+    def history():
+        return {
+            row.period_key: row
+            for row in build_merged_dividend_income_records(
+                holdings=holdings, reference_date=reference
+            )
+        }
+
+    with (
+        patch("services.portfolio_context.create_portfolio_context", return_value=ctx),
+        patch(
+            "services.portfolio_dividend_cash.resolve_dividend_documents", return_value=(docs, {})
+        ),
+    ):
+        records = history()
+        assert records["2026-10"].gross_usd == 20
+        assert records["2026-10"].net_usd == 18
+        assert records["2026-10"].source == "Estimated from payment history"
+        assert records["2026-11"].gross_usd == 106
+        assert records["2026-11"].net_usd == 90.4
+        assert records["2026-11"].source == "Broker receipts + estimate"
+
+        calendar = build_portfolio_dividend_calendar(
+            holdings,
+            vector_docs=docs,
+            stock_data={},
+            reference_date=reference,
+            receipt_store=ctx.receipts,
+        )
+        assert calendar.last_month.received_cash == 100
+        assert calendar.last_month.estimated_paid_cash == 6
+        chart = create_month_comparison_chart(calendar)
+        assert chart.data[0].customdata[0] == "Posted and estimated gross"
+
+        # A broker payment with a different ex-date/amount replaces the estimate on its cash date.
+        save_payment("SBUX", date(2026, 11, 27), date(2026, 11, 27), 7, imported=True, net=6)
+        records = history()
+        assert records["2026-11"].gross_usd == 107
+        assert records["2026-11"].net_usd == 91
+        assert records["2026-11"].source == "Broker receipts"

@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import calendar
 import contextlib
+import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,8 @@ from data_ingestion.dividend_transaction import (
 )
 from db.connection import is_unique_violation, open_portfolio_db, use_cloud_sql
 from db.parsing import parse_date
+
+DIVIDEND_SOURCE_IBKR_ACCRUAL = "ibkr-accrual"
 
 _NOT_EXCLUDED_SQL = "is_excluded IS NOT TRUE"
 
@@ -84,6 +87,13 @@ class DividendReceipt:
     source_row_number: int | None = None
 
 
+@dataclass(frozen=True)
+class BrokerDividendSchedule:
+    period_start: date
+    period_end: date
+    payments: list[DividendReceipt]
+
+
 class DividendReceiptStore:
     """Record and query dividend payments received for portfolio holdings."""
 
@@ -113,6 +123,16 @@ class DividendReceiptStore:
                   recorded_at TEXT NOT NULL DEFAULT (datetime('now')),
                   source TEXT NOT NULL DEFAULT 'computed',
                   UNIQUE(symbol, ex_date, per_share_usd, gross_usd)
+                )
+                """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS ibkr_dividend_accruals (
+                    broker_account TEXT PRIMARY KEY,
+                    period_start TEXT NOT NULL,
+                    period_end TEXT NOT NULL,
+                    accruals_json TEXT NOT NULL
                 )
                 """
             )
@@ -1150,9 +1170,15 @@ class DividendReceiptStore:
         return self.list_posted_between(date(year, month, 1), cutoff, symbols=symbols)
 
     def list_posted_between(
-        self, start: date, end: date, *, symbols: set[str] | None = None
+        self,
+        start: date,
+        end: date,
+        *,
+        symbols: set[str] | None = None,
+        computed_only: bool = False,
     ) -> list[DividendReceipt]:
-        """Posted cash receipts with a payment date inside the inclusive range."""
+        """Read posted cash or stored estimates inside the inclusive payment-date range."""
+        totals_filter = _receipt_totals_filter(posted_cash_only=True, computed_only=computed_only)
         params: tuple[str, ...] = (start.isoformat(), end.isoformat())
         symbol_filter = ""
         if symbols:
@@ -1168,7 +1194,7 @@ class DividendReceiptStore:
                 {self._RECEIPT_SELECT}
                 FROM dividend_receipts
                 WHERE pay_date >= ? AND pay_date <= ?
-                    {symbol_filter}{user_filter}{_POSTED_CASH_WHERE}
+                    {symbol_filter}{user_filter}{totals_filter}
                 ORDER BY pay_date, symbol, ex_date
                 """,
                 params,
@@ -1237,13 +1263,136 @@ class DividendReceiptStore:
                 )
             return int(cursor.rowcount or 0)
 
+    def save_broker_dividend_schedule(
+        self,
+        *,
+        account: str,
+        period_start: date,
+        period_end: date,
+        payments: list[DividendReceipt],
+        updated_events: set[tuple[str, date]],
+    ) -> bool:
+        """Save the latest schedule for one account, retaining earlier unsettled bookings."""
+        with self._connect() as connection:
+            scope = " AND user_id = ?" if connection.is_postgres else ""
+            owner = (connection.user_id,) if connection.is_postgres else ()
+            row = connection.execute(
+                "SELECT period_start, period_end, accruals_json FROM ibkr_dividend_accruals "
+                "WHERE broker_account = ?" + scope,
+                (account, *owner),
+            ).fetchone()
+            if row is not None:
+                previous_end = parse_date(row["period_end"])
+                if previous_end > period_end:
+                    return False
+                saved = self._decode_dividend_schedule(row, account)
+                payments = payments + [
+                    item
+                    for item in saved.payments
+                    if item.pay_date > period_end
+                    and saved.period_start < period_start
+                    and (item.symbol, item.ex_date) not in updated_events
+                ]
+                if period_start - timedelta(days=1) <= previous_end:
+                    period_start = min(period_start, saved.period_start)
+            payload = json.dumps(
+                [
+                    [
+                        item.symbol,
+                        item.ex_date.isoformat(),
+                        item.pay_date.isoformat(),
+                        item.per_share_usd,
+                        item.shares_held,
+                        item.gross_usd,
+                        item.net_usd,
+                    ]
+                    for item in sorted(payments, key=lambda p: (p.pay_date, p.symbol, p.ex_date))
+                ],
+                separators=(",", ":"),
+            )
+            params = (account, period_start.isoformat(), period_end.isoformat(), payload)
+            if row is not None and (
+                parse_date(row["period_start"]) == period_start
+                and parse_date(row["period_end"]) == period_end
+                and row["accruals_json"] == payload
+            ):
+                return False
+            if connection.is_postgres:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO ibkr_dividend_accruals
+                        (user_id, broker_account, period_start, period_end, accruals_json)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT (user_id, broker_account) DO UPDATE SET
+                        period_start = EXCLUDED.period_start, period_end = EXCLUDED.period_end,
+                        accruals_json = EXCLUDED.accruals_json
+                    WHERE ibkr_dividend_accruals.period_end <= EXCLUDED.period_end
+                    """,
+                    (*owner, *params),
+                )
+            else:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO ibkr_dividend_accruals
+                        (broker_account, period_start, period_end, accruals_json)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (broker_account) DO UPDATE SET
+                        period_start = excluded.period_start, period_end = excluded.period_end,
+                        accruals_json = excluded.accruals_json
+                    WHERE ibkr_dividend_accruals.period_end <= excluded.period_end
+                    """,
+                    params,
+                )
+            return int(cursor.rowcount or 0) > 0
+
+    @staticmethod
+    def _decode_dividend_schedule(row: Any, account: str) -> BrokerDividendSchedule:
+        return BrokerDividendSchedule(
+            period_start=parse_date(row["period_start"]),
+            period_end=parse_date(row["period_end"]),
+            payments=[
+                DividendReceipt(
+                    symbol=symbol,
+                    ex_date=parse_date(ex_date),
+                    pay_date=parse_date(pay_date),
+                    per_share_usd=rate,
+                    shares_held=shares,
+                    gross_usd=gross,
+                    source=DIVIDEND_SOURCE_IBKR_ACCRUAL,
+                    broker_account=account or None,
+                    dividend_type=DIVIDEND_TYPE_COMPUTED,
+                    withholding_usd=round(gross - net, 2),
+                    net_usd=net,
+                )
+                for symbol, ex_date, pay_date, rate, shares, gross, net in json.loads(
+                    row["accruals_json"]
+                )
+            ],
+        )
+
+    def list_broker_dividend_schedules(self) -> list[BrokerDividendSchedule]:
+        with self._connect() as connection:
+            where = " WHERE user_id = ?" if connection.is_postgres else ""
+            owner = (connection.user_id,) if connection.is_postgres else ()
+            rows = connection.execute(
+                "SELECT broker_account, period_start, period_end, accruals_json "
+                "FROM ibkr_dividend_accruals" + where,
+                owner,
+            ).fetchall()
+        return [self._decode_dividend_schedule(row, row["broker_account"]) for row in rows]
+
     def delete_all(self) -> int:
         with self._connect() as connection:
             if connection.is_postgres:
+                connection.execute(
+                    "DELETE FROM ibkr_dividend_accruals WHERE user_id = ?",
+                    (connection.user_id,),
+                )
                 cursor = connection.execute(
                     "DELETE FROM dividend_receipts WHERE user_id = ?",
                     (connection.user_id,),
                 )
             else:
+                connection.execute("DELETE FROM ibkr_dividend_accruals")
                 cursor = connection.execute("DELETE FROM dividend_receipts")
             return int(cursor.rowcount or 0)

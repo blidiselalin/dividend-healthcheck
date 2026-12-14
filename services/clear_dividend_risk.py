@@ -21,6 +21,7 @@ from statistics import median
 from typing import Any, Final
 
 METHODOLOGY_VERSION: Final[str] = "1.2"
+MIN_DIVIDEND_GROWTH_YEARS: Final[int] = 2
 
 # --- Threshold constants (single source; UI must import these) ---
 # Coverage / cuts define sustainability. Absolute yield and leverage are soft
@@ -170,6 +171,18 @@ class DividendPaymentEvidence:
     ex_date: date
     amount: float
     frequency: str = "quarterly"
+
+
+@dataclass(frozen=True)
+class DividendGrowthStreak:
+    """Consecutive raises backed by comparable years of regular payouts."""
+
+    symbol: str
+    increase_years: int
+    annual_dividend_per_share: float
+    year_over_year_pct: float
+    streak_cagr_pct: float
+    last_raise_ex_date: date
 
 
 @dataclass(frozen=True)
@@ -548,6 +561,95 @@ def _dividend_alert_payments(
     return [payment for payment in ordered if payment.ex_date not in spikes]
 
 
+def _dividend_payment_frequency(regular: Sequence[DividendPaymentEvidence]) -> int:
+    typical_gap = median(
+        (current.ex_date - prior.ex_date).days for prior, current in pairwise(regular[-9:])
+    )
+    return min((12, 4, 2, 1), key=lambda count: abs(typical_gap * count / 365 - 1))
+
+
+def _annual_payouts_align(
+    earlier: Sequence[DividendPaymentEvidence],
+    later: Sequence[DividendPaymentEvidence],
+    *,
+    day_tolerance: float = 40,
+) -> bool:
+    return all(
+        abs((current.ex_date - prior.ex_date).days - 365) <= day_tolerance
+        for prior, current in zip(earlier, later, strict=False)
+    )
+
+
+def _annual_raise_date(
+    prior: Sequence[DividendPaymentEvidence],
+    current: Sequence[DividendPaymentEvidence],
+    cadence: float,
+) -> date | None:
+    if not _annual_payouts_align(prior, current, day_tolerance=min(40, cadence / 2)):
+        return None
+    payouts = [*prior, *current]
+    if any(
+        abs((after.ex_date - before.ex_date).days - cadence) > cadence / 2
+        for before, after in pairwise(payouts)
+    ):
+        return None
+
+    # Compare interim and final payouts to the same season for semiannual payers.
+    lag = 2 if len(current) == 2 else 1
+    raises = []
+    for before, after in zip(payouts[-len(current) - lag : -lag], current, strict=True):
+        if after.amount < before.amount * 0.999 or _looks_like_split_adjustment(
+            after.amount, before.amount
+        ):
+            return None
+        if after.amount > before.amount * 1.001:
+            raises.append(after.ex_date)
+    return max(raises, default=None)
+
+
+def dividend_growth_streak(
+    evidence: DividendRiskEvidence, *, today: date | None = None
+) -> DividendGrowthStreak | None:
+    """Verify an actual raise in each of at least two comparable payout years."""
+    today = today or date.today()
+    regular = _dividend_alert_payments(evidence.dividend_payments, today)
+    if len(regular) < MIN_DIVIDEND_GROWTH_YEARS + 1:
+        return None
+    frequency = _dividend_payment_frequency(regular)
+    cadence = 365 / frequency
+    if (today - regular[-1].ex_date).days > cadence * 1.5:
+        return None
+
+    annual_dividend = sum(payment.amount for payment in regular[-frequency:])
+    base = annual_dividend
+    year_over_year_pct = 0.0
+    last_raise = None
+    years = 0
+    for end in range(len(regular), 2 * frequency - 1, -frequency):
+        current = regular[end - frequency : end]
+        prior = regular[end - 2 * frequency : end - frequency]
+        raise_date = _annual_raise_date(prior, current, cadence)
+        prior_total = sum(payment.amount for payment in prior)
+        if raise_date is None or base <= prior_total * 1.001:
+            break
+        if last_raise is None:
+            last_raise = raise_date
+            year_over_year_pct = (annual_dividend / prior_total - 1) * 100
+        base = prior_total
+        years += 1
+
+    if years < MIN_DIVIDEND_GROWTH_YEARS or last_raise is None:
+        return None
+    return DividendGrowthStreak(
+        symbol=evidence.symbol,
+        increase_years=years,
+        annual_dividend_per_share=annual_dividend,
+        year_over_year_pct=year_over_year_pct,
+        streak_cagr_pct=((annual_dividend / base) ** (1 / years) - 1) * 100,
+        last_raise_ex_date=last_raise,
+    )
+
+
 def _annual_growth_alert(
     symbol: str, regular: Sequence[DividendPaymentEvidence], frequency: int
 ) -> DividendRiskAlert | None:
@@ -556,10 +658,7 @@ def _annual_growth_alert(
     window = regular[-3 * frequency :]
     if len(window) < 3 * frequency:
         return None
-    if any(
-        abs((current.ex_date - prior.ex_date).days - 365) > 40
-        for prior, current in zip(window, window[frequency:], strict=False)
-    ):
+    if not _annual_payouts_align(window, window[frequency:]):
         return None
     oldest, prior, current = (
         sum(payment.amount for payment in window[start : start + frequency])
@@ -592,10 +691,7 @@ def dividend_history_alerts(
         return ()
     cutoff = today - timedelta(days=365)
     latest = regular[-1]
-    typical_gap = median(
-        (current.ex_date - prior.ex_date).days for prior, current in pairwise(regular[-9:])
-    )
-    frequency = min((12, 4, 2, 1), key=lambda count: abs(typical_gap * count / 365 - 1))
+    frequency = _dividend_payment_frequency(regular)
     cadence = 365 / frequency
     alerts: list[DividendRiskAlert] = []
 
@@ -811,11 +907,6 @@ def _coverage_metric_count(evidence: DividendRiskEvidence) -> int:
 
 def _has_dividend_history(evidence: DividendRiskEvidence) -> bool:
     return len(_regular_payments(evidence.dividend_payments)) >= 2
-
-
-def _core_fields_present(evidence: DividendRiskEvidence) -> bool:
-    """Standard companies need at least one valid coverage metric to assess."""
-    return _coverage_metric_count(evidence) >= 1
 
 
 def _fcf_amount_signals(

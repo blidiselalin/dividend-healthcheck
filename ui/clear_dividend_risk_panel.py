@@ -9,15 +9,17 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date
 from html import escape
 from typing import Any
 
 from services.clear_dividend_risk import (
     METHODOLOGY_VERSION,
+    MIN_DIVIDEND_GROWTH_YEARS,
     ConcentrationLevel,
     ConfidenceLevel,
+    DividendGrowthStreak,
     DividendRiskAlert,
     HoldingDividendRiskAssessment,
     PortfolioDividendIncomeRisk,
@@ -28,6 +30,7 @@ from services.clear_dividend_risk import (
     assess_holdings_dividend_risk,
     assess_portfolio_dividend_income_risk,
     build_high_value_dividend_risk_alerts,
+    dividend_growth_streak,
     dividend_history_alerts,
     evidence_from_stock_data,
     evidence_from_stock_document,
@@ -406,6 +409,7 @@ class PortfolioClearRiskView:
     assessments: dict[str, HoldingDividendRiskAssessment]
     alerts: tuple[DividendRiskAlert, ...] = ()
     history_alerts: tuple[HoldingDividendAlerts, ...] = ()
+    dividend_growers: tuple[DividendGrowthStreak, ...] = ()
 
 
 def _history_alert_priority(alert: DividendRiskAlert) -> tuple[int, float]:
@@ -573,12 +577,21 @@ def build_portfolio_clear_dividend_risk(
     history_alerts.sort(
         key=lambda holding: (*_history_alert_priority(holding.alerts[0]), holding.symbol)
     )
+    growers = sorted(
+        (
+            replace(streak, symbol=symbol)
+            for symbol, evidence in evidence_by_symbol.items()
+            if (streak := dividend_growth_streak(evidence, today=today)) is not None
+        ),
+        key=lambda streak: (-streak.increase_years, -streak.year_over_year_pct, streak.symbol),
+    )
     return PortfolioClearRiskView(
         portfolio=portfolio,
         table_rows=tuple(table),
         assessments=assessments,
         alerts=alerts,
         history_alerts=tuple(history_alerts),
+        dividend_growers=tuple(growers),
     )
 
 
@@ -807,6 +820,45 @@ def _dividend_alert_table_markup(holdings: Sequence[HoldingDividendAlerts]) -> s
     )
 
 
+def _render_dividend_growers(growers: Sequence[DividendGrowthStreak]) -> None:
+    import streamlit as st
+
+    with st.expander("Dividend growers", expanded=bool(growers)):
+        if not growers:
+            st.caption("No current holdings meet the consecutive-raise criteria.")
+            return
+        st.caption(
+            f"At least {MIN_DIVIDEND_GROWTH_YEARS} consecutive years with a regular dividend "
+            "raise. Ranked by streak length, then annual payout growth. "
+            "Payouts per share use the reported currency."
+        )
+        st.dataframe(
+            [
+                {
+                    "Ticker": item.symbol,
+                    "Years of raises": item.increase_years,
+                    "1Y payout growth": item.year_over_year_pct,
+                    "Streak CAGR": item.streak_cagr_pct,
+                    "Annual payout/share": item.annual_dividend_per_share,
+                    "Latest raise ex-date": item.last_raise_ex_date,
+                }
+                for item in growers
+            ],
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "1Y payout growth": st.column_config.NumberColumn(format="%.1f%%"),
+                "Streak CAGR": st.column_config.NumberColumn(
+                    format="%.1f%%", help="Compound annual payout growth over the verified streak."
+                ),
+                "Annual payout/share": st.column_config.NumberColumn(
+                    format="%.4f", help="Total of the latest complete cycle by ex-date."
+                ),
+                "Latest raise ex-date": st.column_config.DateColumn(format="D MMM YYYY"),
+            },
+        )
+
+
 def render_portfolio_clear_dividend_risk(
     rows: Sequence[Any],
     *,
@@ -867,6 +919,8 @@ def render_portfolio_clear_dividend_risk(
             render_html(_dividend_alert_table_markup(view.history_alerts))
         else:
             st.caption("No alerts in the available dividend history.")
+
+    _render_dividend_growers(view.dividend_growers)
 
     render_home_panel(
         "Dividend income risk",

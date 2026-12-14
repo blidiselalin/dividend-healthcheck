@@ -162,9 +162,10 @@ def test_render_dividend_alerts_checks_live_holdings_even_with_stale_rows(
     from services.portfolio_open_holdings import open_portfolio_symbols
 
     ctx = create_portfolio_context(tmp_path / "portfolio.db")
-    for symbol in ("OPEN", "SOLD"):
+    for symbol in ("OPEN", "SOLD", "GROW", "GROWFAST", "SOLDGROW", "NOPAYOUT"):
         ctx.portfolio.upsert_holding(symbol, shares=5.0, avg_cost_per_share=50.0)
     ctx.portfolio.drop_holding("SOLD")
+    ctx.portfolio.drop_holding("SOLDGROW")
     monkeypatch.setattr(
         "services.portfolio_open_holdings.open_portfolio_symbols",
         lambda: open_portfolio_symbols(db_path=ctx.db_path),
@@ -180,8 +181,24 @@ history = [
     SimpleNamespace(ex_date=date.today() - timedelta(days=days), amount=amount)
     for days, amount in ((370, 1.0), (279, 0.75), (188, 0.75), (97, 0.75), (6, 0.75))
 ]
-rows = [SimpleNamespace(ticker=symbol, shares=5) for symbol in ("OPEN", "SOLD")]
-docs = {row.ticker: SimpleNamespace(symbol=row.ticker, dividend_history=history) for row in rows}
+amounts = {
+    "GROW": (1.0, 1.05, 1.11),
+    "GROWFAST": (1.0, 1.10, 1.25),
+    "SOLDGROW": (1.0, 1.12, 1.30),
+}
+histories = {"OPEN": history, "SOLD": history, "NOPAYOUT": []}
+for symbol, rates in amounts.items():
+    histories[symbol] = [
+        SimpleNamespace(
+            ex_date=date.today() - timedelta(days=30 + 91 * (11 - index)), amount=amount
+        )
+        for index, amount in enumerate([rate for rate in rates for _ in range(4)])
+    ]
+rows = [SimpleNamespace(ticker=symbol, shares=5) for symbol in histories]
+docs = {
+    symbol: SimpleNamespace(symbol=symbol, dividend_history=payments)
+    for symbol, payments in histories.items()
+}
 render_portfolio_clear_dividend_risk(rows, vector_docs=docs, stock_by_symbol={}, yield_channels={})
 """
     ).run()
@@ -192,6 +209,12 @@ render_portfolio_clear_dividend_risk(rows, vector_docs=docs, stock_by_symbol={},
     assert "SOLD" not in markup
     assert "<strong>Dividend cut</strong>" in markup
     assert "<strong>No dividend increase in 12 months</strong>" in markup
+
+    growers = next(item for item in app.expander if item.label == "Dividend growers")
+    assert growers.proto.expanded
+    records = next(frame.value for frame in app.dataframe if "Years of raises" in frame.value)
+    assert records["Ticker"].tolist() == ["GROWFAST", "GROW"]
+    assert records["Years of raises"].tolist() == [2, 2]
 
 
 def test_build_portfolio_clear_dividend_risk_summary() -> None:

@@ -29,7 +29,6 @@ _OPTIONAL_SECTIONS = frozenset(
         "Corporate Actions",
         "Fees",
         "Interest",
-        "Change in Dividend Accruals",
         "Stock Yield Enhancement Program Securities Lent",
         "Stock Yield Enhancement Program Collaterals",
         "Forex Balances",
@@ -104,6 +103,17 @@ class IBKRDividend:
 
 
 @dataclass(frozen=True)
+class IBKRDividendAccrual:
+    symbol: str
+    ex_date: date
+    pay_date: date
+    currency: str
+    shares: float
+    gross: float
+    net: float
+
+
+@dataclass(frozen=True)
 class IBKRWithholding:
     symbol: str
     pay_date: date
@@ -167,6 +177,8 @@ class IBKRActivityStatement:
     trades: list[IBKRTrade] = field(default_factory=list)
     dividends: list[IBKRDividend] = field(default_factory=list)
     withholdings: list[IBKRWithholding] = field(default_factory=list)
+    has_dividend_accruals_section: bool = False
+    dividend_accruals: list[IBKRDividendAccrual] = field(default_factory=list)
     cash_transfers: list[IBKRCashTransfer] = field(default_factory=list)
     fx_rates: dict[str, float] = field(default_factory=dict)
     nav_total: float | None = None
@@ -1106,6 +1118,27 @@ def build_canonical_dividends(
     return canonical, rejected
 
 
+def _parse_dividend_accrual(row: list[str], columns: dict[str, int]) -> IBKRDividendAccrual | None:
+    if _cell(row, columns, "Asset Category") != "Stocks":
+        return None
+    symbol = _normalize_symbol(_cell(row, columns, "Symbol") or "")
+    ex_date = _parse_activity_date(_cell(row, columns, "Ex Date"))
+    pay_date = _parse_activity_date(_cell(row, columns, "Pay Date"))
+    currency = _cell(row, columns, "Currency") or ""
+    gross = _parse_float(_cell(row, columns, "Gross Amount"))
+    net = _parse_float(_cell(row, columns, "Net Amount"))
+    shares = _parse_float(_cell(row, columns, "Quantity"))
+    if not symbol or ex_date is None or pay_date is None or pay_date < ex_date:
+        return None
+    if gross is None or net is None or shares is None:
+        return None
+    if not all(isfinite(value) for value in (gross, net, shares)) or not gross or not shares:
+        return None
+    return IBKRDividendAccrual(
+        symbol, ex_date, pay_date, currency, abs(shares) if gross > 0 else -abs(shares), gross, net
+    )
+
+
 def _parse_transfer_row(row: list[str], statement: IBKRActivityStatement) -> None:
     """Account/stock migration rows — counted but not imported as trades or deposits."""
     if len(row) < 4 or row[1] != "Data":
@@ -1127,6 +1160,7 @@ def parse_activity_statement_csv(content: str | bytes) -> IBKRActivityStatement:
     deposits_header_map: dict[str, int] = {}
     trades_header_map: dict[str, int] = {}
     nav_header_map: dict[str, int] = {}
+    accrual_header_map: dict[str, int] = {}
     deposits_subsection: str | None = None
     deposits_usd_gross: float | None = None
 
@@ -1134,6 +1168,15 @@ def parse_activity_statement_csv(content: str | bytes) -> IBKRActivityStatement:
         if not row:
             continue
         section = row[0].strip()
+        if section == "Change in Dividend Accruals" and len(row) >= 2:
+            if row[1] == "Header":
+                accrual_header_map = _header_map(row)
+                statement.has_dividend_accruals_section = True
+            elif row[1] == "Data":
+                accrual = _parse_dividend_accrual(row, accrual_header_map)
+                if accrual is not None:
+                    statement.dividend_accruals.append(accrual)
+            continue
         if _is_ignored_section(section):
             statement.optional_sections_seen.add(section)
             continue

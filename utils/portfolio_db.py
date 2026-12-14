@@ -130,6 +130,7 @@ def compute_portfolio_db_fingerprint(
             "id, symbol, ex_date, pay_date, per_share_usd, shares_held, gross_usd",
         ),
         ("net_dividends", "period_key, year, month, net_usd"),
+        ("ibkr_dividend_accruals", "broker_account, period_start, period_end, accruals_json"),
     )
 
     with open_portfolio_db(path) as connection:

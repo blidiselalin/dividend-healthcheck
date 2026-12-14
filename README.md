@@ -50,10 +50,10 @@ Market and dividend information may be delayed or incomplete.
 - [Load the app locally with Docker](#load-the-app-locally-with-docker)
 - [Load the app locally without Docker](#load-the-app-locally-without-docker)
 - [Authentication](#authentication)
-- [Portfolio Management](#portfolio-management)
+- [Using the portfolio](#using-the-portfolio)
 - [New user guide](#new-user-guide)
 - [Market Data & Ingestion CLI](#market-data--ingestion-cli)
-- [Scoring Framework](#scoring-framework)
+- [Dividend Tiers](#dividend-tiers)
 - [Project Structure](#project-structure)
 - [Configuration Reference](#configuration-reference)
 - [Cloud Deployment (GCP)](#cloud-deployment-gcp)
@@ -82,21 +82,25 @@ Market and dividend information may be delayed or incomplete.
 
 ## Architecture
 
-```
-Browser → Caddy (HTTPS 443) → Streamlit :8501 → PostgreSQL 16
+```mermaid
+flowchart LR
+    Browser -->|Local port 8501| App[DividendScope · Streamlit]
+    Browser -->|Hosted HTTPS 443| Caddy
+    Caddy -->|127.0.0.1:8501| App
+    App --> DB[(PostgreSQL 16)]
 ```
 
 | Component | Technology | Role |
 |---|---|---|
-| **App** | Streamlit 1.42+ | UI, auth, API |
-| **Database** | PostgreSQL 16 (Docker) | Users, portfolios, market library |
-| **Auth** | Google OAuth (OIDC) via `streamlit[auth]` | Login, user isolation |
-| **Market data** | `stock_documents` table (JSONB) | Shared S&P 500 library; live prices every 30 min |
+| **App** | Streamlit in the `dividendscope` Compose service | UI, request orchestration, and in-process workers |
+| **Database** | PostgreSQL 16 in the `postgres` Compose service | User-scoped holdings, trades, deposits, dividends, and settings |
+| **Auth** | Google OIDC via Streamlit | Hosted sign-in and user isolation. Local-only `DIVIDENDSCOPE_AUTH_DISABLE=1` uses the same app service. |
+| **Market data** | `stock_documents` (JSONB), S&P 500 constituent snapshots | Shared research data. The backend price scheduler defaults to every 30 minutes with PostgreSQL. |
 | **Price/dividend history** | `stock_price_history`, `stock_dividend_history` | Yield charts, income calendar |
 | **Benchmark comparison** | `benchmark_price_history`, `benchmark_etf_info` | Portfolio vs S&P 500 / SCHD / Dow / Nasdaq |
 | **Reverse proxy** | Caddy (host) | Auto-TLS via Let's Encrypt |
 
-> **All portfolio data is user-scoped in PostgreSQL.** No SQLite or ChromaDB is used at runtime when `DATABASE_URL` is set.
+Compose stores PostgreSQL under `/data/postgres` on the `dividendscope-persistent-data` volume. The app applies migrations before serving traffic. Session and disk caches hold derived UI data. SQLite and the local JSON market library support direct local development, and old SQLite and Chroma archives can serve as migration inputs. [Storage details](.cursor/docs/agents/storage.md), [GCP deployment](DEPLOY-GCP.md).
 
 ## Architecture Guardrails
 
@@ -109,20 +113,13 @@ Use these conventions when extending the app so features remain fast, testable, 
 - **Cloud SQL as runtime source of truth**: when `DATABASE_URL` is set, avoid introducing new runtime SQLite/Chroma write paths.
 - **Date parsing discipline**: parse DB values through `db.parsing` helpers to support both PostgreSQL and local SQLite tests.
 - **Background-first UI**: heavy portfolio work (live prices, yield preload, dividend sync, vector linking) runs in **background threads** via `services/deferred_startup.py` + `services/background_jobs.py`. UI code should call `schedule_portfolio_reload()` — not block reruns with `reload_portfolio_session()` or synchronous `build_rows_with_cache(use_live_prices=True)`. After IBKR import apply, use `reload_portfolio_after_data_import()`.
-- **Single DB sync checkpoint**: `sync_portfolio_session_with_db()` runs once at app startup (`app.py`). Do not call it from every tab render.
+- **Single DB sync checkpoint**: `app.py` calls `sync_portfolio_session_with_db()` in the main rerun path. Tabs reuse that checkpoint.
 
 ### Portfolio UI runtime
 
 Streamlit reruns stay responsive by separating **paint** from **reload**:
 
-```
-Browser rerun
-  → sync_portfolio_session_with_db()     # fingerprint check; queues refresh if DB changed
-  → hydrate_session_from_disk()          # restore per-user JSON cache when session is empty
-  → apply_background_results()           # merge finished background jobs into session_state
-  → schedule_startup_tasks()             # warm / dividend sync / yield preload on first open
-  → UI reads st.session_state only       # no full portfolio rebuild on tab navigation
-```
+After authentication, `app.py` applies completed background results, restores the portfolio session from cache when needed, checks the database fingerprint, and schedules eligible jobs. The UI renders the session and saved database values during refreshes. [Portfolio UI flows](.cursor/docs/agents/portfolio-ui.md).
 
 The **one-page-first UX is partially implemented**: Home prioritizes summary → health → holdings, with detailed allocation/risk evidence and research/guidance controls expandable. Inline full stock analysis on Home, a fully enriched/filterable Home table, additional YTD/total-return/growth headline metrics, complete chart consolidation, and Dashboard / Research / Manage navigation remain future increments. Existing detail and workspace views remain available.
 
@@ -178,14 +175,12 @@ cp .streamlit/secrets.toml.example .streamlit/secrets.toml
 
 Fill in the OAuth client ID, client secret, cookie secret, redirect URI, and allowed/admin email lists. Compose mounts `.streamlit` read-only. With authentication enabled, missing or invalid OAuth credentials keep portfolio access locked.
 
-Start Postgres 16 and the app:
+For a sign-in-enabled stack, copy `.env.example` to `.env` and set a unique `POSTGRES_PASSWORD` before the first start. Local no-signup mode can use the development password. Start PostgreSQL and the app with Compose.
 
 ```bash
 docker compose up -d --build
 docker compose ps
 ```
-
-For hosted use, copy `.env.example` to `.env` and set a unique `POSTGRES_PASSWORD`. Local no-signup mode can use the development password.
 
 Wait until `dividendscope-postgres` is healthy. The app container then applies migrations and starts. Open **http://localhost:8501**. Compose publishes that port on `127.0.0.1` only, so it is reachable from this computer, not from other machines on the network.
 
@@ -201,8 +196,6 @@ docker compose up -d --build dividendscope
 # Stop while preserving data:
 docker compose down
 ```
-
-Optional full history sync:
 
 Set `DIVIDENDSCOPE_VERSION` in `.env` before rebuilding a later candidate; the value appears in the public alpha badge, app footer, and container image metadata.
 
@@ -224,11 +217,11 @@ Start the app with `docker compose up -d --build`. If the stack is running, recr
 docker compose up -d --no-deps --force-recreate dividendscope
 ```
 
-Open [http://localhost:8501](http://localhost:8501). Remove the line or set it to `0` and recreate the app to restore Google sign-in.
+Open [http://localhost:8501](http://localhost:8501). To restore Google sign-in, configure OAuth and set `DIVIDENDSCOPE_AUTH_DISABLE=0`. Set `POSTGRES_PASSWORD` to the password for the existing PostgreSQL role. If the volume was initialized with the development password, change the role password first, then update `.env` and recreate the app. PostgreSQL uses `POSTGRES_PASSWORD` to initialize a new volume.
 
-Growth screen model settings belong in the same `.env`. See [Configuration Reference](#configuration-reference). Behavior of the screen, USD history, and IBKR import is described under [Portfolio Management](#portfolio-management).
+Growth screen model settings belong in the same `.env`. See the [configuration reference](#configuration-reference) and [IBKR import](#ibkr-import).
 
-Rebuild and recreate the app after pulling new code so startup applies pending database migrations, including saved Growth lists and broker fill identities.
+Rebuild after pulling new code with `docker compose up -d --build dividendscope`. Startup applies pending migrations while retaining the PostgreSQL volume.
 
 Run the unit tests in an isolated container with temporary data after building the app image:
 
@@ -378,7 +371,7 @@ Restart the app after changing secrets or environment variables:
 
 Home is a short command center (top → bottom):
 
-1. **Portfolio snapshot** — total value, day change, unrealized G/L
+1. **Portfolio snapshot** — open-position market value and unrealized G/L, posted net dividends, and realized sales P/L including losses. Realized sales use IBKR amounts where available and labeled FIFO estimates where the journal supports them.
 2. **Dividend income at a glance** — month received (when available), estimated annual/monthly income, portfolio yield, top income chips
 3. **Dividend income risk** (Clear Dividend Risk methodology 1.2) — holdings on Monitor / High, concentration badges (green / yellow / red), high-value alerts, expandable evidence table
 4. **Positions table** — worst performers first; row click opens holding analysis
@@ -402,6 +395,8 @@ Explainable dividend sustainability for holdings and portfolio income (`services
 
 Statuses: Lower observed risk · Monitor · High observed risk · Insufficient data · Special analysis required.
 
+Dividend history alerts use one row per open holding with dividend history. Cuts rank first, followed by overdue payment history, a delayed annual increase, and slower growth. **Dividend Growers** shows consecutive annual raises among current holdings with qualifying history.
+
 ### Reloading data
 
 | Action | Behaviour |
@@ -422,9 +417,10 @@ The UI paints immediately from cache; numbers refresh when the background job co
 ### Dividend Income
 
 - **Monthly calendar** — upcoming ex-dates and estimated payments
-- **Receipt log** — confirmed dividend payments with amounts
+- **Receipt log** — confirmed dividend cash, with gross, withholding, and net amounts where available
 - **Growth chart** — income CAGR over time
-- **Month received (Home / Dashboard)** — gross cash paid this month through today, recomputed from holdings + dividend history (Yahoo-aligned); cached per session
+- **Month received (Home / Dashboard)** — posted cash through today with a labeled estimate when posted data is unavailable
+- **Completed months** — posted IBKR receipts take priority, then scheduled IBKR accruals for matching payment dates, then market-history estimates for uncovered periods. A later receipt replaces its matching estimate. Broker net amounts use IBKR withholding. Market-history estimates use the default withholding rate and current holdings. Posted cash for sold positions remains in historical income.
 
 ### Deposits & Benchmarks
 
@@ -432,17 +428,19 @@ The UI paints immediately from cache; numbers refresh when the background job co
 - History, deposits, and benchmark comparisons display in USD. Original EUR amounts stay in storage.
 - EUR-only history uses the latest European Central Bank reference rate on or before that month, then Yahoo market history, then a rate implied by earlier broker deposits. Converted amounts are estimates. When no dated rate exists, the dependent USD value stays blank.
 - Exchange-rate history loads in the background. **Background tasks** shows the provider and recent progress. If both sources fail, **Retry exchange rates** starts another lookup.
-- Benchmark charts compare the same monthly purchases with S&P 500, SCHD, Dow Jones, and Nasdaq. They use the stored months, so they start once the first deposit month exists.
+- The page renders saved deposits, month-end values, and benchmark prices while the valuation and benchmark jobs run. The valuation job fills missing months and the benchmark job saves each symbol as it returns.
+- Benchmark charts invest the same monthly deposits at stored month-end adjusted closes for the S&P 500, SCHD, Dow Jones, and Nasdaq. The comparison starts with the first deposit month.
 - Importing the same deposits and trades again reuses stored month-end values for the rest of that day. Remote price history is fetched only for months that still have no stored value. A changed deposit or trade refreshes the timeline from library prices.
 
 ### IBKR import
 
-- Apply reads holdings, trades, dividends, and deposits from the statement.
+- Apply validates the statement and writes positions, trades, posted dividends, scheduled accruals, and deposits in a portfolio transaction. Timeline work reports progress within the import.
 - Deposit checks use a dated reference rate for each month, not one rate for the whole book. Large differences, missing USD values, and conflicting overlapping totals are reported. Missing FX history is reported as unchecked.
 - A partial statement does not replace amounts already stored when the two conflict.
 - When statement trades do not explain an open position, the result names the estimated opening shares and their unverified date.
 - Each import result describes the checks from that run. Earlier discrepancies are not rewritten automatically.
 - Repeated fills from overlapping statements are stored on the purchase journal so the same execution is not applied twice.
+- A partial statement from a migrated account preserves positions it cannot reconcile. For a complete open-position snapshot, select **Use this statement as my complete current IBKR positions** to close missing broker holdings while preserving journal and dividend history.
 
 ### Growth screen
 
@@ -727,6 +725,8 @@ ChromaDB is excluded from the default dependencies after the dependency audit fo
 
 Use the shared portfolio context, batch-loaded market data and existing financial services. UI edits schedule background reloads; the supported IBKR post-import reload remains a deliberate exception. Read [AGENTS.md](AGENTS.md) before contributing.
 
+## Configuration Reference
+
 ```bash
 # Required in production — change before first deploy
 POSTGRES_USER=dividendscope
@@ -820,21 +820,16 @@ Optional dependency audit in an isolated environment: install/run `pip-audit` ag
 
 ## Current verification snapshot
 
-The latest local validation ran on 20 November 2026 against this uncommitted checkout. It does not certify a hosted alpha deployment.
+The architecture was reviewed on 6 December 2026 against the current worktree and the running local Compose stack.
 
 | Check | Result |
 |---|---|
-| Non-integration suite | 1,022 passed, 9 skipped, and 18 integration tests deselected on Python 3.12 |
-| Growth Screen contract | 67 tests passed for the saved prompt, supplied evidence, validation, and ranking |
+| Non-integration suite | 1,118 passed, 9 skipped, and 16 integration tests deselected on Python 3.12 |
 | Pre-commit | ruff, ruff-format, mypy, and vulture passed across all files |
-| PostgreSQL integration | Disposable PostgreSQL 16 migrations succeeded; 13 passed and 5 populated-library accuracy checks skipped on Python 3.12. Container and temporary data were removed. |
-| Image startup | Unique local alpha image built; embedded/runtime version matched `0.1.0-alpha.1`; entrypoint migrations and Streamlit health passed against disposable PostgreSQL. Secrets were excluded; all temporary image/container/network artifacts were removed. |
-| Startup configuration | Docker Compose parsed. Database password now fails closed; test-user demo is opt-in; SEC requests stay disabled until a contact User-Agent is configured. |
-| Live provider behavior | No live S&P fetch, 500-ticker history backfill, model response, or Yahoo/broker month reconciliation was exercised |
-| Hosted readiness | OAuth/proxy/browser, populated-library data accuracy, and backup/restore remain unverified |
-| Diff hygiene | `git diff --check` passed after the alpha documentation updates |
+| PostgreSQL integration | 11 passed and 5 populated-library checks skipped on disposable PostgreSQL 16 |
+| Running local Compose stack | App and PostgreSQL healthy. Sign-in bypass enabled on port 8501. All 18 migrations applied, including IBKR dividend accruals. |
 
-The nine non-integration skips are optional or obsolete cases. Five PostgreSQL data-accuracy skips in the earlier integration run require a populated, dated market library. The current worktree is detached and contains uncommitted changes; build and tag alpha only from a reviewed, clean commit.
+Hosted OAuth, Caddy on the VM, backup restoration, live market providers, and populated-library accuracy remain outside this local verification. See the [implementation roadmap](docs/implementation-roadmap.md) for historical release checkpoints.
 
 ## Release gates and project documents
 
@@ -851,7 +846,7 @@ The nine non-integration skips are optional or obsolete cases. Five PostgreSQL d
 | Numbers stale after editing holdings | Wait for *Updating portfolio* in sidebar, or click **Reload live data** |
 | Library prices updated but Home still old | Wait ~30s for the UI sync fragment, or open **Background tasks** / click **Reload live data** |
 | `Failed to fetch dynamically imported module` (Streamlit JS) | Hard-refresh the browser (Ctrl+Shift+R). Production Caddy sets `no-cache` on `/static/*` — redeploy Caddyfile if needed |
-| Benchmark chart shows no data | Run `python ingest_data.py --refresh-prices` to fetch benchmark ETF history |
+| Benchmark chart shows no data | Open **Deposits & Benchmarks** and use **Refresh portfolio & benchmark prices**. Job progress and provider errors appear on the page. |
 | `chromadb` will not install | Use Python 3.11 or 3.12. Python 3.15 has no wheel. Docker and GCP do not need Chroma when `DATABASE_URL` is set |
 | PDF export fails | `pip install reportlab` (included in `requirements.txt`) |
 | News section empty | `pip install feedparser` (optional); Yahoo Finance news still works without it |

@@ -27,6 +27,7 @@ _PORTFOLIO_TABLES: tuple[str, ...] = (
     "holdings",
     "purchase_journal",
     "dividend_receipts",
+    "ibkr_dividend_accruals",
     "net_dividends",
     "monthly_deposits",
 )

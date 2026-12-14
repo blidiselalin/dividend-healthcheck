@@ -27,7 +27,6 @@ from services.portfolio_dividend_calendar import (
     build_portfolio_dividend_calendar,
     create_month_comparison_chart,
     create_month_payers_chart,
-    enrich_calendar_with_receipts,
     month_comparison_change_pct,
 )
 from services.portfolio_dividend_growth_service import (
@@ -351,76 +350,6 @@ class PortfolioDetailsView:
             ]
         )
 
-    @classmethod
-    def _render_portfolio_hero(cls, rows: list[PortfolioDetailRow]) -> None:
-        """Compact KPI strip shown above all portfolio sections."""
-        from ui.portfolio_summary import render_holdings_summary
-
-        render_holdings_summary(rows, show_positions=True)
-
-    @classmethod
-    def _render_quick_holdings(cls, rows: list[PortfolioDetailRow]) -> None:
-        """Top holdings as one-click shortcuts into full analysis."""
-        ranked = sorted(
-            rows,
-            key=lambda row: row.current_value or 0.0,
-            reverse=True,
-        )[:10]
-        if not ranked:
-            return
-
-        st.markdown("##### Quick open")
-        st.caption("Tap a position to open its full dividend analysis page.")
-        cols = st.columns(5)
-        for index, row in enumerate(ranked):
-            label = row.ticker
-            value = row.current_value or 0.0
-            profit = row.profit_pct
-            hint = f"${value:,.0f}"
-            if profit is not None:
-                hint += f" · {profit:+.1f}%"
-            with cols[index % 5]:
-                if st.button(
-                    label,
-                    help=hint,
-                    key=f"portfolio_quick_{row.ticker}",
-                    use_container_width=True,
-                ):
-                    _set_holding_selection(
-                        row.ticker,
-                        nav_tickers=[item.ticker for item in ranked],
-                    )
-
-    @staticmethod
-    def _render_summary(rows: list[PortfolioDetailRow]) -> None:
-        total_value = sum(row.current_value or 0.0 for row in rows)
-        total_acquisition = sum(row.acquisition_value for row in rows)
-        total_profit = total_value - total_acquisition
-        total_income = sum(row.annual_income or 0.0 for row in rows)
-        total_dividends_paid = sum(row.dividends_paid for row in rows)
-
-        col1, col2, col3 = st.columns(3)
-        col4, col5 = st.columns(2)
-        with col1:
-            st.metric("Positions", len(rows))
-        with col2:
-            st.metric("Current value", f"${total_value:,.2f}")
-        with col3:
-            st.metric("Acquisition", f"${total_acquisition:,.2f}")
-        with col4:
-            profit_pct = (total_profit / total_acquisition * 100) if total_acquisition else None
-            st.metric(
-                "Total profit",
-                f"${total_profit:,.2f}",
-                f"{profit_pct:+.2f}%" if profit_pct is not None else None,
-            )
-        with col5:
-            st.metric("Annual income", f"${total_income:,.2f}")
-        st.caption(
-            f"Lifetime dividends: ${total_dividends_paid:,.2f} "
-            "(broker payments when available; otherwise estimated history)."
-        )
-
     @staticmethod
     def _render_filters(df: pd.DataFrame) -> pd.DataFrame:
         col1, col2, col3 = st.columns(3)
@@ -450,32 +379,6 @@ class PortfolioDetailsView:
         return symbol
 
     @classmethod
-    def _render_missing_dividend_sources(
-        cls,
-        rows: list[PortfolioDetailRow],
-        preload: PortfolioAnalysisPreload,
-    ) -> None:
-        """Show payment history gaps for holdings with dividend income."""
-        from services.portfolio_context import create_portfolio_context
-        from services.portfolio_dividend_cash import (
-            collect_dividend_data_warnings,
-            render_dividend_data_warnings_streamlit,
-            resolve_dividend_documents,
-        )
-
-        holdings = create_portfolio_context().portfolio.list_open_holdings()
-        if not holdings:
-            return
-        vector_docs, statuses = resolve_dividend_documents(holdings, preload)
-        warnings = collect_dividend_data_warnings(
-            holdings,
-            vector_docs,
-            statuses,
-            rows=rows,
-        )
-        render_dividend_data_warnings_streamlit(warnings)
-
-    @classmethod
     def _render_monthly_dividend_exposure(
         cls,
         rows: list[PortfolioDetailRow],
@@ -483,14 +386,18 @@ class PortfolioDetailsView:
     ) -> None:
         """Monthly dividend cash forecast and payer chart with drill-down."""
         from services.portfolio_context import create_portfolio_context
-        from services.portfolio_dividend_cash import resolve_dividend_documents
+        from services.portfolio_dividend_cash import (
+            collect_dividend_data_warnings,
+            render_dividend_data_warnings_streamlit,
+            resolve_dividend_documents,
+        )
 
         ctx = create_portfolio_context()
         holdings = ctx.portfolio.list_open_holdings()
         if not holdings:
             return
 
-        vector_docs, _statuses = resolve_dividend_documents(holdings, preload)
+        vector_docs, statuses = resolve_dividend_documents(holdings, preload)
         row_dates = {row.ticker: (row.ex_dividend_date, row.dividend_pay_date) for row in rows}
         calendar = build_portfolio_dividend_calendar(
             holdings,
@@ -500,24 +407,22 @@ class PortfolioDetailsView:
             receipt_store=ctx.receipts,
         )
 
-        enrich_calendar_with_receipts(
-            calendar,
-            holdings,
-            receipt_store=ctx.receipts,
+        render_dividend_data_warnings_streamlit(
+            collect_dividend_data_warnings(holdings, vector_docs, statuses, rows=rows)
         )
-        cls._render_missing_dividend_sources(rows, preload)
         current = calendar.current_month
         last = calendar.last_month
         next_month = calendar.next_month
 
         st.caption(
-            "Amounts are in USD before withholding. Last month uses posted IBKR payments "
-            "when available. Next month includes scheduled payments and projections."
+            "Amounts are in USD before withholding. Last month can combine IBKR payments "
+            "with estimates for missing payments. Next month includes scheduled payments and projections."
         )
 
         this_month_estimate = current.total_cash
         last_month_cash = last.total_cash
         last_month_posted = last.posted_net_cash is not None
+        last_month_estimated = last.estimated_paid_cash > 0
         next_month_estimate = next_month.total_cash
         delta_paid_vs_last = None
         if last_month_cash > 0:
@@ -557,16 +462,17 @@ class PortfolioDetailsView:
             )
         with col3:
             st.metric(
-                "Last month (gross paid)" if last_month_posted else "Last month (est.)",
+                "Last month (est.)"
+                if last_month_estimated or not last_month_posted
+                else "Last month (gross paid)",
                 f"${last_month_cash:,.2f}",
-                f"${last.posted_net_cash:,.2f} net after withholding"
+                f"${last.posted_net_cash:,.2f} confirmed net"
                 if last.posted_net_cash is not None
                 else f"{last.payer_count} payers · {last.label}",
                 delta_color="off",
                 help=(
-                    "Posted dividend payments from IBKR statements on file."
-                    if last_month_posted
-                    else "Estimated from dividend history and recorded shares."
+                    f"${last.received_cash:,.2f} confirmed gross from IBKR. "
+                    f"${last.estimated_paid_cash:,.2f} estimated from payment history."
                 ),
             )
         with col4:
@@ -637,6 +543,8 @@ class PortfolioDetailsView:
                 )
 
         last_month_basis = "IBKR payments" if last_month_posted else "estimated"
+        if last_month_posted and last_month_estimated:
+            last_month_basis = "IBKR payments and estimates"
         with st.expander(f"Last month detail — {last.label} ({last_month_basis})"):
             if not last.holdings:
                 st.write("No dividend payments estimated for this month.")
@@ -2198,22 +2106,13 @@ class PortfolioDetailsView:
         records = service.list_dividends_for_display(holdings=holdings, preload=preload)
         summary = service.summarize(records, rows=rows)
 
-        receipt_months = len(ctx.receipts.monthly_gross_totals(through=datetime.now().date()))
-        if records and receipt_months:
-            st.caption(
-                f"Showing **{len(records)}** monthly totals "
-                f"({receipt_months} from imported/synced dividend receipts)."
-            )
-
-        if rows and preload:
-            cls._render_missing_dividend_sources(rows, preload)
         pivot = service.pivot_net_dataframe(records)
         yearly = service.yearly_summary(records)
         detail = service.detail_dataframe(records)
 
         st.caption(
-            "Broker receipts use recorded gross and net amounts. Months without broker "
-            "receipts can include estimates from market history or stored monthly totals."
+            "The Source column identifies broker receipts, scheduled IBKR accruals, "
+            "and market-history estimates. Market-history estimates use the default withholding rate."
         )
 
         c1, c2, c3, c4, c5, c6 = st.columns(6)

@@ -16,7 +16,7 @@ Do **not** block Streamlit reruns with synchronous portfolio rebuilds in `ui/*`.
 
 Do **not** add another reload helper or duplicate session-reset logic in `ui/*` — call the service above.
 
-Fingerprint tables: `holdings`, `purchase_journal`, `monthly_deposits`, `dividend_receipts`, `net_dividends` (`utils/portfolio_db.py`).
+The fingerprint covers `holdings`, `purchase_journal`, `monthly_deposits`, `dividend_receipts`, `net_dividends`, and `ibkr_dividend_accruals` in `utils/portfolio_db.py`.
 
 ## Background tasks (opt-in)
 
@@ -28,17 +28,26 @@ Automatic enrichment is **off by default** (`services/background_task_prefs.py`)
 | Startup scheduling gate | `services/deferred_startup.schedule_startup_tasks()` |
 | Price/history daemon | `services/price_refresh_scheduler.py` — every 30 min; on by default when `DATABASE_URL` is set |
 | UI sync after price daemon | `schedule_scheduled_price_ui_sync_if_needed()` — rebuilds session from library; not gated on auto-background prefs |
-| Clear Dividend Risk | `services/clear_dividend_risk.py` + `ui/clear_dividend_risk_panel.py` — Home watchlist + holding evidence |
 
 ## IBKR Activity Statement import
 
 - Parser: `services/ibkr_activity_parser.py`
-- Apply: `services/portfolio_broker_import_service.py` (merge / full replace)
+- Apply runs through `services/portfolio_broker_import_service.py`. Merge and full replace use `portfolio_transaction()`. Full replace also uses the recovery snapshot in `services/portfolio_clear_service.py`.
 - UI: `ui/portfolio_manage_panel.py` → **Import IBKR** tab → `reload_portfolio_after_data_import()`
 - CLI: `scripts/import_ibkr_activity.py`
-- Schema: `migrations/009_broker_import_metadata.sql` (`source`, `side`)
-- Deposits: `Deposits & Withdrawals` + NAV/FX → `monthly_deposits` on import
-- Sold symbols: `drop_holding()` on merge — journal + receipts kept; buy/sell lots drive share history
+- Migration 009 stores trade provenance and side. Migration 015 adds broker fill identities for deduplication. Migration 018 stores outstanding dividend accruals by account and statement period.
+- Deposit activity and statement NAV/FX populate `monthly_deposits`. Timeline sync reports progress for the import job.
+- Partial account migrations preserve holdings the statement cannot reconcile. For a complete snapshot, the optional reconciliation uses `drop_holding()` for missing broker positions. Journal lots and posted receipts remain available for historical views.
+
+## Dividend and position views
+
+- The Home snapshot shows open-position value and unrealized P/L. The journal's realized-sales summary uses reported IBKR P/L and labeled FIFO estimates, including losses. Posted net dividends remain available across imported dates.
+- For completed months, `services/portfolio_dividend_cash.py` prioritizes posted broker receipts, outstanding IBKR accruals, then market-history estimates for uncovered periods. A matching posted receipt replaces its estimate. Previous-month calendar totals use the same reconciliation for the calendar's open-holding scope. Current and future estimates use open positions.
+- `services/clear_dividend_risk.py` calculates dividend alerts and annual growth streaks. `ui/clear_dividend_risk_panel.py` groups and ranks history alerts in one row per open holding with dividend history and lists qualifying growers by streak length.
+
+## Deposits and benchmarks
+
+`schedule_deposits_history()` in `services/deferred_startup.py` queues valuation and benchmark work separately. The Streamlit fragment polls job progress and renders data already saved in `monthly_deposits` and the benchmark store. Portfolio backfill preserves existing month-end values. Benchmark refresh saves each symbol as it arrives, and the chart reads the store with `fetch_remote=False`. Dated FX history has its own job and retry action.
 
 ## New-user onboarding
 

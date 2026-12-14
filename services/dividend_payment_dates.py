@@ -354,16 +354,6 @@ def _build_payment_date_lookup(
     return lookup
 
 
-def _nasdaq_payment_lookup(symbol: str) -> dict[tuple[date, float], date]:
-    """Backward-compatible ex-date + amount → payment date map."""
-    lookup = _build_payment_date_lookup(symbol, fetch_remote=True)
-    return dict(lookup.by_ex_amount)
-
-
-def clear_nasdaq_payment_cache() -> None:
-    _PAYMENT_DATE_CACHE.clear()
-
-
 def clear_payment_date_cache() -> None:
     _PAYMENT_DATE_CACHE.clear()
 
