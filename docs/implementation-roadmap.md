@@ -2,13 +2,13 @@
 
 Authoritative register for June–November 2026 requirements and Integration Plan v3.0.
 
-Phase 0 inventory, then the Band A cash and replace fixes below. Later bands are not implemented.
+The register begins with the November 12 baseline and records later validation checkpoints. For the current module boundaries, see the [architecture guide](../.cursor/rules/architecture.mdc) and [alpha scope](releases/ALPHA_SCOPE.md).
 
 Do not delete a row. If a decision replaces an older one, keep the old ID and set **Change** to `Superseded by <ID>`.
 
 Status values: **Implemented**, **Partial**, **Missing**, **Broken**, **Deferred**. Payments, trading, and public sharing of real portfolios stay **Deferred** and out of the current beta (`docs/releases/BETA_SCOPE.md`).
 
-**Verification** is Pass / Fail / Blocked / Not run. It means the acceptance check was executed in this audit. Reading a test file is not a pass. Every row below is **Not run**: this machine has Python 3.9.6 only, no project virtualenv, and no `pytest`. The suite in the tree has 810 `test_*` functions. CI is `.github/workflows/lint.yml` and `.github/workflows/tests.yml` (unit on 3.11 and 3.12, integration against Postgres 16). GitHub pull-request listing was not available (`gh` returned Forbidden). Merged PR numbers below come from local `git log`.
+**Verification** records whether the acceptance check was executed at the listed checkpoint. The November 12 inventory began without a test environment. Later checkpoints record local Python 3.11/3.12 and PostgreSQL 16 runs. CI uses `.github/workflows/lint.yml` and `.github/workflows/tests.yml`.
 
 ## Baseline
 
@@ -36,8 +36,8 @@ IBKR CSV
   → validate_statement / preview_import
   → services/portfolio_broker_import_service.apply_import
        MERGE: sync lots, drop fully sold symbols, upsert receipts, merge deposits
-       REPLACE: services/portfolio_clear_service.restoring_portfolio_on_failure
-                snapshot, clear, insert; restore the snapshot if the write raises
+       REPLACE: db.connection.portfolio_transaction
+                clear and write in one transaction; roll back on failure
   → services/portfolio_context.py
        holdings, purchase journal, dividend_receipts, net_dividends, deposits
   → services/portfolio_dividend_sync_service.py
@@ -79,7 +79,7 @@ Shared calculations with more than one writer:
 
 These block Phase 1 implementation until the owner is explicit. They are the gate for this audit.
 
-1. **REPLACE deletes before it writes.** Resolved locally by IMP-012: a snapshot is restored if the write raises. The success path still replaces the book. Merge does not clear.
+1. **Full replace is atomic.** IMP-012 commits the clear and import together. A failed import rolls back the transaction. The SQLite recovery reader handles snapshots produced by older versions.
 2. **Two cash scopes are both intentional.** Commit `8d01016` limits "paid so far" and the current month to symbols you still hold, and limits month-over-month comparison to that same set. `test_import_stores_dividends_for_closed_positions` and `test_merge_drops_fully_sold_holding_keeps_history` keep closed-position receipts in the store. `quarterly_gross_from_receipt_store` includes sold tickers. Unifying these without a new decision would delete a reviewed behavior.
 3. **Broker net is stored, then estimated again.** Resolved locally by FIN-010 and FIN-011 for the month resolver and merged income records. A flat 10% remains only when the month has no stored receipt net. `dividend_tax_rate()` is still 0.10 for that estimate.
 4. **Overlap rule is "larger or combined," not event identity alone.** Manage-panel help text: overlapping deposit months use the larger or combined total. That matches `test_merge_accumulates_complementary_deposits_same_month` and `test_merge_multiple_statements_same_year_without_double_count`. It is a product rule. It is not the same rule as "sum of source events."
@@ -105,7 +105,7 @@ These block Phase 1 implementation until the owner is explicit. They are the gat
 | ENG-007 | Services log through `utils.logging_config` | Plan v3 §4 | Partial | `utils/logging_config.py` | Services | — | New service code does not use `print` | Not run | |
 | ENG-008 | Schema changes are migrations plus SQLite `_ensure_schema` | Plan v3 §4.2 | Implemented | `migrations/001`–`012` | Stores | `tests/test_postgres_storage.py` | No column without both paths | Not run | `0196e07` for `011` |
 | ENG-009 | DB dates use `db.parsing` | Code, June 1 | Implemented | `db/parsing.py` | All stores | `tests/test_db_parsing.py` | No new `date.fromisoformat` on driver row values | Not run | `bb7f3bc` |
-| ENG-010 | Portfolio rebuilds run as background jobs | Plan v3 §4.1 | Implemented | `services/portfolio_refresh.py`, `services/deferred_startup.py` | UI | `tests/test_portfolio_refresh.py` | Render paths call `schedule_portfolio_reload`; IBKR apply calls `reload_portfolio_after_data_import` | Not run | |
+| ENG-010 | Portfolio rebuilds run as background jobs | Plan v3 §4.1 | Implemented | `services/portfolio_refresh.py`, `services/deferred_startup.py` | UI | `tests/test_portfolio_refresh.py` | Portfolio edits and completed IBKR imports queue `schedule_portfolio_reload`. IBKR refresh reads the shared library | Not run | |
 | ENG-011 | Automatic extra jobs stay off unless the price-sync exception applies | Code | Implemented | `services/background_task_prefs.py` | Startup | `tests/test_background_task_prefs.py` | New automatic jobs check the preference | Not run | |
 | ENG-012 | PostgreSQL is production storage when `DATABASE_URL` is set | AGENTS | Implemented | `db/connection.py`, `services/shared_market_db.py` | All persistence | `tests/test_shared_market_db.py` | No new runtime Chroma or per-user SQLite writes | Not run | `e754417` |
 | ENG-013 | Caches follow the portfolio fingerprint | Plan v3 §0.3 | Partial | `services/portfolio_ui_cache.py` | Month cash, risk summary | `tests/test_portfolio_ui_cache.py` | Receipt edits invalidate displayed totals | Not run | `b0041fa` |
@@ -125,7 +125,7 @@ These block Phase 1 implementation until the owner is explicit. They are the gat
 | IMP-009 | Cross-year gaps are warnings, and older-dated rows are kept | Code | Implemented | `statement_history_coverage_gaps` | Parser | Parser tests | Info warning only | Not run | |
 | IMP-010 | Non-USD stock rows and missing FX are explicit | Plan v3 §1.1 item 11 | Partial | Forex asset category is skipped. USD stock filter. `fx_rates` stored for deposits | FIN-008 | `test_parse_2024_style_export` | A non-USD stock row is imported with currency or rejected with an issue | Not run | |
 | IMP-011 | Overlapping periods reconcile deterministically | Plan v3 §1.1 item 3 | Partial | MERGE deposit merge; help text in Manage panel | IMP-005 | `test_merge_second_year_keeps_first_year_trades`, `test_merge_multiple_statements_same_year_without_double_count`, `test_merge_accumulates_complementary_deposits_same_month` | Documented rule: matching identities update; complementary same-month deposits combine; larger month total wins where that helper says so | Not run | |
-| IMP-012 | REPLACE either rolls back or is not offered as safe | Plan v3 §1.1 | Implemented | `restoring_portfolio_on_failure` snapshots holdings, journal, receipts, net dividends, and deposits, then `apply_import` restores that snapshot if the write raises. Session cache clears only after success | All portfolio stores | `test_replace_failure_after_clear_restores_previous_portfolio` | Injected failure after clear leaves the previous book | Pass | local, uncommitted |
+| IMP-012 | REPLACE either rolls back or is not offered as safe | Plan v3 §1.1 | Implemented | `apply_import` runs the clear and writes in `portfolio_transaction`. PostgreSQL readers see the previous committed rows until the transaction commits | All portfolio stores | `test_replace_failure_after_clear_restores_previous_portfolio` | Injected failure after clear leaves the previous book | Pass | Replaced the snapshot rollback with a database transaction |
 | IMP-013 | Unsupported and malformed rows are visible | Plan v3 §1.1 items 10–12 | Partial | `validate_statement`, rejected dividend count, import issues | UI preview | Parser and import tests | User sees issues. Partial apply does not claim success after a crash | Not run | |
 | IMP-014 | Corporate actions and special distributions | Plan v3 §1.1 item 9 | Partial | 2024 fixture expects no Corporate Actions section. Payment-in-lieu and reversals are parsed. Reversals are skipped on apply (`test_import_skips_dividend_reversals`) | Canonical dividends | `test_parse_2024_style_export`, `test_import_skips_dividend_reversals` | Each special type is stored, excluded with a reason, or reported unseen | Not run | |
 
@@ -298,7 +298,7 @@ Documentation only. Not an instruction to add payments.
 
 IMP-008, PORT-005, PORT-006, PORT-008, PORT-009, PORT-010, AI-002 local runtime, AI-003, AI-006, BIZ-002 through BIZ-007, BIZ-009.
 
-## Three highest-priority integration tasks
+## Three highest-priority integration tasks from the November 12 baseline
 
 Implement one at a time, after this inventory. Each task below is a validation gap in current code, not a new product surface.
 
@@ -342,7 +342,7 @@ Implement one at a time, after this inventory. Each task below is a validation g
 | Blocking portfolio reload inside UI render | ENG-010 | Superseded |
 | Top-level Dividend Kings and Single stock nav | UX-001 portfolio shell | Superseded in `ui/theme.py` |
 | Clear Dividend Risk alert methodology 1.0 | RES-010 / risk `METHODOLOGY_VERSION` 1.2 | Superseded by `f07b370` and the 1.2 constant |
-| `DEPLOY-GCP.md` live Chroma and SQLite layout | ENG-012 | Doc not yet edited |
+| `DEPLOY-GCP.md` live Chroma and SQLite layout | ENG-012 | Current guide uses PostgreSQL. Archived files are migration inputs |
 | Treating "paid so far" as all-account history | FIN-016 for that card; FIN-012 for account history | Scope split from `8d01016`. Do not collapse without a new ID |
 
 ## Definition of done

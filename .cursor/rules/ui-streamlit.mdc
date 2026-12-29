@@ -17,8 +17,8 @@ Portfolio rebuilds belong in background jobs, not render paths.
 | User reload | `services/portfolio_refresh.py` | `schedule_portfolio_reload(live_prices=…)` |
 | Apply jobs | `services/deferred_startup.py` | `apply_background_results()` on main thread only |
 
-Use `reload_portfolio_session()` in **tests only**, not production UI paths.
-After **IBKR import apply**, use `reload_portfolio_after_data_import()` (see `services/portfolio_refresh.py`).
+Test UI reloads by applying the completed background result.
+The completed **IBKR import** displays reconciliation feedback and queues `schedule_portfolio_reload(live_prices=False)` through `apply_ibkr_import_result()`.
 
 ## Do not add UI junk
 

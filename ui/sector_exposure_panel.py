@@ -14,7 +14,7 @@ from auth.user_context import current_user_id
 from auth.user_store import UserStore
 from data_ingestion.sp500_universe import SECTOR_TAXONOMY
 from services.portfolio_details_service import PortfolioDetailRow
-from services.sector_exposure import build_sector_exposure
+from services.sector_exposure import FUND_ALLOCATION_LABEL, build_sector_exposure
 from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
 from utils.chart_theme import style_figure
 
@@ -83,8 +83,16 @@ def render_sector_exposure(
         screener_rows=screener_rows,
         industries=industries,
     )
+    funds = [item for item in result["positions"] if item["sector"] == FUND_ALLOCATION_LABEL]
+    direct_stocks = [
+        item for item in result["positions"] if item["sector"] != FUND_ALLOCATION_LABEL
+    ]
+    no_dividends = [item["ticker"] for item in direct_stocks if item["dividend_note"]]
     overview = st.columns(3 if compact else 2)
-    overview[0].metric("Sectors covered", f"{result['sectors_covered']} / 11")
+    overview[0].metric(
+        "Direct stock sectors" if funds else "Sectors covered",
+        f"{result['sectors_covered']} / {result['sector_count']}",
+    )
     largest = result["largest_sector"]
     overview[1].metric(
         "Largest sector",
@@ -101,7 +109,12 @@ def render_sector_exposure(
         )
     if largest:
         st.caption(f"Largest sector: {largest['sector']} — {largest['current_pct']:.1f}%")
-    st.write("**Missing:** " + (", ".join(result["missing_sectors"]) or "None"))
+    if funds:
+        st.caption(
+            "Sector coverage and targets use direct stocks. Funds have a separate allocation."
+        )
+    if direct_stocks or not funds:
+        st.write("**Missing:** " + (", ".join(result["missing_sectors"]) or "None"))
     if result["lowest_exposure_sectors"]:
         st.caption("Lowest exposure: " + ", ".join(result["lowest_exposure_sectors"]))
     if compact and result["allocation_total_pct"] is not None:
@@ -113,7 +126,9 @@ def render_sector_exposure(
                 if sector["current_pct"] > 0
             )
         )
-        if result["has_targets"]:
+        if result["has_targets"] and any(
+            sector["direct_stock_pct"] is not None for sector in result["sectors"]
+        ):
             gaps = [
                 sector["sector"]
                 for sector in result["sectors"]
@@ -156,6 +171,8 @@ def render_sector_exposure(
         for sector in result["sectors"]:
             item = {"Sector": sector["sector"], "Current": sector["current_pct"]}
             if result["has_targets"]:
+                if funds:
+                    item["Direct stock weight"] = sector["direct_stock_pct"]
                 item.update({"Target": sector["target_pct"], "Gap": sector["gap_pp"]})
             item["Status"] = sector["status"] or (
                 "Unclassified" if sector["sector"] == "Unknown" else "—"
@@ -167,10 +184,21 @@ def render_sector_exposure(
             use_container_width=True,
             column_config={
                 "Current": st.column_config.NumberColumn(format="%.1f%%"),
+                "Direct stock weight": st.column_config.NumberColumn(format="%.1f%%"),
                 "Target": st.column_config.NumberColumn(format="%.1f%%"),
                 "Gap": st.column_config.NumberColumn(format="%+.1f pp"),
             },
         )
+        if funds:
+            st.markdown("#### ETFs and funds")
+            for fund in funds:
+                weight = fund["exposure_pct"]
+                allocation = f" · {weight:.1f}% of portfolio" if weight is not None else ""
+                dividend_label = fund["dividend_note"] or "Dividend data available"
+                st.write(f"**{fund['ticker']}** · {dividend_label}{allocation}")
+        if no_dividends:
+            st.markdown("#### Stocks with no dividends recorded")
+            st.write(", ".join(no_dividends))
         if not result["has_targets"]:
             st.caption(
                 "No target allocation configured. Missing and lowest exposure describe coverage; they do not imply an underweight allocation."

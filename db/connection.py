@@ -351,7 +351,7 @@ def portfolio_transaction(db_path: Path) -> Iterator[None]:
 
 
 def migrate_portfolio_user_id(old_user_id: str, new_user_id: str) -> bool:
-    """Move portfolio rows when canonical user id changes."""
+    """Transfer portfolio rows between user IDs."""
     if not old_user_id or not new_user_id or old_user_id == new_user_id:
         return False
     if not use_cloud_sql():
@@ -365,6 +365,7 @@ def migrate_portfolio_user_id(old_user_id: str, new_user_id: str) -> bool:
         "monthly_deposits",
         "net_dividends",
         "dividend_receipts",
+        "ibkr_dividend_accruals",
         "growth_screen_snapshots",
     )
     moved = False

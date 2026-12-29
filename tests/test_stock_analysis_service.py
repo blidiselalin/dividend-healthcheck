@@ -110,7 +110,7 @@ def test_stock_data_from_document_uses_history() -> None:
     from services.stock_analysis_service import stock_data_from_document
 
     doc = _library_doc()
-    with patch("services.live_price.apply_live_price", side_effect=lambda s: s):
+    with patch("services.stock_analysis_service.get_live_price", side_effect=lambda s: s):
         stock = stock_data_from_document(doc, apply_live_price=True)
 
     assert stock.dividend_rate == 4.4
@@ -125,7 +125,7 @@ def test_load_independent_stock_analysis_from_library() -> None:
     mock_channel = MagicMock(current_yield=0.68)
 
     with (
-        patch("services.live_price.apply_live_price", side_effect=lambda s: s),
+        patch("services.stock_analysis_service.get_live_price", side_effect=lambda s: s),
         patch(
             "services.stock_analysis_service.ensure_yield_channel_data",
             return_value=mock_channel,
@@ -147,9 +147,7 @@ def test_load_yield_channel_data_skips_when_not_chart_ready() -> None:
 
     with (
         patch("services.shared_market_db.get_document", return_value=None),
-        patch(
-            "services.yield_channel_chart._default_yield_channel_service"
-        ) as mock_service_factory,
+        patch("services.yield_channel_chart.YieldChannelService") as mock_service_factory,
     ):
         result = load_yield_channel_data("INTU", document=doc)
 
@@ -164,9 +162,7 @@ def test_load_yield_channel_data_passes_library_document() -> None:
     mock_channel = MagicMock()
 
     with (
-        patch(
-            "services.yield_channel_chart._default_yield_channel_service"
-        ) as mock_service_factory,
+        patch("services.yield_channel_chart.YieldChannelService") as mock_service_factory,
         patch("services.shared_market_db.get_document", return_value=None),
     ):
         service = MagicMock()

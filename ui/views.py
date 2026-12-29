@@ -10,110 +10,15 @@ from __future__ import annotations
 import csv
 import io
 import json
-import logging
 from datetime import datetime
 
 import streamlit as st
 
-logger = logging.getLogger(__name__)
-
-from config import DATA_SOURCES
 from models.stock import StockData
-
-# Try to import enhanced service (fallback with API calls)
-from services.enhanced_stock_service import EnhancedStockService
 from services.scoring import Recommendation, ScoringService
 from services.sector_service import SectorService
-from services.stock_service import StockService
-
-# Try to import Analysed-stocks-first service (primary data source)
-from services.vectordb_service import get_vectordb_service
+from services.stock_analysis_service import load_stock_data
 from ui.components import UIComponents
-
-# Check for optional chromadb dependency for enhanced service features
-try:
-    import chromadb  # noqa: F401
-
-    USE_ENHANCED_SERVICE = True
-except ImportError:
-    USE_ENHANCED_SERVICE = False
-
-
-def get_stock_data(symbol: str) -> StockData | None:
-    """
-    Load stock data for single-stock analysis.
-
-    Uses the shared library first, then falls back to enhanced or basic API services.
-    """
-    from services.stock_analysis_service import load_stock_data
-
-    data = load_stock_data(
-        symbol,
-        include_yield_channel=False,
-        fetch_realtime_prices=True,
-    )
-    if data is not None:
-        return data
-
-    from services.live_price import apply_live_price
-
-    data = EnhancedStockService(fetch_realtime_prices=True).fetch(symbol)
-    if data:
-        return apply_live_price(data)
-
-    data = StockService.fetch(symbol)
-    return apply_live_price(data) if data else None
-
-
-def get_service_status() -> dict:
-    """Get status of the stock service."""
-    status = {
-        "mode": "API-only",
-        "vector_db_available": False,
-        "is_db_primary": False,
-        "document_count": 0,
-        "dividend_kings": 0,
-    }
-
-    try:
-        from services.shared_market_db import shared_market_db_status
-
-        market = shared_market_db_status()
-        doc_count = int(market.get("document_count") or 0)
-        if doc_count > 0:
-            status["mode"] = "Analysed-stocks-first"
-            status["vector_db_available"] = True
-            status["is_db_primary"] = True
-            status["document_count"] = doc_count
-            status["sp500_coverage"] = market.get("sp500_coverage")
-            return status
-    except Exception as exc:
-        logger.debug("Shared market db status unavailable: %s", exc)
-
-    if USE_ENHANCED_SERVICE:
-        try:
-            vdb_service = get_vectordb_service()
-            if vdb_service.is_available:
-                stats = vdb_service.get_stats()
-                doc_count = stats.get("total_documents", 0)
-                status["mode"] = "Analysed-stocks-first"
-                status["vector_db_available"] = True
-                status["is_db_primary"] = doc_count > 0
-                status["document_count"] = doc_count
-                try:
-                    from services.sp500_peers_service import coverage_stats
-
-                    cov = coverage_stats()
-                    status["sp500_coverage"] = cov
-                except Exception as exc:
-                    logger.debug("S&P 500 coverage stats unavailable: %s", exc)
-                    status["sp500_coverage"] = None
-                status["dividend_kings"] = stats.get("dividend_kings", 0)
-        except Exception as exc:
-            logger.debug("VectorDB service unavailable: %s", exc)
-
-    return status
-
 
 # Try to import PDF report generator
 try:
@@ -154,7 +59,7 @@ class SingleStockView:
         """Render the full single-stock dashboard for a symbol."""
         if data is None:
             with st.spinner(f"Loading data for {symbol}..."):
-                data = get_stock_data(symbol)
+                data = load_stock_data(symbol, include_yield_channel=False)
         else:
             from services.live_price import apply_live_price
 
@@ -549,7 +454,7 @@ class SingleStockView:
         symbol: str = "",
         vector_doc=None,
     ) -> None:
-        """Render the data source footer with status information."""
+        """Render the sources and dates for this ticker."""
         from ui.analysis_evidence import render_analysis_evidence_footer
 
         render_analysis_evidence_footer(
@@ -557,13 +462,3 @@ class SingleStockView:
             data=data,
             vector_doc=vector_doc,
         )
-        if USE_ENHANCED_SERVICE:
-            status = get_service_status()
-            if status.get("is_db_primary"):
-                st.caption(
-                    f"Analysed stocks library · {status.get('document_count', 0)} tickers loaded"
-                )
-            else:
-                st.caption("Live API mode — run ingest to persist history locally")
-        else:
-            st.caption(f"Data: {DATA_SOURCES['primary']} (API only)")

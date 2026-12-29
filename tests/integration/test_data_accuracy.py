@@ -242,22 +242,14 @@ def test_data_sanity(store: Any) -> None:
 
 
 def test_service_layer(store: Any) -> None:
-    """Test that the VectorDBService works with fully enriched input."""
+    """Load a populated market-library document through the stock analysis service."""
+    from services.shared_market_db import document_count
+    from services.stock_analysis_service import load_independent_stock_analysis
+
     _require_dividend_king_enrichment(store)
-    try:
-        from services.vectordb_service import get_vectordb_service
-    except ImportError as exc:
-        pytest.skip(f"VectorDBService not importable: {exc}")
-
-    service = get_vectordb_service()
-
-    if not service.is_available:
-        pytest.skip("VectorDBService not available (no data)")
-
-    data = service.get_stock("KO")
-    assert data is not None, "Should be able to get KO"
-    assert data.symbol == "KO"
-    assert data.dividend_yield_pct is not None
-
-    stats = service.get_stats()
-    assert stats["total_documents"] > 0
+    analysis = load_independent_stock_analysis("KO", include_yield_channel=False, library_only=True)
+    assert analysis is not None
+    assert analysis.document is not None
+    assert analysis.stock_data.symbol == "KO"
+    assert analysis.stock_data.dividend_yield_pct is not None
+    assert document_count() > 0

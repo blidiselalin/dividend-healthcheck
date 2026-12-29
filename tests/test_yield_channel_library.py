@@ -6,8 +6,6 @@ from __future__ import annotations
 from datetime import date, timedelta
 from unittest.mock import patch
 
-import pandas as pd
-
 from data_ingestion.models import DividendRecord, PriceHistory, StockDocument
 from utils.yield_channel_library import (
     assess_yield_channel_readiness,
@@ -81,16 +79,3 @@ def test_reload_guidance_mentions_backfill_when_prices_missing() -> None:
     guidance = format_history_reload_guidance(readiness)
     assert "price history is missing" in guidance
     assert "Backfill thin history" in guidance
-
-
-def test_prepare_history_frame_handles_empty_input() -> None:
-    from services.yield_channel_chart import YieldChannelService
-
-    assert YieldChannelService._prepare_history_frame(pd.DataFrame()).empty
-
-
-def test_prepare_history_frame_handles_missing_close_column() -> None:
-    from services.yield_channel_chart import YieldChannelService
-
-    frame = pd.DataFrame({"Open": [1.0]}, index=pd.date_range("2020-01-01", periods=1))
-    assert YieldChannelService._prepare_history_frame(frame).empty

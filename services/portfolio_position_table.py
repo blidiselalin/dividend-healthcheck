@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from services.sector_exposure import holding_allocation_label
+
 if TYPE_CHECKING:
     from services.portfolio_details_service import PortfolioDetailRow
 
@@ -138,7 +140,7 @@ def build_home_positions_dataframe(
                 "Yield %": row.dividend_yield_pct,
                 "Weight %": row.weight_pct,
                 "Value $": row.current_value,
-                "Sector": (row.sector or "—")[:18],
+                "Sector": holding_allocation_label(row)[:18],
             }
         )
     return pd.DataFrame(records)

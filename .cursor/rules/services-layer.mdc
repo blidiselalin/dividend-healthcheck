@@ -30,10 +30,9 @@ Never construct `PortfolioStore()` and `PurchaseJournalStore()` separately unles
 | Situation | Call |
 |-----------|------|
 | Normal UI edit / sidebar refresh | `schedule_portfolio_reload()` |
-| IBKR or full broker import apply | `reload_portfolio_after_data_import()` |
-| Unit tests / scripts needing sync state | `reload_portfolio_session()` |
+| Completion of an IBKR merge or full replace | `schedule_portfolio_reload(live_prices=False)` from `apply_ibkr_import_result()` |
 
-Do **not** add a fourth reload helper — use or extend `services/portfolio_refresh.py`.
+Use or extend `schedule_portfolio_reload()` in `services/portfolio_refresh.py`.
 
 ## Holdings removal
 
@@ -51,7 +50,7 @@ Do **not** add a fourth reload helper — use or extend `services/portfolio_refr
 
 - Portfolio mutations → `sync_received_dividends()` (dividend receipts + `dividends_paid`)
 - Holding changes → `sync_portfolio_to_vector_db()` for portfolio metadata overlay only
-- IBKR import finalize → `reset_portfolio_view_state()` + vector sync (already in broker import service)
+- Finalizing an IBKR import invalidates the holdings cache and syncs shared market links through `portfolio_broker_import_service`.
 
 ## Logging
 

@@ -53,7 +53,7 @@ pytest -m "not integration"
 
 - Streamlit: only `with st.sidebar:` is a context manager — **never** `with st:`.
 - Postgres rows: use `db.parsing.parse_date` — **never** `date.fromisoformat(row[...])`.
-- Portfolio UI: use `schedule_portfolio_reload()` — **never** block reruns with sync rebuilds in `ui/*` (exception: IBKR apply → `reload_portfolio_after_data_import()`).
+- Queue portfolio rebuilds with `schedule_portfolio_reload()`. The IBKR completion handler queues a reload from saved market data with `live_prices=False`.
 - Production storage: PostgreSQL when `DATABASE_URL` is set — no runtime Chroma/SQLite writes.
 - Portfolio data: `create_portfolio_context()` — never separate stores without shared `db_path`.
 - Market library: `services.shared_market_db` — never `VectorStore(persist_directory=...)` in services/UI.

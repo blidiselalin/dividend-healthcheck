@@ -14,10 +14,7 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from data_ingestion.models import DividendRecord, StockDocument
-from services.dividend_payment_dates import (
-    _build_payment_date_lookup,
-    enrich_document_payment_dates,
-)
+from services.dividend_payment_dates import enrich_document_payment_dates
 from utils.dividend_amounts import resolve_annual_dividend_per_share
 
 if TYPE_CHECKING:
@@ -195,8 +192,8 @@ def resolve_dividend_document(
     sources_checked: list[str] = ["market library", "Postgres history", "Yahoo Finance"]
     sources_found: list[str] = []
 
+    before_count = _dividend_history_count(document)
     doc = _attach_postgres_history(document, symbol=sym)
-    before_count = len(document.dividend_history) if document and document.dividend_history else 0
     library_records = list(doc.dividend_history) if doc and doc.dividend_history else []
     if library_records:
         sources_found.append("market library")
@@ -232,13 +229,8 @@ def resolve_dividend_document(
         doc = StockDocument(symbol=sym, name=sym)
     doc.dividend_history = merged
 
-    doc = enrich_document_payment_dates(sym, doc, fetch_nasdaq=fetch_remote)
-    payment_lookup = _build_payment_date_lookup(
-        sym,
-        document_records=list(doc.dividend_history or []) if doc else [],
-        fetch_remote=fetch_remote,
-    )
-    pay_labels = _label_payment_sources(payment_lookup.sources)
+    pay_sources = enrich_document_payment_dates(sym, doc, fetch_remote=fetch_remote)
+    pay_labels = _label_payment_sources(pay_sources)
     for label in pay_labels:
         if label not in sources_found and label in EXPOSED_SOURCES:
             sources_found.append(label)

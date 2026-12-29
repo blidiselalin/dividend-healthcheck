@@ -200,33 +200,6 @@ def prescreen_evidence(
     return points, known, positives, needs_review, missing
 
 
-def select_screen_candidates(
-    documents: list[Any],
-    *,
-    limit: int = 40,
-    held_symbols: set[str] | None = None,
-    as_of: date | None = None,
-) -> list[Any]:
-    """Apply eligibility and a transparent multi-factor pre-screen before model review."""
-    kept: dict[str, Any] = {}
-    screen_date = as_of or date.today()
-    for document in documents:
-        if _candidate_exclusion(document, as_of=screen_date) is None:
-            kept[str(document.symbol).upper()] = document
-    ordered = sorted(
-        kept.values(),
-        key=lambda item: (
-            str(item.symbol).upper() not in (held_symbols or set()),
-            -prescreen_evidence(item, as_of=screen_date)[0],
-            -prescreen_evidence(item, as_of=screen_date)[1],
-            str(item.symbol).upper(),
-        ),
-    )
-    return ordered[
-        : max(limit, sum(str(item.symbol).upper() in (held_symbols or set()) for item in ordered))
-    ]
-
-
 def prepare_sp500_screen(
     *, on_progress: Callable[[float, str], None] | None = None
 ) -> tuple[list[Any], dict[str, Any]]:
@@ -279,7 +252,7 @@ def prepare_sp500_screen(
     documents = load_documents(symbols)
     documents = {str(key).upper(): value for key, value in documents.items()}
     exclusions: dict[str, str] = {}
-    valid: list[Any] = []
+    ranked: list[tuple[Any, dict[str, Any]]] = []
     screen_date = date.today()
     for symbol in symbols:
         document = documents.get(symbol)
@@ -292,28 +265,31 @@ def prepare_sp500_screen(
         reason = _candidate_exclusion(document, as_of=screen_date)
         if reason:
             exclusions[symbol] = reason
-        else:
-            valid.append(document)
-    candidates = select_screen_candidates(valid, limit=len(valid), as_of=screen_date)
-    prescreen = []
-    for document in candidates:
+            continue
         points, known, positives, needs_review, missing = prescreen_evidence(
             document, as_of=screen_date
         )
-        prescreen.append(
-            {
-                "ticker": str(document.symbol).upper(),
-                "company": str(getattr(document, "name", "") or ""),
-                "sector": str(getattr(document, "sector", "") or ""),
-                "dividend_yield_pct": _dividend_yield(document),
-                "dividend_cagr_5y_pct": _num(getattr(document, "dividend_cagr_5y", None)),
-                "pre_screen_points": points,
-                "known_factors": known,
-                "supporting_factors": ", ".join(positives),
-                "factors_to_review": ", ".join(needs_review),
-                "missing_or_not_applicable": ", ".join(missing),
-            }
+        evidence = {
+            "ticker": symbol,
+            "company": str(getattr(document, "name", "") or ""),
+            "sector": str(getattr(document, "sector", "") or ""),
+            "dividend_yield_pct": _dividend_yield(document),
+            "dividend_cagr_5y_pct": _num(getattr(document, "dividend_cagr_5y", None)),
+            "pre_screen_points": points,
+            "known_factors": known,
+            "supporting_factors": ", ".join(positives),
+            "factors_to_review": ", ".join(needs_review),
+            "missing_or_not_applicable": ", ".join(missing),
+        }
+        ranked.append((document, evidence))
+    ranked.sort(
+        key=lambda item: (
+            -item[1]["pre_screen_points"],
+            -item[1]["known_factors"],
+            item[1]["ticker"],
         )
+    )
+    candidates = [document for document, _ in ranked]
     report: dict[str, Any] = {
         "symbols": symbols,
         "constituent_source": source,
@@ -327,7 +303,7 @@ def prepare_sp500_screen(
         "eligible_count": len(candidates),
         "excluded_counts": dict(Counter(exclusions.values())),
         "exclusions": exclusions,
-        "prescreen": prescreen,
+        "prescreen": [evidence for _, evidence in ranked],
     }
     return candidates, report
 
@@ -481,18 +457,16 @@ def resolve_llm_target() -> LlmTarget | None:
             kind="local",
         )
     cloud = os.environ.get("DIVIDENDSCOPE_LLM_API_URL", "").strip()
-    cloud_key = (
-        os.environ.get("DIVIDENDSCOPE_LLM_API_KEY")
-        or os.environ.get("HUGGINGFACE_API_KEY")
-        or os.environ.get("HF_TOKEN")
-        or ""
-    ).strip()
-    if cloud and cloud_key:
+    if cloud:
+        cloud_key = os.environ.get("DIVIDENDSCOPE_LLM_API_KEY", "").strip()
+        if not cloud_key:
+            return None
         model = os.environ.get("DIVIDENDSCOPE_LLM_MODEL") or os.environ.get(
             "DIVIDENDSCOPE_CHATBOT_MODEL", ""
         )
         return LlmTarget(url=_chat_url(cloud), model=model.strip(), api_key=cloud_key, kind="cloud")
-    if cloud_key and not cloud:
+    hf_key = (os.environ.get("HUGGINGFACE_API_KEY") or os.environ.get("HF_TOKEN") or "").strip()
+    if hf_key:
         model = (
             os.environ.get("DIVIDENDSCOPE_LLM_MODEL")
             or os.environ.get("DIVIDENDSCOPE_CHATBOT_MODEL")
@@ -501,7 +475,7 @@ def resolve_llm_target() -> LlmTarget | None:
         return LlmTarget(
             url="https://router.huggingface.co/v1/chat/completions",
             model=model.strip(),
-            api_key=cloud_key,
+            api_key=hf_key,
             kind="cloud",
         )
     return None

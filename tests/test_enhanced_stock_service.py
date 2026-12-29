@@ -9,17 +9,6 @@ from models.stock import DividendHistory, StockData
 from services.enhanced_stock_service import EnhancedStockService
 
 
-class _FakeVectorStore:
-    def __init__(self, docs: dict[str, object]) -> None:
-        self._docs = docs
-
-    def count(self) -> int:
-        return len(self._docs)
-
-    def get_by_symbol(self, symbol: str):
-        return self._docs.get(symbol)
-
-
 def _stock(symbol: str, *, complete: bool = True, fresh: bool = True) -> StockData:
     data = StockData(
         symbol=symbol,
@@ -41,8 +30,8 @@ def _stock(symbol: str, *, complete: bool = True, fresh: bool = True) -> StockDa
 def test_fetch_prefers_fresh_complete_db(monkeypatch) -> None:
     db_data = _stock("KO", complete=True, fresh=True)
     monkeypatch.setattr(
-        "services.enhanced_stock_service.VectorStore",
-        lambda persist_directory: _FakeVectorStore({"KO": object()}),
+        "services.enhanced_stock_service.get_document",
+        lambda symbol: object(),
     )
     monkeypatch.setattr(
         "services.enhanced_stock_service.document_to_stock_data",
@@ -57,7 +46,7 @@ def test_fetch_prefers_fresh_complete_db(monkeypatch) -> None:
 
     monkeypatch.setattr("services.enhanced_stock_service.StockService.fetch", _api_fetch)
 
-    service = EnhancedStockService(fetch_realtime_prices=False)
+    service = EnhancedStockService()
     result = service.fetch("ko")
 
     assert result is db_data
@@ -68,8 +57,8 @@ def test_fetch_falls_back_to_api_when_db_incomplete(monkeypatch) -> None:
     db_data = _stock("KO", complete=False, fresh=True)
     api_data = _stock("KO", complete=True, fresh=True)
     monkeypatch.setattr(
-        "services.enhanced_stock_service.VectorStore",
-        lambda persist_directory: _FakeVectorStore({"KO": object()}),
+        "services.enhanced_stock_service.get_document",
+        lambda symbol: object(),
     )
     monkeypatch.setattr(
         "services.enhanced_stock_service.document_to_stock_data",
@@ -79,7 +68,7 @@ def test_fetch_falls_back_to_api_when_db_incomplete(monkeypatch) -> None:
         "services.enhanced_stock_service.StockService.fetch", lambda _symbol: api_data
     )
 
-    service = EnhancedStockService(fetch_realtime_prices=False)
+    service = EnhancedStockService()
     result = service.fetch("KO")
 
     assert result is api_data
@@ -89,8 +78,8 @@ def test_fetch_falls_back_to_api_when_db_incomplete(monkeypatch) -> None:
 def test_fetch_returns_incomplete_db_if_api_fails(monkeypatch) -> None:
     db_data = _stock("KO", complete=False, fresh=False)
     monkeypatch.setattr(
-        "services.enhanced_stock_service.VectorStore",
-        lambda persist_directory: _FakeVectorStore({"KO": object()}),
+        "services.enhanced_stock_service.get_document",
+        lambda symbol: object(),
     )
     monkeypatch.setattr(
         "services.enhanced_stock_service.document_to_stock_data",
@@ -98,7 +87,7 @@ def test_fetch_returns_incomplete_db_if_api_fails(monkeypatch) -> None:
     )
     monkeypatch.setattr("services.enhanced_stock_service.StockService.fetch", lambda _symbol: None)
 
-    service = EnhancedStockService(fetch_realtime_prices=False)
+    service = EnhancedStockService()
     result = service.fetch("KO")
 
     assert result is db_data

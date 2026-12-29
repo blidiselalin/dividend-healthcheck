@@ -7,12 +7,11 @@ Do **not** block Streamlit reruns with synchronous portfolio rebuilds in `ui/*`.
 | Concern | Module | Pattern |
 |---------|--------|---------|
 | DB changed since last load | `services/portfolio_session.py` | `compute_portfolio_db_fingerprint()` → `schedule_portfolio_refresh()` |
-| Fast startup | `services/portfolio_ui_cache.py` | `hydrate_session_from_disk()`; stale cache schedules `warm_portfolio` |
+| Fast startup | `services/portfolio_ui_cache.py` | `hydrate_session_from_disk()` restores cached rows. With automatic tasks enabled, an empty cache can queue `warm_portfolio` and a stale cache can queue a reload. |
 | User-triggered reload | `services/portfolio_refresh.py` | `schedule_portfolio_reload(live_prices=…)` |
-| IBKR / full import apply | `services/portfolio_refresh.py` | `reload_portfolio_after_data_import()` — only after broker import |
+| IBKR import completion | `ui/portfolio_manage_panel.py` | `apply_ibkr_import_result()` records issues and calls `schedule_portfolio_reload(live_prices=False)`. |
 | Empty session, DB has holdings | `ui/portfolio_load_prompt.py` | “Load portfolio now” or Background tasks |
 | Apply job results | `services/deferred_startup.py` | `apply_background_results()` on main thread only |
-| Tests needing sync rebuild | `services/portfolio_refresh.py` | `reload_portfolio_session()` — **not** for normal UI |
 
 Do **not** add another reload helper or duplicate session-reset logic in `ui/*` — call the service above.
 
@@ -26,14 +25,14 @@ Automatic enrichment is **off by default** (`services/background_task_prefs.py`)
 |----------------|--------|
 | Sidebar panel | `ui/background_tasks_panel.py` |
 | Startup scheduling gate | `services/deferred_startup.schedule_startup_tasks()` |
-| Price/history daemon | `services/price_refresh_scheduler.py` — every 30 min; on by default when `DATABASE_URL` is set |
+| Price/history daemons | `services/price_refresh_scheduler.py` runs shared quote refreshes every 30 minutes and thin-history backfill every six hours by default when `DATABASE_URL` is set. |
 | UI sync after price daemon | `schedule_scheduled_price_ui_sync_if_needed()` — rebuilds session from library; not gated on auto-background prefs |
 
 ## IBKR Activity Statement import
 
 - Parser: `services/ibkr_activity_parser.py`
-- Apply runs through `services/portfolio_broker_import_service.py`. Merge and full replace use `portfolio_transaction()`. Full replace also uses the recovery snapshot in `services/portfolio_clear_service.py`.
-- UI: `ui/portfolio_manage_panel.py` → **Import IBKR** tab → `reload_portfolio_after_data_import()`
+- Merge and full replace use `portfolio_transaction()` in `services/portfolio_broker_import_service.py`. A failed import rolls back, and concurrent PostgreSQL readers see the previously committed portfolio until the replacement commits.
+- The **Import IBKR** tab calls `schedule_ibkr_import()` in `services/deferred_startup.py`. On completion, statement and reconciliation issues remain available in the import summary while the portfolio reload runs in the background. [Import panel](../../../ui/portfolio_manage_panel.py).
 - CLI: `scripts/import_ibkr_activity.py`
 - Migration 009 stores trade provenance and side. Migration 015 adds broker fill identities for deduplication. Migration 018 stores outstanding dividend accruals by account and statement period.
 - Deposit activity and statement NAV/FX populate `monthly_deposits`. Timeline sync reports progress for the import job.

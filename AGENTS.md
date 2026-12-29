@@ -18,7 +18,7 @@ Short index. Read the linked doc for the area you are changing.
 | `VectorStore(persist_directory=...)` in services/UI | `services.shared_market_db.get_document()` |
 | `date.fromisoformat(row[...])` on DB rows | `db.parsing.parse_date` / `parse_optional_date` |
 | Separate `PortfolioStore()` + `PurchaseJournalStore()` without shared path | `create_portfolio_context(db_path=...)` |
-| `reload_portfolio_session()` in UI render paths | `schedule_portfolio_reload()`; IBKR apply → `reload_portfolio_after_data_import()` |
+| Blocking portfolio rebuilds in UI render paths | `schedule_portfolio_reload()` handles both UI edits and the refresh after IBKR import completion |
 | `delete_holding()` when removing a sold IBKR position | `drop_holding()` — keeps journal + dividend receipts |
 | `with st:` as context manager | `with st.sidebar:` or call `st.*` directly on main page |
 | Broad refactors / “cleanup” across `ui/`, `services/`, `tests/` | Scoped fix in files the task touches |
@@ -31,10 +31,13 @@ Short index. Read the linked doc for the area you are changing.
 | Portfolio DB access | `services.portfolio_context.create_portfolio_context` |
 | IBKR import | `services.portfolio_broker_import_service` |
 | Portfolio reload (UI) | `services.portfolio_refresh.schedule_portfolio_reload` |
-| Post-import sync reload | `services.portfolio_refresh.reload_portfolio_after_data_import` |
+| IBKR import completion | `ui.portfolio_manage_panel.apply_ibkr_import_result` |
 | Session / fingerprint | `services.portfolio_session` |
 | Background work gate | `services.background_task_prefs` |
 | Market library read | `services.shared_market_db` |
+| Growth screen and saved lists | `services.research_screen` |
+| S&P 500 snapshot history backfill | `services.deferred_startup.schedule_sp500_history_coverage` |
+| Sector exposure | `services.sector_exposure` |
 | Stock enrich | `data_ingestion.stock_enricher.create_stock_enricher` |
 | Streamlit session keys | `ui/session_keys.py` (shared constants only) |
 | Purchase journal views | `services.portfolio_purchase_journal_service` |

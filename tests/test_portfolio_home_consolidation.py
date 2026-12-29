@@ -15,6 +15,7 @@ from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_holdings_summary import compute_holdings_summary
 from services.portfolio_month_dividends import CurrentMonthPaidDividends
 from services.sector_exposure import build_sector_exposure
+from ui.theme import PORTFOLIO_NAV
 
 
 def _home_app() -> None:
@@ -131,9 +132,16 @@ def test_cached_home_preserves_totals_and_all_holdings(cached_home, count, recor
     assert f"${expected_summary.unrealized_gl_usd:+,.2f}" in markup
     assert f"${sum(row.annual_income for row in rows):,.2f}" in markup
     assert "$35.00" in markup  # Received cash stays distinct from projected income.
+    assert "Gross estimate through 13 Nov" in markup
     assert "3.00%" in markup
-    assert markup.index("Portfolio snapshot") < markup.index("Portfolio health")
-    assert markup.index("Portfolio health") < markup.index("All positions")
+    assert (
+        markup.index("Key figures")
+        < markup.index("Est. annual dividends")
+        < markup.index("Portfolio sections")
+        < markup.index("Dividend outlook")
+        < markup.index("Portfolio health")
+        < markup.index("All positions")
+    )
     positions = [frame.value for frame in at.dataframe if "Ticker" in frame.value.columns]
     assert len(positions) == 1 and len(positions[0]) == count
     assert set(positions[0]["Ticker"]) == {row.ticker for row in rows}
@@ -148,7 +156,7 @@ def test_cached_home_preserves_totals_and_all_holdings(cached_home, count, recor
         "Sector allocation and review candidates",
         "Holdings to watch",
         "All holdings · income & evidence",
-        "Workspace tools and research",
+        "Look up an S&P 500 stock",
         "Getting started and examples",
     ):
         assert next(item for item in at.expander if item.label == label).proto.expanded is False
@@ -157,6 +165,24 @@ def test_cached_home_preserves_totals_and_all_holdings(cached_home, count, recor
     record_property("cached_render_ms", round((perf_counter() - started) * 1000, 1))
     assert not at.exception
     assert at.session_state["portfolio_details_rows"] == rows
+
+
+def test_home_shows_every_destination_without_opening_an_expander(cached_home):
+    at = cached_home([_row(0)])
+    buttons = [
+        (button.label, button.key)
+        for button in at.button
+        if (button.key or "").startswith("portfolio_nav_")
+    ]
+    expected = [
+        (label, f"portfolio_nav_{key}") for label, key, _ in PORTFOLIO_NAV if key != "dashboard"
+    ]
+    assert buttons == expected
+    assert not any(
+        (button.key or "").startswith("portfolio_nav_")
+        for expander in at.expander
+        for button in expander.button
+    )
 
 
 def test_home_exposes_incomplete_and_stale_data(cached_home):
@@ -195,6 +221,23 @@ def test_empty_home_keeps_onboarding_entry(cached_home, monkeypatch):
     at = cached_home([])
     assert any("Add or import holdings" in item.value for item in at.info)
     assert not at.dataframe
+    assert at.button(key="portfolio_nav_holdings").label == "Holdings"
+    assert at.button(key="portfolio_nav_research_screen").label == "Growth screen"
+
+
+def test_home_does_not_treat_an_accumulating_fund_as_a_missing_income_estimate(cached_home):
+    fund = replace(
+        _row(0),
+        ticker="VWRA",
+        company="Vanguard FTSE All-World UCITS ETF",
+        sector="Unknown",
+        dividend_per_share=None,
+        dividend_yield_pct=0.0,
+        annual_income=None,
+    )
+    at = cached_home([fund])
+    assert not any("Missing income estimates" in item.value for item in at.warning)
+    assert any("VWRA.L** · Accumulating" in item.value for item in at.markdown)
 
 
 def test_compact_health_only_labels_underweight_with_targets(cached_home, monkeypatch):

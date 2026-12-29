@@ -85,14 +85,6 @@ def has_active_jobs(*, scope: str | None = None) -> bool:
     )
 
 
-def _find_running_kind(scope: str, kind: str) -> BackgroundJob | None:
-    with _STORE_LOCK:
-        for job in _JOB_STORE.get(scope, {}).values():
-            if job.kind == kind and job.status in ("queued", "running"):
-                return job
-    return None
-
-
 def start_job(  # noqa: C901
     kind: str,
     label: str,
@@ -106,8 +98,6 @@ def start_job(  # noqa: C901
     Start a background job. Returns job id, or None when dedupe skips a duplicate.
     """
     scope_key = scope or session_scope()
-    if dedupe and _find_running_kind(scope_key, kind) is not None:
-        return None
 
     job_id = uuid.uuid4().hex[:12]
     job = BackgroundJob(id=job_id, kind=kind, label=label, admin_only=admin_only)
@@ -165,7 +155,13 @@ def start_job(  # noqa: C901
                     stored.finished_at = datetime.now()
 
     with _STORE_LOCK:
-        _JOB_STORE.setdefault(scope_key, {})[job_id] = job
+        jobs = _JOB_STORE.setdefault(scope_key, {})
+        if dedupe and any(
+            existing.kind == kind and existing.status in ("queued", "running")
+            for existing in jobs.values()
+        ):
+            return None
+        jobs[job_id] = job
 
     threading.Thread(target=_run, daemon=True, name=f"bg-{kind}").start()
     return job_id

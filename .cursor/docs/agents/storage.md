@@ -23,14 +23,21 @@
 | Monthly dividend totals | `net_dividends` | `user_id` |
 | Cash receipts and computed payment history | `dividend_receipts` | `user_id` + symbol |
 | IBKR accruals and statement coverage | `ibkr_dividend_accruals` | `user_id` + broker account |
-| Sector targets | `user_sector_targets` | `user_id` |
+| Sector targets | `users.settings` JSONB under `sector_targets` ([migration 016](../../../migrations/016_user_sector_targets.sql)) | `users.id` |
+| Saved Growth lists | `growth_screen_snapshots` ([migration 014](../../../migrations/014_growth_screen_snapshots.sql)) | `user_id` + run ID |
 | Market docs | `stock_documents` | symbol (shared) |
 | Price history | `stock_price_history` | symbol (shared) |
 | Dividend history | `stock_dividend_history` | symbol (shared) |
 | Benchmark prices and metadata | `benchmark_price_history`, `benchmark_etf_info` | benchmark symbol (shared) |
-| S&P 500 constituent snapshots | `sp500_constituent_snapshots` | snapshot ID and capture timestamp (shared) |
+| S&P 500 constituent snapshots | `sp500_constituent_snapshots` ([migration 017](../../../migrations/017_sp500_constituent_snapshots.sql)) | snapshot ID and capture timestamp (shared) |
 
 Cash totals use the posted-receipt filters to exclude computed rows. Migration 018 keeps IBKR accruals and their statement cutoff in a separate account-scoped table. Portfolio resets and import rollback include schedules, and schedule updates participate in the portfolio fingerprint. Stock time series can be backfilled from document JSONB into the normalized history tables.
+
+When sign-in updates an existing account ID, PostgreSQL cascades the change to its portfolio, broker schedules, and saved Growth lists in the same transaction. Sector targets remain on the updated `users` row. [Account ID migration](../../../migrations/019_cascade_portfolio_user_id_updates.sql).
+
+New IBKR imports use database transactions for rollback. The legacy recovery reader still accepts SQLite recovery files from older imports. PostgreSQL reads its committed rows as the source of truth. [Import service](../../../services/portfolio_broker_import_service.py), [SQLite recovery reader](../../../services/portfolio_clear_service.py).
+
+Growth screen runs can record complete S&P 500 membership captures in the shared history store. Saving a named list after model review writes the user-scoped run report through `GrowthScreenSnapshotStore`. [Growth list store](../../../services/research_screen.py), [membership snapshot store](../../../db/postgres_market_history_store.py).
 
 ## Required patterns
 

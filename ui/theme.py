@@ -11,20 +11,20 @@ NAV_PORTFOLIO = "Portfolio"
 
 # Portfolio workspace sections: (sidebar label, internal key, one-line description).
 PORTFOLIO_NAV: list[tuple[str, str, str]] = [
-    ("Home", "dashboard", "Snapshot, watchlists, and dividends paid this month"),
-    ("Holdings", "holdings", "All positions — filter, explore, and compare"),
-    ("Dividend income", "dividends", "Monthly calendar and net cash received after tax"),
-    ("Dividend growth", "dividend_growth", "Dividend per share and year-over-year growth"),
-    ("Purchase journal", "journal", "Buy dates, lots, and share counts"),
+    ("Home", "dashboard", "Portfolio snapshot and watchlists"),
+    ("Holdings", "holdings", "Explore positions, returns, and allocation"),
+    ("Dividend income", "dividends", "See payments, net cash, and the calendar"),
+    ("Dividend growth", "dividend_growth", "Track payout growth by holding"),
+    ("Purchase journal", "journal", "Review trades, lots, and realized P/L"),
     (
         "Deposits & benchmarks",
         "deposits",
-        "Monthly deposits, portfolio value, and index comparison",
+        "Compare your contributions and performance",
     ),
     (
         "Growth screen",
         "research_screen",
-        "Library dividend-growth shortlist. Research only, not a portfolio change",
+        "Research dividend-growth candidates",
     ),
 ]
 
@@ -263,19 +263,11 @@ def inject_app_theme() -> None:
         [data-testid="stSegmentedControl"] {
             margin-bottom: 0.25rem;
         }
-        .ds-portfolio-nav {
-            margin: 0.5rem 0 1rem 0;
-        }
         .ds-portfolio-nav-title {
-            margin: 0 0 0.15rem 0;
+            margin: 0;
             font-size: 1.05rem;
             font-weight: 650;
             color: var(--ds-text);
-        }
-        .ds-portfolio-nav-lead {
-            margin: 0 0 0.85rem 0;
-            color: var(--ds-muted);
-            font-size: 0.88rem;
         }
         .ds-portfolio-nav-hint {
             color: var(--ds-muted);
@@ -363,7 +355,7 @@ def current_portfolio_section_key() -> str:
     return portfolio_section_key_from_label(st.session_state.get("portfolio_section_label"))
 
 
-def render_portfolio_section_nav() -> str:
+def render_portfolio_section_nav(*, include_home: bool = True) -> str:
     """Visible section picker — full list with descriptions. Returns internal section key."""
     active_label = resolve_portfolio_section_label(st.session_state.get("portfolio_section_label"))
     st.session_state["portfolio_section_label"] = active_label
@@ -372,32 +364,28 @@ def render_portfolio_section_nav() -> str:
 
     render_html(
         '<div class="ds-portfolio-nav-section">'
-        '<p class="ds-overline">Workspace</p>'
-        '<p class="ds-portfolio-nav-title">Portfolio sections</p>'
-        '<p class="ds-portfolio-nav-lead">'
-        "Jump to a section — home, holdings, income, growth, journal, deposits, or the growth screen."
-        "</p>"
+        '<h2 class="ds-portfolio-nav-title">Portfolio sections</h2>'
         "</div>"
     )
 
-    selected_label = active_label
-    cols = st.columns(3)
-    for index, (label, key, hint) in enumerate(PORTFOLIO_NAV):
-        with cols[index % 3]:
-            if st.button(
-                label,
-                key=f"portfolio_nav_{key}",
-                use_container_width=True,
-                type="primary" if label == active_label else "secondary",
-                help=hint,
-            ):
-                selected_label = label
-                st.session_state["portfolio_section_label"] = label
-                st.rerun()
-            render_html(f'<p class="ds-portfolio-nav-hint">{hint}</p>')
+    sections = [entry for entry in PORTFOLIO_NAV if include_home or entry[1] != "dashboard"]
+    for start in range(0, len(sections), 3):
+        row = sections[start : start + 3]
+        for column, (label, key, hint) in zip(st.columns(3), row, strict=False):
+            with column:
+                if st.button(
+                    label,
+                    key=f"portfolio_nav_{key}",
+                    use_container_width=True,
+                    type="primary" if label == active_label else "secondary",
+                    help=hint,
+                ):
+                    from ui.portfolio_home import navigate_to_portfolio_section
 
-    st.session_state["portfolio_section_label"] = selected_label
-    return PORTFOLIO_SECTION_BY_LABEL[selected_label]
+                    navigate_to_portfolio_section(key)
+                render_html(f'<p class="ds-portfolio-nav-hint">{hint}</p>')
+
+    return PORTFOLIO_SECTION_BY_LABEL[active_label]
 
 
 def portfolio_data_ready() -> bool:

@@ -44,6 +44,7 @@ from services.portfolio_zone_overview import (
     tickers_missing_zones,
 )
 from services.scoring import ScoringService
+from services.sector_exposure import holding_allocation_label, holding_dividend_note
 from ui.charts import show_chart
 from ui.components import UIComponents
 from ui.dividend_timing_display import dividend_timing_legend, render_dividend_timing_dataframe
@@ -335,11 +336,11 @@ class PortfolioDetailsView:
                     "Div Paid": row.dividends_paid,
                     "Growth Years": row.growth_years,
                     "Commission": row.commission,
-                    "Sector": row.sector,
+                    "Sector": holding_allocation_label(row),
                     "% of Total Acquisitions": row.acquisition_share_pct,
                     "Evaluare Analisti": row.analyst_rating,
                     "P/FCF": row.price_to_fcf,
-                    "Compute Dividend": row.computed_dividend,
+                    "Compute Dividend": holding_dividend_note(row) or row.computed_dividend,
                     "Ex Dividend Date": row.ex_dividend_date,
                     "Dividend Pay Date": row.dividend_pay_date,
                     "Data Source": row.data_source,
@@ -1215,7 +1216,7 @@ class PortfolioDetailsView:
 
         chart_left, chart_right = st.columns(2)
         with chart_left:
-            sector_pie = allocation.create_sector_pie(rows)
+            sector_pie = allocation.create_sector_pie(sector_df)
             if sector_pie:
                 show_chart(
                     sector_pie,
@@ -1223,7 +1224,7 @@ class PortfolioDetailsView:
                     key=f"{key_prefix}_sector_pie",
                 )
         with chart_right:
-            cap_pie = allocation.create_market_cap_pie(rows)
+            cap_pie = allocation.create_market_cap_pie(cap_df)
             if cap_pie:
                 show_chart(
                     cap_pie,
@@ -1231,7 +1232,7 @@ class PortfolioDetailsView:
                     key=f"{key_prefix}_mcap_pie",
                 )
 
-        sector_bar = allocation.create_sector_bar(rows)
+        sector_bar = allocation.create_sector_bar(sector_df)
         if sector_bar:
             show_chart(
                 sector_bar,
