@@ -149,12 +149,31 @@ def _metric_values(at: AppTest, label: str) -> list[str]:
     return [metric.value for metric in at.metric if metric.label == label]
 
 
-def test_home_section_buttons_open_every_workspace_destination(funded_workspace: AppTest) -> None:
+def test_home_section_buttons_open_every_workspace_destination(
+    funded_workspace: AppTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import streamlit as st
+
+    from ui import sidebar_progress_panel
+
+    render_sidebar_progress = sidebar_progress_panel.render_sidebar_progress
+
+    def rerun_before_nav_once() -> None:
+        monkeypatch.setattr(
+            sidebar_progress_panel, "render_sidebar_progress", render_sidebar_progress
+        )
+        st.rerun()
+
     at = funded_workspace.run()
     assert not at.exception, at.exception
     for label, key, _ in PORTFOLIO_NAV[1:]:
         _open_section(at, f"portfolio_nav_{key}")
         assert at.session_state["portfolio_section_label"] == label
+        if key == "deposits":
+            # A completed background job can request a rerun before the nav renders.
+            monkeypatch.setattr(
+                sidebar_progress_panel, "render_sidebar_progress", rerun_before_nav_once
+            )
         _open_section(at, "portfolio_nav_dashboard")
         assert at.session_state["portfolio_section_label"] == "Home"
 

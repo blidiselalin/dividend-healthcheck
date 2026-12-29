@@ -361,6 +361,7 @@ def render_portfolio_section_nav(*, include_home: bool = True) -> str:
     st.session_state["portfolio_section_label"] = active_label
 
     from ui.design_system import render_html
+    from ui.portfolio_home import set_portfolio_section
 
     render_html(
         '<div class="ds-portfolio-nav-section">'
@@ -373,16 +374,15 @@ def render_portfolio_section_nav(*, include_home: bool = True) -> str:
         row = sections[start : start + 3]
         for column, (label, key, hint) in zip(st.columns(3), row, strict=False):
             with column:
-                if st.button(
+                st.button(
                     label,
                     key=f"portfolio_nav_{key}",
-                    use_container_width=True,
+                    width="stretch",
                     type="primary" if label == active_label else "secondary",
                     help=hint,
-                ):
-                    from ui.portfolio_home import navigate_to_portfolio_section
-
-                    navigate_to_portfolio_section(key)
+                    on_click=set_portfolio_section,
+                    args=(key,),
+                )
                 render_html(f'<p class="ds-portfolio-nav-hint">{hint}</p>')
 
     return PORTFOLIO_SECTION_BY_LABEL[active_label]

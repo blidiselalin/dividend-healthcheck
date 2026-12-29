@@ -66,27 +66,23 @@ def clear_home_table_selections() -> None:
 
 def navigate_to_portfolio_home() -> None:
     """Leave admin, holding drill-down, or research and return to portfolio home."""
-    st.session_state[ADMIN_VIEW_KEY] = False
-    st.session_state["portfolio_view_mode"] = PORTFOLIO_VIEW_OVERVIEW
-    st.session_state.pop("portfolio_research_mode", None)
-    st.session_state["portfolio_section_label"] = "Home"
-    st.session_state.pop("portfolio_holdings_drill_ticker", None)
-    clear_home_table_selections()
-    st.rerun()
+    navigate_to_portfolio_section("dashboard")
 
 
 def navigate_to_portfolio_section(section_key: str) -> None:
     """Open a portfolio workspace section (overview mode)."""
-    from ui.admin_page import set_admin_console_active
+    set_portfolio_section(section_key)
+    st.rerun()
 
-    label = PORTFOLIO_LABEL_BY_KEY.get(section_key, "Home")
-    set_admin_console_active(False)
+
+def set_portfolio_section(section_key: str) -> None:
+    """Apply workspace navigation state before the next render."""
+    st.session_state[ADMIN_VIEW_KEY] = False
     st.session_state["portfolio_view_mode"] = PORTFOLIO_VIEW_OVERVIEW
-    st.session_state["portfolio_section_label"] = label
+    st.session_state["portfolio_section_label"] = PORTFOLIO_LABEL_BY_KEY.get(section_key, "Home")
     st.session_state.pop("portfolio_research_mode", None)
     st.session_state.pop("portfolio_holdings_drill_ticker", None)
     clear_home_table_selections()
-    st.rerun()
 
 
 def set_holding_selection(symbol: str, nav_tickers: list[str] | None = None) -> None:

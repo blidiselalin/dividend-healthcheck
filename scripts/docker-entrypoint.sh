@@ -9,9 +9,8 @@ case "${DATABASE_URL:-}" in
     exit 1
     ;;
   postgresql://*:dividendscope@postgres:5432/*)
-    auth_disable="${DIVIDENDSCOPE_AUTH_DISABLE:-0}"
-    case "${auth_disable,,}" in
-      1|true|yes) ;;
+    case "${DIVIDENDSCOPE_AUTH_DISABLE:-0}" in
+      1|[Tt][Rr][Uu][Ee]|[Yy][Ee][Ss]) ;;
       *) echo "Set a unique POSTGRES_PASSWORD for hosted use."; exit 1 ;;
     esac
     ;;

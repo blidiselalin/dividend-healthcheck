@@ -344,7 +344,10 @@ def test_entrypoint_runs_app_only_after_successful_migration(tmp_path, migration
     assert marker.exists() is (migration_exit == 0)
 
 
-@pytest.mark.parametrize(("auth_disable", "expected"), [("1", 0), ("0", 1)])
+@pytest.mark.parametrize(
+    ("auth_disable", "expected"),
+    [("1", 0), ("TrUe", 0), ("YES", 0), ("0", 1)],
+)
 def test_default_compose_password_requires_local_bypass(tmp_path, auth_disable, expected):
     executable = tmp_path / "python"
     executable.write_text("#!/bin/sh\nexit 0\n")
@@ -364,3 +367,5 @@ def test_default_compose_password_requires_local_bypass(tmp_path, auth_disable, 
         check=False,
     )
     assert result.returncode == expected
+    if expected:
+        assert "Set a unique POSTGRES_PASSWORD for hosted use." in result.stdout
