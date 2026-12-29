@@ -23,6 +23,7 @@ def test_format_delta_none_value() -> None:
 def _row(**overrides: object) -> SimpleNamespace:
     base = {
         "ticker": "KO",
+        "company": "Coca-Cola",
         "sector": "Staples",
         "current_value": 100.0,
         "weight_pct": 50.0,

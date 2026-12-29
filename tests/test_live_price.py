@@ -114,3 +114,20 @@ def test_load_stock_data_delegates_to_independent_analysis(mock_load: Any) -> No
     assert mock_load.call_args.args[0] == "INTU"
     assert data is stale
     assert data.price == 307.07
+
+
+@patch("services.shared_market_db.get_document", return_value=None)
+@patch("services.stock_analysis_service.StockService.fetch", return_value=None)
+def test_single_stock_view_attempts_the_provider_once_on_library_miss(
+    mock_fetch: Any, mock_library: Any
+) -> None:
+    from streamlit.testing.v1 import AppTest
+
+    app = AppTest.from_string(
+        "from ui.views import SingleStockView\n"
+        'SingleStockView.render_analysis_for_symbol("INTU")\n'
+    ).run()
+    assert not app.exception
+    assert "Could not fetch data for INTU" in app.error[0].value
+    mock_library.assert_called_once_with("INTU")
+    mock_fetch.assert_called_once_with("INTU")

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from data_ingestion.models import DividendRecord, StockDocument
 from models.stock import StockData
+from services.dividend_payment_dates import PaymentDateLookup
 from services.portfolio_dividend_resolve import (
     EXPOSED_SOURCES,
     PortfolioDividendStatus,
@@ -27,11 +28,7 @@ def test_resolve_uses_library_history_without_yahoo() -> None:
         ],
     )
 
-    with patch(
-        "services.portfolio_dividend_resolve.enrich_document_payment_dates",
-        side_effect=lambda _sym, doc, fetch_nasdaq=False: doc,
-    ):
-        resolved, status = resolve_dividend_document("KO", document, fetch_remote=False)
+    resolved, status = resolve_dividend_document("KO", document, fetch_remote=False)
 
     assert resolved is not None
     assert len(resolved.dividend_history or []) == 4
@@ -54,21 +51,28 @@ def test_resolve_merges_yahoo_when_library_is_thin() -> None:
         DividendRecord(ex_date=date(2025, 2, 14), payment_date=None, amount=0.22),
     ]
 
+    pay_date = date(2025, 11, 30)
+    nasdaq = PaymentDateLookup(by_ex={date(2025, 11, 15): pay_date})
     with (
         patch(
-            "services.portfolio_dividend_resolve._records_from_yfinance",
-            return_value=yahoo_records,
-        ) as yahoo_fetch,
-        patch(
-            "services.portfolio_dividend_resolve.enrich_document_payment_dates",
-            side_effect=lambda _sym, doc, fetch_nasdaq=False: doc,
+            "services.portfolio_dividend_resolve._records_from_yfinance", return_value=yahoo_records
         ),
+        patch(
+            "services.dividend_payment_dates._nasdaq_api_payment_lookup", return_value=nasdaq
+        ) as nasdaq_fetch,
+        patch(
+            "services.dividend_payment_dates._yahoo_payment_lookup",
+            return_value=PaymentDateLookup(),
+        ) as yahoo_calendar,
     ):
         resolved, status = resolve_dividend_document("XYZ", document, fetch_remote=True)
 
-    yahoo_fetch.assert_called_once()
+    nasdaq_fetch.assert_called_once_with("XYZ")
+    yahoo_calendar.assert_called_once_with("XYZ")
+    assert status.payment_date_sources == ("Nasdaq",)
     assert resolved is not None
     assert len(resolved.dividend_history or []) == 4
+    assert resolved.dividend_history[-1].payment_date == pay_date
     assert "Yahoo Finance" in status.sources_found
 
 
@@ -93,8 +97,12 @@ def test_resolve_merges_yahoo_when_library_already_has_history() -> None:
             return_value=yahoo_records,
         ) as yahoo_fetch,
         patch(
-            "services.portfolio_dividend_resolve.enrich_document_payment_dates",
-            side_effect=lambda _sym, doc, fetch_nasdaq=False: doc,
+            "services.dividend_payment_dates._nasdaq_api_payment_lookup",
+            return_value=PaymentDateLookup(),
+        ),
+        patch(
+            "services.dividend_payment_dates._yahoo_payment_lookup",
+            return_value=PaymentDateLookup(),
         ),
     ):
         resolved, status = resolve_dividend_document("KO", document, fetch_remote=True)
@@ -201,13 +209,7 @@ def test_load_resolved_always_fetches_library_and_prefers_it_over_empty_seed() -
         )
     }
 
-    with (
-        patch("services.shared_market_db.load_documents", return_value=library) as load_mock,
-        patch(
-            "services.portfolio_dividend_resolve.enrich_document_payment_dates",
-            side_effect=lambda _sym, doc, fetch_nasdaq=False: doc,
-        ),
-    ):
+    with patch("services.shared_market_db.load_documents", return_value=library) as load_mock:
         resolved, statuses = load_resolved_portfolio_documents(["KO"], documents=seed)
 
     load_mock.assert_called_once_with(["KO"])

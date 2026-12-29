@@ -46,11 +46,3 @@ try:
     __all__.extend(["NewsArticle", "NewsService", "NewsSummary"])
 except ImportError:
     pass
-
-# VectorDB-first service (requires data_ingestion module)
-try:
-    from .vectordb_service import VectorDBService, get_vectordb_service  # noqa: F401
-
-    __all__.extend(["VectorDBService", "get_vectordb_service"])
-except ImportError:
-    pass

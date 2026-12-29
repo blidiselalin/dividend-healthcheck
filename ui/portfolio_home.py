@@ -66,27 +66,23 @@ def clear_home_table_selections() -> None:
 
 def navigate_to_portfolio_home() -> None:
     """Leave admin, holding drill-down, or research and return to portfolio home."""
-    st.session_state[ADMIN_VIEW_KEY] = False
-    st.session_state["portfolio_view_mode"] = PORTFOLIO_VIEW_OVERVIEW
-    st.session_state.pop("portfolio_research_mode", None)
-    st.session_state["portfolio_section_label"] = "Home"
-    st.session_state.pop("portfolio_holdings_drill_ticker", None)
-    clear_home_table_selections()
-    st.rerun()
+    navigate_to_portfolio_section("dashboard")
 
 
 def navigate_to_portfolio_section(section_key: str) -> None:
     """Open a portfolio workspace section (overview mode)."""
-    from ui.admin_page import set_admin_console_active
+    set_portfolio_section(section_key)
+    st.rerun()
 
-    label = PORTFOLIO_LABEL_BY_KEY.get(section_key, "Home")
-    set_admin_console_active(False)
+
+def set_portfolio_section(section_key: str) -> None:
+    """Apply workspace navigation state before the next render."""
+    st.session_state[ADMIN_VIEW_KEY] = False
     st.session_state["portfolio_view_mode"] = PORTFOLIO_VIEW_OVERVIEW
-    st.session_state["portfolio_section_label"] = label
+    st.session_state["portfolio_section_label"] = PORTFOLIO_LABEL_BY_KEY.get(section_key, "Home")
     st.session_state.pop("portfolio_research_mode", None)
     st.session_state.pop("portfolio_holdings_drill_ticker", None)
     clear_home_table_selections()
-    st.rerun()
 
 
 def set_holding_selection(symbol: str, nav_tickers: list[str] | None = None) -> None:
@@ -237,9 +233,8 @@ def render_empty_home() -> None:
 
 
 def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
-    """Home body: snapshot → dividend income → Clear Dividend Risk → positions."""
+    """Show key figures and workspace shortcuts before supporting analysis."""
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
-    from services.portfolio_holdings_summary import compute_holdings_summary
     from services.portfolio_month_dividends import cached_current_month_paid_dividends
     from ui.clear_dividend_risk_panel import render_portfolio_clear_dividend_risk
     from ui.portfolio_positions_table import render_positions_table
@@ -247,7 +242,9 @@ def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
         render_dividend_focus_block,
         render_holdings_summary,
         render_portfolio_health,
+        render_recorded_results,
     )
+    from ui.sp500_research_picker import render_sp500_research_picker
 
     stock_cache = st.session_state.get("portfolio_stock_cache") or {}
     yield_cache = st.session_state.get("portfolio_yield_cache") or {}
@@ -263,11 +260,12 @@ def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
 
     month_paid = cached_current_month_paid_dividends(rows=rows, preload=preload)
 
-    # 1) Value / P&L  2) Income glance  3) Sector health  4) Risk watchlist  5) Positions
-    render_holdings_summary(
-        rows, summary=compute_holdings_summary(rows), show_positions=True, show_month_received=False
-    )
-    render_dividend_focus_block(rows, month_paid=month_paid)
+    render_holdings_summary(rows, month_paid=month_paid)
+    render_portfolio_section_nav(include_home=False)
+    with st.expander("Look up an S&P 500 stock", expanded=False):
+        render_sp500_research_picker(key_prefix="main_home")
+    render_dividend_focus_block(rows, show_annual_income=False)
+    render_recorded_results()
     render_portfolio_health(rows)
     from ui.sector_exposure_panel import render_sector_exposure
 
@@ -299,15 +297,11 @@ def render_portfolio_home_header(
     from ui.sp500_research_picker import render_sp500_research_picker
     from ui.user_guidance import render_next_best_action_card
 
-    render_page_header(
-        "Portfolio overview",
-        "Value, income quality, and holdings to watch — then open any screen you need.",
-        kicker="Portfolio command center",
-    )
-    render_app_about(expanded=False)
+    render_page_header("Portfolio overview")
     render_test_user_banner()
 
     if not portfolio_data_ready() or not rows:
+        render_portfolio_section_nav(include_home=False)
         if not is_demo_session():
             render_onboarding_checklist(expanded=True)
             render_next_best_action_card(key_prefix="nba_home")
@@ -317,9 +311,6 @@ def render_portfolio_home_header(
         return False
 
     render_compact_summary(rows)
-    with st.expander("Workspace tools and research", expanded=False):
-        render_portfolio_section_nav()
-        render_sp500_research_picker(key_prefix="main_home")
     with st.expander(
         "Getting started and examples",
         expanded=bool(st.session_state.get("portfolio_onboarding_force_expand")),
@@ -329,6 +320,7 @@ def render_portfolio_home_header(
             render_next_best_action_card(key_prefix="nba_home")
             render_onboarding_checklist(expanded=False)
         render_try_it_examples(expanded=False)
+    render_app_about(expanded=False)
     return True
 
 

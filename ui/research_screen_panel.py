@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pandas as pd
 import streamlit as st
 
 from db.connection import use_cloud_sql
 from db.postgres_market_history_store import PostgresMarketHistoryStore
+from services.background_jobs import BackgroundJob, list_jobs
 from services.research_screen import GrowthScreenSnapshotStore, resolve_llm_target, screen_prompt
-from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY, SP500_HISTORY_JOB_KEY
 
 
 def render_research_screen() -> None:
@@ -52,59 +55,62 @@ def render_research_screen() -> None:
     target = resolve_llm_target()
     if target is None:
         st.info(
-            "No language model is configured. Set DIVIDENDSCOPE_LOCAL_LLM_URL for a local "
-            "OpenAI-compatible server, or DIVIDENDSCOPE_LLM_API_URL plus "
-            "DIVIDENDSCOPE_LLM_API_KEY. A Hugging Face token also works."
+            "No language model is configured. You can still run the library pre-screen. Set "
+            "DIVIDENDSCOPE_LOCAL_LLM_URL for a local server, or set DIVIDENDSCOPE_LLM_API_URL and "
+            "its matching DIVIDENDSCOPE_LLM_API_KEY. For Hugging Face, set HF_TOKEN "
+            "and leave the cloud URL unset."
         )
-        return
-
-    st.caption(f"Model: {target.kind} · {target.model or 'default'}.")
-    with st.expander("Research prompt"):
-        st.code(screen_prompt(), language="text")
-    review_limit = int(
-        st.number_input(
-            "Maximum model reviews",
-            min_value=1,
-            max_value=600,
-            value=600,
-            step=1,
-            key="research_screen_limit",
-            help="One request per eligible stock. Lower the limit to reduce time and provider usage.",
+        review_limit, shortlist_size = 0, 10
+    else:
+        st.caption(f"Model: {target.kind} · {target.model or 'default'}.")
+        with st.expander("Research prompt"):
+            st.code(screen_prompt(), language="text")
+        review_limit = int(
+            st.number_input(
+                "Maximum model reviews",
+                min_value=1,
+                max_value=600,
+                value=600,
+                step=1,
+                key="research_screen_limit",
+                help="One request per eligible stock. Lower the limit to reduce time and provider usage.",
+            )
         )
-    )
-    shortlist_size = int(
-        st.number_input(
-            "Maximum stocks in the shortlist",
-            min_value=1,
-            max_value=600,
-            value=10,
-            step=1,
-            key="research_screen_shortlist_size",
-            help="Keep up to this many highest-scoring completed reviews in the shortlist.",
+        shortlist_size = int(
+            st.number_input(
+                "Maximum stocks in the shortlist",
+                min_value=1,
+                max_value=600,
+                value=10,
+                step=1,
+                key="research_screen_shortlist_size",
+                help="Keep up to this many highest-scoring completed reviews in the shortlist.",
+            )
         )
-    )
     st.caption(
         "Eligible stocks require a recent library snapshot, a positive dividend, a price "
         "above zero and a market cap above $2B. Missing and excluded names are "
-        "reported. One model request is made per eligible stock, up to your limit."
+        "reported."
     )
     st.caption(
         "The pre-screen uses dividend growth, payout coverage, recent business growth, "
         "financial strength and total return where available; missing factors add no points. "
         "Pre-screen points are not a valuation or recommendation."
     )
-    st.info(
-        "The library does not supply a verified fair-value range, comparable history or "
-        "forward catalysts. Valuation, forward growth and near-term upside remain unscored; "
-        "results are a watchlist for further research. The model score is capped at 45/100 "
-        "while those categories and portfolio diversification are unscored. Snapshot dates "
-        "are not verified quote dates. Dividend growth estimates may include special "
-        "payments or split effects."
-    )
+    if target is not None:
+        st.info(
+            "The library does not supply a verified fair-value range, comparable history or "
+            "forward catalysts. Valuation, forward growth and near-term upside remain unscored; "
+            "results are a watchlist for further research. The model score is capped at 45/100 "
+            "while those categories and portfolio diversification are unscored. Snapshot dates "
+            "are not verified quote dates. Dividend growth estimates may include special "
+            "payments or split effects."
+        )
     busy = _job_running(JOB_RESEARCH_SCREEN)
     if busy:
-        st.info("Screening in the background. See Background tasks for ticker-by-ticker progress.")
-    if st.button("Run screen", type="primary", key="research_screen_run", disabled=busy):
+        st.info("Screening in the background. See Background tasks for progress.")
+    label = "Run screen" if target is not None else "Run pre-screen"
+    if st.button(label, type="primary", key="research_screen_run", disabled=busy):
         if schedule_research_screen(
             target=target, review_limit=review_limit, shortlist_size=shortlist_size
         ):
@@ -182,31 +188,32 @@ def render_research_screen() -> None:
             st.dataframe(
                 pd.DataFrame(report["prescreen"]), use_container_width=True, hide_index=True
             )
-        st.caption(
-            f"Selected {report['selected_count']} of {report['eligible_count']} eligible stocks; "
-            f"attempted {report['attempted_count']}; "
-            f"completed {report['successful_count']} model reviews."
-        )
-        if report["selected_count"] < report["eligible_count"]:
-            st.warning(
-                "Only the highest-ranked pre-screen candidates were selected for model review."
+        if report.get("model_review_enabled", True):
+            st.caption(
+                f"Selected {report['selected_count']} of {report['eligible_count']} eligible stocks; "
+                f"attempted {report['attempted_count']}; "
+                f"completed {report['successful_count']} model reviews."
             )
-        failures = report.get("failures") or {}
-        if failures:
-            with st.expander("Failed or not reviewed"):
-                for symbol, reason in failures.items():
-                    st.write(f"{symbol}: {reason}")
-            st.warning(
-                "The model review is incomplete; the shortlist covers only successful reviews."
-            )
+            if report["selected_count"] < report["eligible_count"]:
+                st.warning(
+                    "Only the highest-ranked pre-screen candidates were selected for model review."
+                )
+            failures = report.get("failures") or {}
+            if failures:
+                with st.expander("Failed or not reviewed"):
+                    for symbol, reason in failures.items():
+                        st.write(f"{symbol}: {reason}")
+                st.warning(
+                    "The model review is incomplete; the shortlist covers only successful reviews."
+                )
+            if report["eligible_count"] and not report["successful_count"]:
+                st.error("No reviews completed. Any previous result is retained.")
+            elif report["successful_count"] and not report.get("rows"):
+                st.info(
+                    "No reviews met the model's evidence requirements. No recommendation was forced."
+                )
         if not report["eligible_count"]:
             st.warning("No index constituents met the data and dividend eligibility checks.")
-        elif not report["successful_count"]:
-            st.error("No reviews completed. Any previous result is retained.")
-        elif not report.get("rows"):
-            st.info(
-                "No reviews met the model's evidence requirements. No recommendation was forced."
-            )
 
     rows = st.session_state.get(RESEARCH_SCREEN_RESULT_KEY)
     result_report = st.session_state.get("research_screen_result_report")
@@ -425,7 +432,7 @@ def _render_sp500_constituent_history() -> None:
         )
 
     st.markdown("### S&P 500 membership snapshots")
-    selected = st.selectbox(
+    selected_id = st.selectbox(
         "Snapshot history",
         [row["snapshot_id"] for row in snapshots],
         format_func=lambda snapshot_id: label(
@@ -433,37 +440,23 @@ def _render_sp500_constituent_history() -> None:
         ),
         key="research_screen_sp500_snapshot_pick",
     )
-    selected = next(row for row in snapshots if row["snapshot_id"] == selected)
+    selected = next(row for row in snapshots if row["snapshot_id"] == selected_id)
     symbols = list(selected.get("symbols") or [])
-    source_updated = selected.get("source_updated_at")
-    summary = selected.get("history_summary") or {}
-    job_id = st.session_state.get("_research_screen_sp500_history_job_id")
-    current_snapshot = st.session_state.get("_research_screen_sp500_snapshot") or {}
+    job = None
+    membership_hash, job_id = st.session_state.get(SP500_HISTORY_JOB_KEY, (None, None))
     if (
-        selected.get("snapshot_id") == current_snapshot.get("snapshot_id")
-        and selected.get("history_status") in {"pending", "queued"}
-        and job_id
+        job_id
+        and membership_hash == selected.get("membership_hash")
+        and selected.get("history_status", "pending") in {"pending", "queued", "running"}
     ):
-        from services.background_jobs import get_job
+        from services.deferred_startup import SP500_HISTORY_SCOPE
 
-        job = get_job(job_id, scope="shared-market-library")
-        if job:
-            selected["history_status"] = job.status
-            if job.status == "running":
-                st.progress(job.progress, text=job.message or "Checking S&P 500 history")
-            if job.status == "done" and isinstance(job.result, dict):
-                summary = job.result
-                selected["history_status"] = (
-                    "complete" if not job.result.get("uncovered") else "partial"
-                )
-            elif job.status == "error":
-                selected["history_status"] = "failed"
-    st.caption(
-        f"Status: {selected.get('history_status', 'pending')} · "
-        f"Source: {selected.get('source', 'unknown')} · source date: {source_updated} · "
-        f"price/history-ready: {summary.get('price_history_ready', 'pending')} / "
-        f"{summary.get('requested', len(symbols))}"
-    )
+        job = next((job for job in list_jobs(scope=SP500_HISTORY_SCOPE) if job.id == job_id), None)
+    if job and job.status in ("queued", "running"):
+        _poll_sp500_history_status(selected, job)
+    else:
+        _render_sp500_history_status(selected, job)
+
     csv = pd.DataFrame({"ticker": symbols}).to_csv(index=False)
     captured = selected.get("captured_at")
     date_part = captured.strftime("%Y%m%d") if hasattr(captured, "strftime") else "snapshot"
@@ -476,3 +469,32 @@ def _render_sp500_constituent_history() -> None:
     )
     with st.expander(f"View all {len(symbols)} constituents", expanded=False):
         st.dataframe(pd.DataFrame({"ticker": symbols}), use_container_width=True, hide_index=True)
+
+
+@st.fragment(run_every=timedelta(seconds=2))
+def _poll_sp500_history_status(snapshot: dict, job: BackgroundJob) -> None:
+    if job.status in ("queued", "running"):
+        _render_sp500_history_status(snapshot, job)
+    else:
+        st.rerun()
+
+
+def _render_sp500_history_status(snapshot: dict, job: BackgroundJob | None) -> None:
+    status = snapshot.get("history_status", "pending")
+    summary = snapshot.get("history_summary") or {}
+    if job:
+        job_status = job.status
+        if job_status in ("queued", "running"):
+            status = job_status
+            st.progress(job.progress, text=job.message or "Checking S&P 500 history")
+        elif job_status == "done" and isinstance(job.result, dict):
+            summary = job.result
+            status = "partial" if summary.get("uncovered") else "complete"
+        elif job_status == "error":
+            status = "failed"
+    st.caption(
+        f"Status: {status} · Source: {snapshot.get('source', 'unknown')} · "
+        f"source date: {snapshot.get('source_updated_at')} · "
+        f"price/history-ready: {summary.get('price_history_ready', 'pending')} / "
+        f"{summary.get('requested', len(snapshot.get('symbols') or []))}"
+    )

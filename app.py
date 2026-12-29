@@ -88,7 +88,6 @@ from ui.portfolio_details_view import PortfolioDetailsView
 from ui.portfolio_sidebar import render_portfolio_sidebar
 from ui.sidebar_progress_panel import render_sidebar_progress
 from ui.theme import NAV_PORTFOLIO, inject_app_theme, main_content_start
-from ui.views import get_service_status
 
 
 @st.cache_resource(show_spinner=False)
@@ -176,8 +175,9 @@ def _render_data_badge() -> None:
 
             status = shared_market_db_status()
             st.session_state["market_db_status"] = status
-        except Exception:
-            status = get_service_status()
+        except Exception as exc:
+            logger.debug("Shared market library status unavailable: %s", exc)
+            status = {}
 
     doc_count = int(status.get("document_count") or 0)
     if doc_count > 0:

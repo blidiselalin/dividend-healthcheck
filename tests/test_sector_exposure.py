@@ -12,7 +12,14 @@ from streamlit.testing.v1 import AppTest
 
 from auth.user_store import UserStore
 from data_ingestion.sp500_universe import normalize_sector
-from services.sector_exposure import build_sector_exposure, validate_sector_targets
+from services.portfolio_allocation_service import PortfolioAllocationService
+from services.portfolio_position_table import build_home_positions_dataframe
+from services.sector_exposure import (
+    FUND_ALLOCATION_LABEL,
+    build_sector_exposure,
+    holding_dividend_note,
+    validate_sector_targets,
+)
 from tests.test_portfolio_services_layer import _detail_row
 
 
@@ -22,6 +29,15 @@ def _row(ticker="AAA", value=100, sector="Technology", **kwargs):
 
 def _sector(response, name):
     return next(item for item in response["sectors"] if item["sector"] == name)
+
+
+def _portfolio_with_fund():
+    no_payout = {"dividend_yield_pct": 0.0, "dividend_per_share": None, "annual_income": None}
+    return [
+        _row("VWRA", 600, "Unknown", company="Vanguard FTSE All-World UCITS ETF", **no_payout),
+        _row("GROWTH", 300, "Technology", **no_payout),
+        _row("PAYER", 100, "Healthcare"),
+    ]
 
 
 def _candidate(ticker="NEW", sector="Healthcare", **overrides):
@@ -67,6 +83,60 @@ def test_unknown_sector_is_not_discarded_or_misclassified():
     assert _sector(result, "Unknown")["current_pct"] == 50
     assert result["allocation_total_pct"] == pytest.approx(100)
     assert any(item["code"] == "unknown_sector" for item in result["warnings"])
+
+
+def test_fund_weight_is_separate_and_non_paying_stock_still_covers_its_sector():
+    rows = _portfolio_with_fund()
+    result = build_sector_exposure(rows, target_weights={"Technology": 75, "Healthcare": 25})
+    positions = {item["ticker"]: item for item in result["positions"]}
+    fund = _sector(result, FUND_ALLOCATION_LABEL)
+    technology = _sector(result, "Information Technology")
+
+    assert result["allocation_total_pct"] == pytest.approx(100)
+    assert result["sectors_covered"] == 2
+    assert result["largest_sector"]["sector"] == "Information Technology"
+    assert fund["current_pct"] == pytest.approx(60)
+    assert fund["target_pct"] is None
+    assert technology["current_pct"] == pytest.approx(30)
+    assert technology["direct_stock_pct"] == pytest.approx(75)
+    assert technology["status"] == "Balanced"
+    assert result["opportunities"] == []
+    assert positions["VWRA.L"]["dividend_note"] == "Accumulating"
+    assert positions["GROWTH"]["dividend_note"] == "No dividends recorded"
+    assert positions["PAYER"]["dividend_note"] is None
+    assert not any(item["code"] == "unknown_sector" for item in result["warnings"])
+    assert not any(
+        item["code"] == "sector_concentration" and FUND_ALLOCATION_LABEL in item["message"]
+        for item in result["warnings"]
+    )
+    sector_table = PortfolioAllocationService().sector_allocation(rows)
+    assert sector_table.iloc[0]["Sector"] == FUND_ALLOCATION_LABEL
+    assert build_home_positions_dataframe(rows).iloc[0]["Sector"] == FUND_ALLOCATION_LABEL
+
+
+def test_fund_only_portfolio_has_no_direct_stock_target_gaps():
+    result = build_sector_exposure(
+        [_row("FUND", company="Global Equity UCITS ETF (Acc)")],
+        target_weights={"Technology": 100},
+        screener_rows=[_candidate(sector="Technology")],
+    )
+    assert result["sectors_covered"] == 0
+    assert result["largest_sector"] == {}
+    assert _sector(result, FUND_ALLOCATION_LABEL)["current_pct"] == 100
+    assert _sector(result, "Information Technology")["gap_pp"] is None
+    assert result["opportunities"] == []
+    assert result["positions"][0]["dividend_note"] == "Accumulating"
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [{"dividend_yield_pct": 0.2}, {"dividends_paid": 0.5}, {"dividend_sources": "market library"}],
+)
+def test_dividend_evidence_prevents_a_no_dividends_label(evidence):
+    row = _row(
+        dividend_per_share=None, annual_income=None, **{"dividend_yield_pct": None, **evidence}
+    )
+    assert holding_dividend_note(row) is None
 
 
 def test_duplicate_snapshot_counted_once_and_conflicts_withhold_percentages():
@@ -267,15 +337,30 @@ def test_postgres_targets_update_existing_user_settings(monkeypatch, tmp_path):
     assert json.loads(calls[0][1][0])["Healthcare"] == 100
 
 
-def _panel_app():
+def _panel_app(with_funds=False):
     import streamlit as st
 
-    from tests.test_sector_exposure import _candidate, _row
+    from tests.test_sector_exposure import _candidate, _portfolio_with_fund, _row
     from ui.sector_exposure_panel import render_sector_exposure
     from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
 
     st.session_state[RESEARCH_SCREEN_RESULT_KEY] = [_candidate()]
-    render_sector_exposure([_row()])
+    render_sector_exposure(_portfolio_with_fund() if with_funds else [_row()])
+
+
+def test_panel_presents_funds_and_non_paying_stocks_separately(monkeypatch):
+    monkeypatch.setattr(
+        "ui.sector_exposure_panel._target_settings",
+        lambda: {"Information Technology": 75, "Healthcare": 25},
+    )
+    app = AppTest.from_function(_panel_app, args=(True,)).run()
+    assert not app.exception
+    table = app.dataframe[0].value.set_index("Sector")
+    assert table.loc[FUND_ALLOCATION_LABEL, "Current"] == pytest.approx(60)
+    assert table.loc["Information Technology", "Direct stock weight"] == pytest.approx(75)
+    assert any("VWRA.L** · Accumulating" in item.value for item in app.markdown)
+    assert any("Stocks with no dividends recorded" in item.value for item in app.markdown)
+    assert not any("sector is unclassified" in item.value for item in app.warning)
 
 
 def test_panel_shows_compact_candidates_and_hides_targets_when_unset(monkeypatch):

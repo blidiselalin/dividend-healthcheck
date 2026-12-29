@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
+from services.sector_exposure import holding_allocation_label
 from utils.chart_theme import PALETTE, outside_bar_text, style_figure
 
 if TYPE_CHECKING:
@@ -66,7 +67,7 @@ class PortfolioAllocationService:
             value = _position_value(row)
             if value is None or value <= 0:
                 continue
-            sector = (row.sector or "Unknown").strip() or "Unknown"
+            sector = holding_allocation_label(row)
             bucket = groups.setdefault(
                 sector,
                 {"sector": sector, "value_usd": 0.0, "positions": 0},
@@ -141,7 +142,7 @@ class PortfolioAllocationService:
                 {
                     "Ticker": row.ticker,
                     "Company": row.company,
-                    "Sector": row.sector,
+                    "Sector": holding_allocation_label(row),
                     "Market cap (B)": round(cap_b, 2) if cap_b is not None else None,
                     "Bucket": BUCKET_LABELS.get(bucket, bucket),
                     "Value USD": round(value, 2) if value is not None else None,
@@ -154,11 +155,8 @@ class PortfolioAllocationService:
             na_position="last",
         )
 
-    def create_sector_pie(self, rows: list[PortfolioDetailRow]) -> Any:
-        if not PLOTLY_AVAILABLE:
-            return None
-        df = self.sector_allocation(rows)
-        if df.empty:
+    def create_sector_pie(self, df: pd.DataFrame) -> Any:
+        if not PLOTLY_AVAILABLE or df.empty:
             return None
         fig = go.Figure(
             go.Pie(
@@ -180,11 +178,8 @@ class PortfolioAllocationService:
         )
         return style_figure(fig)
 
-    def create_market_cap_pie(self, rows: list[PortfolioDetailRow]) -> Any:
-        if not PLOTLY_AVAILABLE:
-            return None
-        df = self.market_cap_allocation(rows)
-        if df.empty:
+    def create_market_cap_pie(self, df: pd.DataFrame) -> Any:
+        if not PLOTLY_AVAILABLE or df.empty:
             return None
         colors = {
             "1–10B": "#42a5f5",
@@ -215,11 +210,8 @@ class PortfolioAllocationService:
         )
         return style_figure(fig)
 
-    def create_sector_bar(self, rows: list[PortfolioDetailRow]) -> Any:
-        if not PLOTLY_AVAILABLE:
-            return None
-        df = self.sector_allocation(rows)
-        if df.empty:
+    def create_sector_bar(self, df: pd.DataFrame) -> Any:
+        if not PLOTLY_AVAILABLE or df.empty:
             return None
         ordered = df.sort_values("Weight %", ascending=True)
         fig = go.Figure(

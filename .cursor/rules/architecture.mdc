@@ -7,10 +7,12 @@ alwaysApply: true
 
 Production uses **PostgreSQL** when `DATABASE_URL` is set (Docker Compose default).
 
-- **Deployment** — one `dividendscope` app service on host loopback port 8501 and one `postgres` service. Local sign-in bypass uses the same stack. Hosted traffic enters through Caddy over HTTPS.
-- **Portfolio ownership** — holdings, journal, deposits, dividends, and settings are scoped by `user_id`. Keep posted cash in `dividend_receipts` and broker schedules in `ibkr_dividend_accruals`. Use `create_portfolio_context()` when a flow spans stores.
-- **Shared market data** — read documents via `services.shared_market_db`. The library also has normalized history, benchmark prices, and dated S&P 500 membership.
-- **Refresh flow** — render saved data while background workers fetch and persist missing history. Fingerprint changes drive portfolio session refreshes.
+- **Deployment** — Compose runs the Streamlit app and PostgreSQL 16. The entrypoint applies schema migrations before Streamlit starts. Compose exposes the app on host loopback port 8501, and Caddy terminates hosted HTTPS. Google sign-in gates hosted portfolio access. Local sign-in bypass uses the same stack.
+- **Portfolio ownership** — holdings, trades, deposits, dividend records, sector targets in `users.settings`, and saved Growth lists are scoped by user. Use `create_portfolio_context()` when a flow spans portfolio stores. Keep posted cash in `dividend_receipts` and broker schedules in `ibkr_dividend_accruals`.
+- **IBKR and income** — `portfolio_broker_import_service` validates and applies statements in a portfolio transaction. The completion handler queues a library-only reload. Preserve journal and receipts when closing a broker holding with `drop_holding()`. `portfolio_dividend_cash` reconciles completed months using posted receipts, unmatched accruals, then estimates for uncovered periods.
+- **Shared market data** — read documents via `services.shared_market_db`. PostgreSQL stores the shared JSONB documents, normalized price and dividend history, benchmark prices, and dated S&P 500 membership. Use the existing ingestion and backfill services to populate them.
+- **Refresh flow** — render saved data while workers run. `portfolio_session` checks fingerprints, and `deferred_startup` applies completed jobs on the Streamlit thread. Session enrichment is opt-in. The process-level price and thin-history scheduler defaults to on with PostgreSQL. Loaded portfolio views pick up scheduled quotes from the shared library.
+- **Growth screen** — `research_screen` pre-screens S&P 500 membership using the shared library. Optional server-side reviews use public company data. Complete live or recent cached membership captures go to the shared snapshot store. Named model-reviewed lists are saved by the user. An administrator with automatic tasks enabled can trigger snapshot history backfill. `sector_exposure` uses existing review results for allocation cards.
 - **Legacy migration** — `scripts/migrate_to_cloud_sql.py` can read archived SQLite and Chroma data under `/data`.
 
 ## Forbidden without explicit user request
@@ -26,6 +28,7 @@ Production uses **PostgreSQL** when `DATABASE_URL` is set (Docker Compose defaul
 
 ## Read first
 
+- [Architecture overview](../../README.md#architecture) and [service map](../../README.md#project-structure)
 - `AGENTS.md` — agent index, obsolete patterns, canonical modules
 - `.cursor/docs/agents/storage.md` — storage ownership and migration conventions
 - `.cursor/docs/agents/portfolio-ui.md` — broker import, cash reconciliation, and background jobs

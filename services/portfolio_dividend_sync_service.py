@@ -111,17 +111,10 @@ def sync_received_dividends(
     documents = _load_documents([holding.symbol for holding in holdings], fetch_remote=fetch_remote)
     today = date.today()
 
-    for holding in holdings:
-        symbol = holding.symbol.strip().upper()
-        document = documents.get(symbol) or documents.get(holding.symbol)
-        if document is not None:
-            documents[symbol] = document
-
     reconcile_stats = reconcile_receipt_dates(
         ctx,
         holdings,
         documents,
-        fetch_nasdaq=fetch_remote,
         reference_date=today,
     )
 

@@ -26,6 +26,7 @@ from typing import Any, ClassVar, cast
 import requests
 import yfinance as yf
 
+from services.shared_market_db import get_shared_vector_store
 from utils.yfinance_compat import YFinanceError
 
 logger = logging.getLogger(__name__)
@@ -51,13 +52,6 @@ try:
     from psycopg import Error as PostgresError
 except ImportError:
     PostgresError = type("PostgresError", (Exception,), {})
-
-try:
-    from data_ingestion.vector_store import VectorStore
-
-    VECTOR_DB_AVAILABLE = True
-except ImportError:
-    VECTOR_DB_AVAILABLE = False
 
 
 # For backward compatibility with tests
@@ -156,11 +150,11 @@ class YieldChannelService:
         self._vector_store = vector_store
 
         # Try to connect to vector store if not provided
-        if self._vector_store is None and VECTOR_DB_AVAILABLE:
+        if self._vector_store is None:
             try:
-                self._vector_store = VectorStore()
+                self._vector_store = get_shared_vector_store()
             except Exception as e:
-                logger.debug(f"Could not initialize VectorStore: {e}")
+                logger.debug(f"Could not open shared market library: {e}")
 
     def fetch_yield_channel_data(  # noqa: C901
         self,

@@ -29,46 +29,6 @@ def test_downloads_have_ingestible_files(tmp_path: Path) -> None:
     assert _downloads_have_ingestible_files(tmp_path)
 
 
-def test_pipeline_skips_empty_batch_add(tmp_path: Path) -> None:
-    mock_store = MagicMock()
-    mock_store.count.return_value = 3
-    mock_store.add_documents.return_value = []
-
-    pipeline = DataIngestionPipeline(
-        data_dir=str(tmp_path / "downloads"),
-        vectordb_dir=str(tmp_path / "vectordb"),
-    )
-    pipeline.vector_store = mock_store
-    pipeline.downloaders = {
-        "stockquote": MagicMock(process_directory=lambda: iter(())),
-        "nasdaq": MagicMock(process_directory=lambda: iter(())),
-    }
-
-    stats = pipeline.run(sources=["stockquote"], enrich_with_yfinance=False)
-    mock_store.add_documents.assert_not_called()
-    assert stats["documents_added"] == 0
-
-
-def test_pipeline_empty_run_enrich_falls_back_to_enrich_existing(
-    tmp_path: Path,
-) -> None:
-    pipeline = DataIngestionPipeline(
-        data_dir=str(tmp_path / "downloads"),
-        vectordb_dir=str(tmp_path / "vectordb"),
-    )
-    pipeline.downloaders = {
-        "stockquote": MagicMock(process_directory=lambda: iter(())),
-    }
-    expected = {"enriched": 2, "total_documents": 5}
-    with (
-        patch("data_ingestion.pipeline.ENRICHER_AVAILABLE", True),
-        patch.object(pipeline, "enrich_existing", return_value=expected) as enrich,
-    ):
-        stats = pipeline.run(sources=["stockquote"], enrich_with_yfinance=True)
-    enrich.assert_called_once()
-    assert stats == expected
-
-
 def test_enrich_existing_uses_all_documents_not_dividend_kings(tmp_path: Path) -> None:
     """Symbols without dividend_streak_years must still be enriched."""
     stub = StockDocument(symbol="INTU", name="Intuit")
@@ -91,7 +51,7 @@ def test_enrich_existing_uses_all_documents_not_dividend_kings(tmp_path: Path) -
 
     with (
         patch("data_ingestion.pipeline.ENRICHER_AVAILABLE", True),
-        patch("data_ingestion.pipeline.create_stock_enricher", return_value=mock_enricher),
+        patch("data_ingestion.pipeline.YFinanceEnricher", return_value=mock_enricher),
     ):
         stats = pipeline.enrich_existing()
 

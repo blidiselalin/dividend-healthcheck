@@ -24,8 +24,10 @@ from config import (
     YIELD_OPTIMAL_MAX,
     YIELD_OPTIMAL_MIN,
 )
+from data_ingestion.models import StockDocument
 from models.stock import StockData
 from services.scoring import Recommendation, ScoringService
+from services.shared_market_db import get_document
 from services.yield_channel_chart import YieldChannelData
 from services.yield_channel_chart import is_available as yield_chart_available
 from utils.formatting import (
@@ -53,14 +55,6 @@ try:
     NEWS_AVAILABLE = news_available()
 except ImportError:
     NEWS_AVAILABLE = False
-
-try:
-    from data_ingestion.models import StockDocument
-    from data_ingestion.vector_store import VectorStore
-
-    VECTOR_DB_AVAILABLE = True
-except ImportError:
-    VECTOR_DB_AVAILABLE = False
 
 # Standard column configuration for comparison tables
 COMPARISON_TABLE_CONFIG: dict[str, Any] = {
@@ -1487,22 +1481,8 @@ class UIComponents:
         Returns:
             True if data was displayed, False if no data found
         """
-        if not VECTOR_DB_AVAILABLE:
-            st.warning("📦 Vector database not available. Install with: `pip install chromadb`")
-            return False
-
         try:
-            doc = document
-            if doc is None:
-                try:
-                    from services.shared_market_db import get_document
-
-                    doc = get_document(symbol.upper())
-                except Exception:
-                    doc = None
-            if doc is None:
-                store = VectorStore()
-                doc = store.get_by_symbol(symbol.upper())
+            doc = document if document is not None else get_document(symbol)
 
             if doc is None:
                 st.info(
@@ -1524,7 +1504,7 @@ class UIComponents:
                 )
 
             # Header
-            st.markdown(f"### 📦 Vector Database: {doc.symbol}")
+            st.markdown(f"### Shared market library · {doc.symbol}")
             st.caption(
                 f"Source: {doc.source.value} • "
                 f"Last Updated: {doc.last_updated.strftime('%Y-%m-%d %H:%M') if doc.last_updated else 'N/A'} • "
@@ -1792,45 +1772,4 @@ class UIComponents:
 
         except Exception as e:
             st.error(f"Error loading vector database data: {e}")
-            return False
-
-    @staticmethod
-    def display_vector_db_stats() -> bool:
-        """Display overall vector database statistics."""
-        if not VECTOR_DB_AVAILABLE:
-            st.warning("Vector database not available.")
-            return False
-
-        try:
-            store = VectorStore()
-            stats = store.get_stats()
-
-            st.markdown("### 📊 Vector Database Statistics")
-
-            col1, col2, col3, col4 = st.columns(4)
-
-            with col1:
-                st.metric("Total Documents", stats.get("total_documents", 0))
-
-            with col2:
-                st.metric("Dividend Kings", stats.get("dividend_kings", 0))
-
-            with col3:
-                st.metric("Aristocrats", stats.get("dividend_aristocrats", 0))
-
-            with col4:
-                st.metric("Unique Symbols", stats.get("unique_symbols", 0))
-
-            # Sectors breakdown
-            if stats.get("sectors"):
-                st.markdown("#### Sectors")
-                sector_df = pd.DataFrame(
-                    [{"Sector": k, "Count": v} for k, v in stats["sectors"].items()]
-                )
-                st.dataframe(sector_df, hide_index=True, width="stretch")
-
-            return True
-
-        except Exception as e:
-            st.error(f"Error loading database stats: {e}")
             return False

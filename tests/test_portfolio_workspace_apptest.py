@@ -21,6 +21,7 @@ from services.deferred_startup import JOB_BENCHMARK_PRICES, JOB_DEPOSIT_VALUATIO
 from services.portfolio_context import PortfolioContext, create_portfolio_context
 from services.portfolio_monthly_valuation import MonthPortfolioValuation
 from services.portfolio_ui_cache import compute_fast_portfolio_payload
+from ui.theme import PORTFOLIO_NAV
 from utils.portfolio_db import compute_portfolio_db_fingerprint
 from utils.yfinance_compat import YFinanceError
 
@@ -146,6 +147,35 @@ def _open_section(at: AppTest, key: str) -> None:
 
 def _metric_values(at: AppTest, label: str) -> list[str]:
     return [metric.value for metric in at.metric if metric.label == label]
+
+
+def test_home_section_buttons_open_every_workspace_destination(
+    funded_workspace: AppTest, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import streamlit as st
+
+    from ui import sidebar_progress_panel
+
+    render_sidebar_progress = sidebar_progress_panel.render_sidebar_progress
+
+    def rerun_before_nav_once() -> None:
+        monkeypatch.setattr(
+            sidebar_progress_panel, "render_sidebar_progress", render_sidebar_progress
+        )
+        st.rerun()
+
+    at = funded_workspace.run()
+    assert not at.exception, at.exception
+    for label, key, _ in PORTFOLIO_NAV[1:]:
+        _open_section(at, f"portfolio_nav_{key}")
+        assert at.session_state["portfolio_section_label"] == label
+        if key == "deposits":
+            # A completed background job can request a rerun before the nav renders.
+            monkeypatch.setattr(
+                sidebar_progress_panel, "render_sidebar_progress", rerun_before_nav_once
+            )
+        _open_section(at, "portfolio_nav_dashboard")
+        assert at.session_state["portfolio_section_label"] == "Home"
 
 
 def test_holdings_filter_and_return_home(funded_workspace: AppTest) -> None:

@@ -21,7 +21,7 @@ from services.yield_channel_chart import YieldChannelData
 from utils.converters import document_to_stock_data
 from utils.logging_config import get_logger
 from utils.stock_history_enrichment import enrich_stock_data_from_history
-from utils.yfinance_compat import YFinanceError, yahoo_network_errors
+from utils.yfinance_compat import YFinanceError
 
 logger = get_logger("dividendscope.stock_analysis")
 
@@ -62,7 +62,6 @@ def load_stock_data(
     *,
     include_yield_channel: bool = True,
     apply_live_price: bool = True,
-    fetch_realtime_prices: bool = False,
 ) -> StockData | None:
     """Return stock data for one ticker (library-first, optional API fallback)."""
     try:
@@ -70,7 +69,6 @@ def load_stock_data(
             symbol,
             include_yield_channel=include_yield_channel,
             apply_live_price=apply_live_price,
-            fetch_realtime_prices=fetch_realtime_prices,
         )
         return analysis.stock_data if analysis else None
     except (requests.exceptions.RequestException, YFinanceError) as exc:
@@ -86,19 +84,9 @@ def load_portfolio_statistics_stock(
     if document is not None:
         return stock_data_from_document(document, apply_live_price=False)
 
-    try:
-        from services.enhanced_stock_service import EnhancedStockService
+    from services.enhanced_stock_service import EnhancedStockService
 
-        return EnhancedStockService(fetch_realtime_prices=False).fetch(symbol)
-    except yahoo_network_errors():  # noqa: S110
-        pass
-
-    try:
-        from services.stock_service import StockService
-
-        return StockService.fetch(symbol)
-    except yahoo_network_errors():
-        return None
+    return EnhancedStockService().fetch(symbol)
 
 
 def stock_data_from_document(
@@ -221,7 +209,6 @@ def load_independent_stock_analysis(
     years: int = 10,
     apply_live_price: bool = True,
     include_yield_channel: bool = True,
-    fetch_realtime_prices: bool = False,
     document: StockDocument | None = None,
     library_only: bool = False,
 ) -> IndependentStockAnalysis | None:
@@ -247,7 +234,6 @@ def load_independent_stock_analysis(
         fallback_stock = _fallback_stock_data(
             sym,
             apply_live_price=apply_live_price,
-            fetch_realtime_prices=fetch_realtime_prices,
         )
         if fallback_stock is None:
             return None
@@ -288,7 +274,6 @@ def _fallback_stock_data(
     symbol: str,
     *,
     apply_live_price: bool,
-    fetch_realtime_prices: bool = False,  # noqa: ARG001
 ) -> StockData | None:
     """API fallback when the symbol is not in stock_documents."""
     stock = None

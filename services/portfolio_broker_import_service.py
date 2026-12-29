@@ -26,10 +26,7 @@ from services.ibkr_activity_parser import (
     statement_deposit_period,
     statement_symbol_scope,
 )
-from services.portfolio_clear_service import (
-    clear_user_portfolio,
-    restoring_portfolio_on_failure,
-)
+from services.portfolio_clear_service import clear_user_portfolio
 from services.portfolio_context import PortfolioContext, create_portfolio_context
 from services.portfolio_import_pipeline import (
     prepare_statement,
@@ -180,17 +177,10 @@ def apply_import(
             issues=issues,
         )
 
-    from contextlib import nullcontext
-
     from db.connection import portfolio_transaction
 
     ctx = create_portfolio_context(db_path=db_path)
-    recovery = (
-        restoring_portfolio_on_failure(db_path=ctx.db_path)
-        if mode == ImportMode.REPLACE
-        else nullcontext()
-    )
-    with recovery, portfolio_transaction(ctx.db_path):
+    with portfolio_transaction(ctx.db_path):
         result = _apply_import_body(
             content,
             statement=statement,
@@ -219,7 +209,7 @@ def _apply_import_body(  # noqa: C901
     cleared: int | None = None
     if mode == ImportMode.REPLACE:
         _report(progress, "Clearing existing portfolio data…", 0.15)
-        clear_result = clear_user_portfolio(db_path=ctx.db_path, reset_session=False)
+        clear_result = clear_user_portfolio(context=ctx, reset_session=False)
         cleared = clear_result.total_rows
 
     _report(progress, "Opening portfolio stores…", 0.18)

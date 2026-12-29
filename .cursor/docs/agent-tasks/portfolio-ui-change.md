@@ -11,12 +11,8 @@
    from services.portfolio_refresh import schedule_portfolio_reload
    schedule_portfolio_reload(live_prices=True)
    ```
-5. After **IBKR / broker import** only:
-   ```python
-   from services.portfolio_refresh import reload_portfolio_after_data_import
-   reload_portfolio_after_data_import(section_label="Home")
-   ```
-6. For tests that need immediate session state, use `reload_portfolio_session()` — not in production UI.
+5. For a completed **IBKR import**, use the existing `apply_ibkr_import_result()` handler. It records reconciliation feedback and queues `schedule_portfolio_reload(live_prices=False)`.
+6. For tests that need updated session state, apply the completed background result.
 7. If you replace UI behavior, remove dead code or unused session keys in the same change.
 8. Verify:
    ```bash

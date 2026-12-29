@@ -51,15 +51,14 @@ def test_enrich_document_applies_local_csv_payment_dates(tmp_path: Path) -> None
 
     with patch("config.DOWNLOADS_DIR", tmp_path):
         clear_payment_date_cache()
-        enriched = enrich_document_payment_dates(
+        enrich_document_payment_dates(
             "KO",
             doc,
-            fetch_nasdaq=False,
+            fetch_remote=False,
             reference_date=date(2026, 6, 19),
         )
 
-    assert enriched is not None
-    assert enriched.dividend_history[0].payment_date == date(2026, 6, 27)
+    assert doc.dividend_history[0].payment_date == date(2026, 6, 27)
 
 
 @pytest.mark.parametrize(
@@ -91,16 +90,15 @@ def test_enrich_document_uses_median_lag_for_past_cash_dates(
 
     with patch("config.DOWNLOADS_DIR", tmp_path):
         clear_payment_date_cache()
-        enriched = enrich_document_payment_dates(
+        enrich_document_payment_dates(
             "KO",
             doc,
-            fetch_nasdaq=False,
+            fetch_remote=False,
             reference_date=reference,
         )
 
-    assert enriched is not None
     # Median lag from CSV samples is 17 days (28-10, 27-10, 26-10 → 17).
-    assert enriched.dividend_history[0].payment_date == expected_pay
+    assert doc.dividend_history[0].payment_date == expected_pay
 
 
 def test_enrich_document_applies_nasdaq_payment_dates() -> None:
@@ -126,15 +124,14 @@ def test_enrich_document_applies_nasdaq_payment_dates() -> None:
         return_value=lookup,
     ):
         clear_payment_date_cache()
-        enriched = enrich_document_payment_dates(
+        enrich_document_payment_dates(
             "KO",
             doc,
-            fetch_nasdaq=True,
+            fetch_remote=True,
             reference_date=date(2026, 6, 19),
         )
 
-    assert enriched is not None
-    assert enriched.dividend_history[0].payment_date == date(2026, 6, 27)
+    assert doc.dividend_history[0].payment_date == date(2026, 6, 27)
 
 
 def test_sync_receipt_updates_pay_date(tmp_path: Path) -> None:
@@ -203,7 +200,6 @@ def test_reconcile_fixes_stale_pay_dates(tmp_path: Path) -> None:
         ctx,
         portfolio.list_holdings(),
         documents,
-        fetch_nasdaq=False,
         reference_date=date(2026, 6, 30),
     )
 
@@ -248,7 +244,6 @@ def test_reconcile_skips_ibkr_receipts(tmp_path: Path) -> None:
         ctx,
         portfolio.list_holdings(),
         {"KO": doc},
-        fetch_nasdaq=False,
         reference_date=date(2026, 6, 30),
     )
 

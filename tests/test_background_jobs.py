@@ -49,18 +49,33 @@ def test_start_job_runs_worker_and_applies_result() -> None:
     assert jobs[0].applied is True
 
 
-def test_start_job_dedupes_same_kind() -> None:
+def test_start_job_dedupes_same_kind_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Event
+
     scope = "dedupe-scope"
+    submissions_ready, finish = Barrier(2), Event()
+
+    def capture_user() -> str:
+        submissions_ready.wait(timeout=5)
+        return scope
 
     def worker(progress: Any) -> bool:
-        time.sleep(0.2)
-        return True
+        return finish.wait(5)
 
-    first = start_job("dup_kind", "First", worker, scope=scope)
-    second = start_job("dup_kind", "Second", worker, scope=scope)
-    assert first is not None
-    assert second is None
-    assert has_active_jobs(scope=scope) is True
+    def submit() -> str | None:
+        return start_job("dup_kind", "Concurrent job", worker, scope=scope)
+
+    monkeypatch.setattr("auth.user_context.current_user_id", capture_user)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as threads:
+            first = threads.submit(submit)
+            second = threads.submit(submit)
+            job_ids = [first.result(timeout=5), second.result(timeout=5)]
+        assert sum(job_id is not None for job_id in job_ids) == 1
+        assert has_active_jobs(scope=scope) is True
+    finally:
+        finish.set()
 
 
 def test_schedule_yield_preload_skips_when_ready(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -79,18 +94,40 @@ def test_schedule_yield_preload_skips_when_ready(monkeypatch: pytest.MonkeyPatch
         start.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("admin", "auto_tasks", "history_status", "active"),
+    [
+        (True, True, "pending", False),
+        (False, True, "pending", False),
+        (True, False, "pending", False),
+        (True, True, "pending", True),
+        (True, True, "queued", False),
+        (True, True, "running", False),
+    ],
+)
 def test_schedule_sp500_history_coverage_uses_one_shared_job(
     monkeypatch: pytest.MonkeyPatch,
+    admin: bool,
+    auto_tasks: bool,
+    history_status: str,
+    active: bool,
 ) -> None:
     from services import deferred_startup
 
+    monkeypatch.setattr("auth.user_context.is_app_admin", lambda: admin)
+    monkeypatch.setattr(
+        "services.background_task_prefs.auto_background_tasks_enabled", lambda: auto_tasks
+    )
     history_store = MagicMock()
     monkeypatch.setattr(
         "db.postgres_market_history_store.PostgresMarketHistoryStore",
         lambda: history_store,
     )
     monkeypatch.setattr(deferred_startup, "acknowledge_jobs", lambda **kwargs: None)
-    monkeypatch.setattr(deferred_startup, "list_jobs", lambda **kwargs: [])
+    active_job = MagicMock(kind=deferred_startup.JOB_SP500_HISTORY_COVERAGE, status="running")
+    monkeypatch.setattr(
+        deferred_startup, "list_jobs", lambda **kwargs: [active_job] if active else []
+    )
     scheduled: dict[str, Any] = {}
 
     def capture(*args, **kwargs):
@@ -103,11 +140,17 @@ def test_schedule_sp500_history_coverage_uses_one_shared_job(
         "snapshot_id": "run-1",
         "persisted": True,
         "membership_hash": "hash-1",
-        "history_status": "pending",
+        "history_status": history_status,
         "symbols": [f"T{i:03}" for i in range(500)],
     }
 
-    assert deferred_startup.schedule_sp500_history_coverage(snapshot) == "coverage-job"
+    job = deferred_startup.schedule_sp500_history_coverage(snapshot)
+    if not (admin and auto_tasks) or active:
+        assert job is None
+        assert not scheduled
+        history_store.update_sp500_history_status.assert_not_called()
+        return
+    assert job == "coverage-job"
     history_store.update_sp500_history_status.assert_called_once_with("hash-1", status="queued")
     assert scheduled["args"][0] == deferred_startup.JOB_SP500_HISTORY_COVERAGE
     assert scheduled["kwargs"]["scope"] == "shared-market-library"
@@ -136,6 +179,10 @@ def test_completed_sp500_history_coverage_is_not_scheduled(
 ) -> None:
     from services.deferred_startup import schedule_sp500_history_coverage
 
+    monkeypatch.setattr("auth.user_context.is_app_admin", lambda: True)
+    monkeypatch.setattr(
+        "services.background_task_prefs.auto_background_tasks_enabled", lambda: True
+    )
     snapshot = {
         "history_status": "complete",
         "symbols": [f"T{i:03}" for i in range(500)],

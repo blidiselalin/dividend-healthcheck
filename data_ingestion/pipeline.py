@@ -204,7 +204,7 @@ class DataIngestionPipeline:
         else:
             # Get all documents from vector store
             all_docs: list[StockDocument] = []
-            for doc in self.vector_store.get_dividend_kings(min_streak=0):
+            for doc in self.vector_store.get_all_documents():
                 if doc.data_quality < min_quality or min_quality == 0:
                     all_docs.append(doc)
             documents = all_docs

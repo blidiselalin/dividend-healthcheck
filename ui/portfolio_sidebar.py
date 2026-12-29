@@ -21,47 +21,36 @@ from ui.portfolio_risk_panel import _rebuild_attention_from_session
 from ui.theme import portfolio_data_ready, sidebar_heading
 
 
-def _go_portfolio_section(section_label: str) -> None:
-    from ui.theme import PORTFOLIO_SECTION_BY_LABEL, resolve_portfolio_section_label
-
-    section_key = PORTFOLIO_SECTION_BY_LABEL[resolve_portfolio_section_label(section_label)]
-    from ui.portfolio_home import navigate_to_portfolio_section
-
-    navigate_to_portfolio_section(section_key)
-
-
 def _render_sidebar_explore_nav() -> None:
     """Section nav in Getting started order: review holdings → dividends → rest."""
+    from ui.portfolio_home import set_portfolio_section
+
     st.sidebar.caption("Open a workspace section")
-    row1 = st.sidebar.columns(2)
-    with row1[0]:
-        if st.button("Home", key="sidebar_nav_home", use_container_width=True):
-            from ui.portfolio_home import navigate_to_portfolio_home
-
-            navigate_to_portfolio_home()
-    with row1[1]:
-        if st.button("Holdings", key="sidebar_nav_holdings", use_container_width=True):
-            from ui.portfolio_home import navigate_to_portfolio_section
-
-            navigate_to_portfolio_section("holdings")
-    row2 = st.sidebar.columns(2)
-    with row2[0]:
-        if st.button("Dividends", key="sidebar_nav_dividends", use_container_width=True):
-            _go_portfolio_section("Dividend income")
-    with row2[1]:
-        if st.button("Upcoming / growth", key="sidebar_nav_growth", use_container_width=True):
-            _go_portfolio_section("Dividend growth")
-    row3 = st.sidebar.columns(2)
-    with row3[0]:
-        if st.button("Journal", key="sidebar_nav_journal", use_container_width=True):
-            _go_portfolio_section("Purchase journal")
-    with row3[1]:
-        if st.button("Deposits", key="sidebar_nav_deposits", use_container_width=True):
-            _go_portfolio_section("Deposits & benchmarks")
-    if st.sidebar.button(
-        "Growth screen", key="sidebar_nav_research_screen", use_container_width=True
-    ):
-        _go_portfolio_section("Growth screen")
+    rows = (
+        (("Home", "home", "dashboard"), ("Holdings", "holdings", "holdings")),
+        (
+            ("Dividends", "dividends", "dividends"),
+            ("Upcoming / growth", "growth", "dividend_growth"),
+        ),
+        (("Journal", "journal", "journal"), ("Deposits", "deposits", "deposits")),
+    )
+    for row in rows:
+        columns = st.sidebar.columns(len(row))
+        for column, (label, widget_key, section_key) in zip(columns, row, strict=True):
+            column.button(
+                label,
+                key=f"sidebar_nav_{widget_key}",
+                width="stretch",
+                on_click=set_portfolio_section,
+                args=(section_key,),
+            )
+    st.sidebar.button(
+        "Growth screen",
+        key="sidebar_nav_research_screen",
+        width="stretch",
+        on_click=set_portfolio_section,
+        args=("research_screen",),
+    )
 
 
 def _reload_live_data() -> None:

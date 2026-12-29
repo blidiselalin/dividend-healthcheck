@@ -1,153 +1,45 @@
 """
-Enhanced stock service with vector database as primary source.
-
-This service prioritizes data from the local vector database and only
-falls back to public API sources when necessary (missing data, stale data).
+Stock statistics with shared-library evidence and an API fallback.
 """
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timedelta
-from sqlite3 import Error as SQLiteError
-from typing import Any
 
-import requests
-
-from data_ingestion.vector_store import VectorStore
 from models.stock import DividendHistory, StockData
+from services.shared_market_db import get_document
 from services.stock_service import StockService
 from utils.converters import document_to_stock_data
-from utils.yfinance_compat import YFinanceError
-
-try:
-    from psycopg import Error as PostgresError
-except ImportError:
-    PostgresError = type("PostgresError", (Exception,), {})
-
-# Import config for default paths
-try:
-    from config import VECTORDB_DIR
-
-    DEFAULT_VECTORDB_DIR = str(VECTORDB_DIR)
-except ImportError:
-    DEFAULT_VECTORDB_DIR = "data/vectordb"
-
-logger = logging.getLogger(__name__)
+from utils.yfinance_compat import yahoo_network_errors
 
 
 class EnhancedStockService:
-    """
-    Stock service that prioritizes vector database over API calls.
+    """Load complete portfolio statistics from the market library or the API."""
 
-    Data Source Priority:
-    1. Vector database (local, fast, no rate limits)
-    2. Public API (yfinance) - only for:
-       - Stocks not in vector DB
-       - Real-time price updates (if requested)
-       - Data older than staleness threshold
-
-    This approach:
-    - Reduces API calls and rate limiting issues
-    - Provides faster response times
-    - Works offline with cached data
-    - Only hits public sources when necessary
-    """
-
-    # How old data can be before fetching from API (in days)
-    STALENESS_THRESHOLD_DAYS = 7
-
-    # Whether to update prices from API (set False for pure DB mode)
-    FETCH_REALTIME_PRICES = True
-
-    def __init__(
-        self,
-        vectordb_dir: str | None = None,
-        staleness_days: int = 7,
-        fetch_realtime_prices: bool = True,
-    ) -> None:
-        """
-        Initialize enhanced service.
-
-        Args:
-            vectordb_dir: Path to vector database. Defaults to ~/.dividendscope/data/vectordb.
-            staleness_days: Days before data is considered stale.
-            fetch_realtime_prices: Whether to fetch real-time prices from API.
-        """
-        self._vector_store: VectorStore | None = None
-        self._vectordb_dir = vectordb_dir or DEFAULT_VECTORDB_DIR
-        self._vector_db_available = False
+    def __init__(self, staleness_days: int = 7) -> None:
         self._staleness_threshold = timedelta(days=staleness_days)
-        self._fetch_realtime = fetch_realtime_prices
-
-        self._init_vector_store()
-
-    def _init_vector_store(self) -> None:
-        """Initialize vector store if available."""
-        try:
-            self._vector_store = VectorStore(persist_directory=self._vectordb_dir)
-            count = self._vector_store.count()
-            if count > 0:
-                self._vector_db_available = True
-                logger.info(f"Vector DB initialized: {count} documents (primary source)")
-            else:
-                logger.warning("Vector DB empty - will use API as primary source")
-        except (ImportError, OSError, SQLiteError) as e:
-            logger.warning(f"Vector store not available: {e}")
-            self._vector_db_available = False
 
     def fetch(self, symbol: str) -> StockData | None:
-        """
-        Fetch stock data, prioritizing complete vector database data.
-
-        Strategy:
-        1. Try to get from vector DB first
-        2. If found, fresh, AND complete - use it (optionally update price)
-        3. If incomplete/stale/missing - fetch from API and enhance with DB data
-
-        Args:
-            symbol: Stock ticker symbol.
-
-        Returns:
-            StockData or None.
-        """
+        """Use a fresh library record or merge available history into the API result."""
         symbol = symbol.upper().strip()
 
-        db_data = None
+        document = get_document(symbol)
+        db_data = document_to_stock_data(document) if document is not None else None
+        if db_data and self._is_data_complete(db_data) and self._is_data_fresh(db_data):
+            return db_data
 
-        # === Check Vector Database ===
-        if self._vector_db_available:
-            db_data = self._fetch_from_vector_db(symbol)
-
-            if db_data and self._is_data_complete(db_data) and self._is_data_fresh(db_data):
-                logger.debug(f"{symbol}: Using complete vector DB data")
-
-                # Optionally update real-time price only
-                if self._fetch_realtime:
-                    db_data = self._update_realtime_price(db_data)
-
-                return db_data
-
-        # === Fetch from API (primary source when DB data incomplete) ===
-        logger.info(f"{symbol}: Fetching from API (DB data missing or incomplete)")
-        api_data = StockService.fetch(symbol)
+        try:
+            api_data = StockService.fetch(symbol)
+        except yahoo_network_errors():
+            api_data = None
 
         if api_data:
             api_data.data_sources = ["Public API"]
+            return self._enhance_with_db_data(api_data, db_data) if db_data else api_data
 
-            # Enhance API data with any useful DB data
-            if db_data:
-                api_data = self._enhance_with_db_data(api_data, db_data)
-
-            return api_data
-
-        # === FALLBACK: Return incomplete DB data if API fails ===
         if db_data:
-            logger.warning(f"{symbol}: API failed, using incomplete DB data")
             db_data.data_sources = ["Vector DB (incomplete)"]
-            return db_data
-
-        return None
+        return db_data
 
     def _is_data_complete(self, data: StockData) -> bool:
         """
@@ -176,16 +68,7 @@ class EnhancedStockService:
         # Data quality check (if score exists and is high enough)
         quality_ok = data.data_quality_score is None or data.data_quality_score >= 50
 
-        is_complete = has_price and has_dividend and (has_valuation or quality_ok)
-
-        if not is_complete:
-            logger.debug(
-                f"{data.symbol}: Incomplete - price={has_price}, "
-                f"dividend={has_dividend}, valuation={has_valuation}, "
-                f"quality={data.data_quality_score}"
-            )
-
-        return is_complete
+        return has_price and has_dividend and (has_valuation or quality_ok)
 
     def _enhance_with_db_data(self, api_data: StockData, db_data: StockData) -> StockData:
         """Enhance API data with useful fields from DB data."""
@@ -212,32 +95,6 @@ class EnhancedStockService:
 
         return api_data
 
-    def fetch_from_db_only(self, symbol: str) -> StockData | None:
-        """
-        Fetch stock data from vector DB only (no API calls).
-
-        Args:
-            symbol: Stock ticker symbol.
-
-        Returns:
-            StockData or None.
-        """
-        if not self._vector_db_available:
-            return None
-
-        return self._fetch_from_vector_db(symbol)
-
-    def _fetch_from_vector_db(self, symbol: str) -> StockData | None:
-        """Get stock data from vector database."""
-        if not self._vector_store:
-            return None
-
-        doc = self._vector_store.get_by_symbol(symbol)
-        if not doc:
-            return None
-
-        return document_to_stock_data(doc)
-
     def _is_data_fresh(self, data: StockData) -> bool:
         """Check if stock data is fresh enough."""
         # If no timestamp info, assume it's fresh
@@ -246,186 +103,3 @@ class EnhancedStockService:
 
         age = datetime.now() - data._last_updated
         return age < self._staleness_threshold
-
-    def _update_realtime_price(self, data: StockData) -> StockData:
-        """Update only the real-time price from API (minimal API call)."""
-        try:
-            import yfinance as yf
-
-            ticker = yf.Ticker(data.symbol)
-            info = ticker.fast_info
-
-            if hasattr(info, "last_price") and info.last_price:
-                data.price = info.last_price
-
-                if "Vector DB" in str(data.data_sources):
-                    data.data_sources.append("Price: Live")
-                else:
-                    data.data_sources = ["Vector DB", "Price: Live"]
-
-        except (YFinanceError, requests.exceptions.RequestException) as e:
-            logger.debug(f"Could not update real-time price for {data.symbol}: {e}")
-
-        return data
-
-    # === Batch Operations (DB-first) ===
-
-    def fetch_multiple(self, symbols: list[str]) -> dict[str, StockData | None]:
-        """
-        Fetch multiple stocks, using DB for complete data only.
-
-        Args:
-            symbols: List of stock symbols.
-
-        Returns:
-            Dict mapping symbol to StockData.
-        """
-        import time
-
-        results: dict[str, StockData | None] = {}
-        api_needed = []
-        db_cache = {}  # Cache DB data for enhancement
-
-        # First pass: check DB for complete data
-        for symbol in symbols:
-            symbol = symbol.upper().strip()
-
-            if self._vector_db_available:
-                db_data = self._fetch_from_vector_db(symbol)
-                if db_data:
-                    db_cache[symbol] = db_data  # Cache for potential enhancement
-
-                    if self._is_data_complete(db_data) and self._is_data_fresh(db_data):
-                        if self._fetch_realtime:
-                            db_data = self._update_realtime_price(db_data)
-                        results[symbol] = db_data
-                        continue
-
-            api_needed.append(symbol)
-
-        logger.info(f"Complete DB hits: {len(results)}, API needed: {len(api_needed)}")
-
-        # Second pass: fetch from API for incomplete/missing data
-        for symbol in api_needed:
-            api_data = StockService.fetch(symbol)
-            if api_data:
-                api_data.data_sources = ["Public API"]
-
-                # Enhance with DB data if available
-                if symbol in db_cache:
-                    api_data = self._enhance_with_db_data(api_data, db_cache[symbol])
-
-                results[symbol] = api_data
-            else:
-                # Fallback to incomplete DB data
-                if symbol in db_cache:
-                    db_data = db_cache[symbol]
-                    db_data.data_sources = ["Vector DB (incomplete)"]
-                    results[symbol] = db_data
-                else:
-                    results[symbol] = None
-
-            # Small delay to avoid rate limiting
-            time.sleep(0.1)
-
-        return results
-
-    def get_all_from_db(self) -> list[StockData]:
-        """Get all stocks from vector DB (no API calls)."""
-        if not self._vector_db_available or not self._vector_store:
-            return []
-
-        try:
-            # Get all documents
-            results = self._vector_store.search("dividend stock", n_results=1000)
-            return [document_to_stock_data(r.document) for r in results]
-        except (SQLiteError, PostgresError, OSError, AttributeError) as e:
-            logger.error(f"Error getting all from DB: {e}", exc_info=True)
-            return []
-
-    def get_dividend_kings_from_db(self) -> list[StockData]:
-        """Get all Dividend Kings from vector DB (no API calls)."""
-        if not self._vector_db_available or not self._vector_store:
-            return []
-
-        docs = self._vector_store.get_dividend_kings(min_streak=50)
-        return [document_to_stock_data(doc) for doc in docs]
-
-    def get_sector_from_db(self, sector: str) -> list[StockData]:
-        """Get all stocks in a sector from vector DB (no API calls)."""
-        if not self._vector_db_available or not self._vector_store:
-            return []
-
-        docs = self._vector_store.get_by_sector(sector)
-        return [document_to_stock_data(doc) for doc in docs]
-
-    def search(
-        self,
-        query: str,
-        n_results: int = 10,
-        min_streak: int | None = None,
-        sector: str | None = None,
-    ) -> list[StockData]:
-        """
-        Semantic search in vector DB (no API calls).
-
-        Args:
-            query: Natural language query.
-            n_results: Maximum results.
-            min_streak: Minimum dividend streak filter.
-            sector: Filter by sector.
-
-        Returns:
-            List of matching StockData.
-        """
-        if not self._vector_db_available or not self._vector_store:
-            logger.warning("Vector DB not available for search")
-            return []
-
-        where: dict[str, Any] = {}
-        if min_streak:
-            where["dividend_streak_years"] = {"$gte": min_streak}
-        if sector:
-            where["sector"] = sector
-
-        results = self._vector_store.search(
-            query,
-            n_results=n_results,
-            where=where if where else None,
-        )
-
-        return [document_to_stock_data(r.document) for r in results]
-
-    # === Status & Info ===
-
-    @property
-    def has_vector_data(self) -> bool:
-        """Check if vector database has data."""
-        return (
-            self._vector_db_available
-            and self._vector_store is not None
-            and self._vector_store.count() > 0
-        )
-
-    @property
-    def document_count(self) -> int:
-        """Get number of documents in vector DB."""
-        if self._vector_store is None:
-            return 0
-        return self._vector_store.count()
-
-    @property
-    def is_db_primary(self) -> bool:
-        """Check if DB is being used as primary source."""
-        return self._vector_db_available and self.document_count > 0
-
-    def get_status(self) -> dict[str, Any]:
-        """Get service status information."""
-        return {
-            "vector_db_available": self._vector_db_available,
-            "document_count": self.document_count,
-            "is_db_primary": self.is_db_primary,
-            "staleness_threshold_days": self._staleness_threshold.days,
-            "fetch_realtime_prices": self._fetch_realtime,
-            "mode": "DB-first" if self.is_db_primary else "API-only",
-        }

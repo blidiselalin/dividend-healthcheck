@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from sqlite3 import Error as SQLiteError
+from threading import Lock
 from typing import Any
 
 try:
@@ -44,6 +45,8 @@ JOB_PORTFOLIO_DB_REFRESH = "portfolio_db_refresh"
 JOB_FX_HISTORY = "fx_history"
 JOB_DEPOSIT_VALUATIONS = "deposit_valuations"
 JOB_BENCHMARK_PRICES = "benchmark_prices"
+SP500_HISTORY_SCOPE = "shared-market-library"
+_SP500_HISTORY_SCHEDULING_LOCK = Lock()
 
 # Session markers: sync portfolio UI after the backend price-refresh schedule.
 _UI_APPLIED_LIBRARY_PRICE_REFRESH_AT = "_ui_applied_library_price_refresh_at"
@@ -512,7 +515,7 @@ def schedule_portfolio_warm_if_needed() -> None:
 def schedule_research_screen(
     *, target: Any, review_limit: int, shortlist_size: int = 10
 ) -> str | None:
-    """Refresh the S&P snapshot and review its eligible stocks without blocking the UI."""
+    """Refresh the S&P snapshot and optionally review eligible stocks in the background."""
     import uuid
 
     run_id = uuid.uuid4().hex
@@ -522,8 +525,13 @@ def schedule_research_screen(
 
         from services.research_screen import prepare_sp500_screen, run_screen, screen_prompt
 
-        prompt_fingerprint = hashlib.sha256(screen_prompt().encode("utf-8")).hexdigest()[:16]
         candidates, report = prepare_sp500_screen(on_progress=progress)
+        if target is None:
+            report["model_review_enabled"] = False
+            progress(1.0, f"Pre-screened {len(candidates)} eligible S&P stocks")
+            return report
+
+        prompt_fingerprint = hashlib.sha256(screen_prompt().encode("utf-8")).hexdigest()[:16]
         selected = candidates[: max(0, review_limit)]
         progress(
             0.1, f"Pre-screened {len(candidates)} eligible S&P stocks; reviewing {len(selected)}…"
@@ -564,7 +572,7 @@ def schedule_research_screen(
 def _apply_research_screen(result: dict[str, Any]) -> None:
     import streamlit as st
 
-    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY, SP500_HISTORY_JOB_KEY
 
     st.session_state["research_screen_report"] = result
     symbols = result.get("symbols") or []
@@ -586,7 +594,8 @@ def _apply_research_screen(result: dict[str, Any]) -> None:
                 )
                 st.session_state["_research_screen_sp500_snapshot"] = snapshot
                 job_id = schedule_sp500_history_coverage(snapshot)
-                st.session_state["_research_screen_sp500_history_job_id"] = job_id
+                if job_id:
+                    st.session_state[SP500_HISTORY_JOB_KEY] = (snapshot["membership_hash"], job_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not save S&P 500 membership: %s", type(exc).__name__)
     if result.get("successful_count", 0) > 0:
@@ -849,61 +858,66 @@ def schedule_ensure_sp500(
 
 
 def schedule_sp500_history_coverage(snapshot: dict[str, Any]) -> str | None:
-    """Ensure the immutable S&P snapshot has shared price/dividend history."""
+    """Backfill the S&P snapshot's shared history after an administrator opts in."""
+    from auth.user_context import is_app_admin
+    from services.background_task_prefs import auto_background_tasks_enabled
+
+    if not auto_background_tasks_enabled() or not is_app_admin():
+        return None
+
     symbols = list(snapshot.get("symbols") or [])
     membership_hash = str(snapshot.get("membership_hash") or "")
     if len(symbols) < 500:
         return None
-    if snapshot.get("history_status") in {"complete", "partial", "queued", "running"}:
+    if snapshot.get("history_status") in {"complete", "partial"}:
         return None
 
-    scope = "shared-market-library"
-    acknowledge_jobs(statuses=("done", "error"), scope=scope)
-    if any(
-        job.kind == JOB_SP500_HISTORY_COVERAGE and job.status in ("queued", "running")
-        for job in list_jobs(scope=scope, include_finished=False)
-    ):
-        return None
     if snapshot.get("persisted"):
         from db.postgres_market_history_store import PostgresMarketHistoryStore
 
         history_store = PostgresMarketHistoryStore()
     else:
         history_store = None
-    if history_store and membership_hash:
-        history_store.update_sp500_history_status(membership_hash, status="queued")
 
     def _worker(progress: ProgressCallback) -> dict[str, Any]:
-        from db.postgres_market_history_store import PostgresMarketHistoryStore
         from services.sp500_peers_service import ensure_sp500_market_history
 
-        worker_history_store = PostgresMarketHistoryStore() if snapshot.get("persisted") else None
-        if worker_history_store and membership_hash:
-            worker_history_store.update_sp500_history_status(membership_hash, status="running")
         try:
+            if history_store and membership_hash:
+                history_store.update_sp500_history_status(membership_hash, status="running")
             result = ensure_sp500_market_history(symbols, progress_callback=progress)
             status = "complete" if not result["uncovered"] else "partial"
-            if worker_history_store and membership_hash:
-                worker_history_store.update_sp500_history_status(
+            if history_store and membership_hash:
+                history_store.update_sp500_history_status(
                     membership_hash, status=status, summary=result
                 )
             return result
         except Exception as exc:
-            if worker_history_store and membership_hash:
-                worker_history_store.update_sp500_history_status(
+            if history_store and membership_hash:
+                history_store.update_sp500_history_status(
                     membership_hash,
                     status="failed",
                     summary={"error": str(exc)},
                 )
             raise
 
-    return start_job(
-        JOB_SP500_HISTORY_COVERAGE,
-        "Ensuring S&P 500 price and dividend history",
-        _worker,
-        admin_only=False,
-        scope=scope,
-    )
+    # A saved queued or running status can outlive the in-process worker.
+    with _SP500_HISTORY_SCHEDULING_LOCK:
+        if any(
+            job.kind == JOB_SP500_HISTORY_COVERAGE
+            for job in list_jobs(scope=SP500_HISTORY_SCOPE, include_finished=False)
+        ):
+            return None
+        acknowledge_jobs(statuses=("done", "error"), scope=SP500_HISTORY_SCOPE)
+        if history_store and membership_hash:
+            history_store.update_sp500_history_status(membership_hash, status="queued")
+        return start_job(
+            JOB_SP500_HISTORY_COVERAGE,
+            "Ensuring S&P 500 price and dividend history",
+            _worker,
+            admin_only=False,
+            scope=SP500_HISTORY_SCOPE,
+        )
 
 
 def schedule_ensure_top_dividend(*, limit: int | None = None) -> str | None:

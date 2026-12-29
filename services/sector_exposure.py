@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 from data_ingestion.sp500_universe import SECTOR_TAXONOMY, normalize_sector, yahoo_ticker
+from services.clear_dividend_risk import SecurityType, infer_security_type
 
 if TYPE_CHECKING:
     from services.portfolio_details_service import PortfolioDetailRow
@@ -14,6 +16,10 @@ if TYPE_CHECKING:
 BALANCE_TOLERANCE_PP = 1.0
 SECTOR_CONCENTRATION_PCT = 30.0
 POSITION_CONCENTRATION_PCT = 20.0
+FUND_ALLOCATION_LABEL = "ETFs and funds"
+# Vanguard's USD London listing, including the portfolio alias normalized by yahoo_ticker.
+_KNOWN_ACCUMULATING_FUNDS = frozenset({"VWRA.L"})
+_ACCUMULATING_NAME = re.compile(r"\b(?:accumulating|accumulation)\b|\(acc\)|\bacc\.?$", re.I)
 
 
 def _number(value: Any) -> float | None:
@@ -40,6 +46,41 @@ def validate_sector_targets(weights: Mapping[str, Any] | None) -> dict[str, floa
     if not math.isclose(math.fsum(targets.values()), 100.0, abs_tol=0.01):
         raise ValueError("Sector targets must total 100%; omitted sectors have a 0% target.")
     return {sector: targets.get(sector, 0.0) for sector in SECTOR_TAXONOMY}
+
+
+def holding_allocation_label(row: PortfolioDetailRow, industry: str | None = None) -> str:
+    """Give funds their own allocation label even when the provider has no sector."""
+    if (
+        yahoo_ticker(row.ticker) in _KNOWN_ACCUMULATING_FUNDS
+        or infer_security_type(
+            symbol=row.ticker, sector=row.sector, industry=industry, name=row.company
+        )
+        is SecurityType.ETF_FUND
+    ):
+        return FUND_ALLOCATION_LABEL
+    return (row.sector or "").strip() or "Unknown"
+
+
+def holding_dividend_note(
+    row: PortfolioDetailRow, allocation_label: str | None = None
+) -> str | None:
+    """Explain an accumulating or no-payout row without assuming future payments."""
+    if (allocation_label or holding_allocation_label(row)) == FUND_ALLOCATION_LABEL and (
+        yahoo_ticker(row.ticker) in _KNOWN_ACCUMULATING_FUNDS
+        or _ACCUMULATING_NAME.search(row.company or "")
+    ):
+        return "Accumulating"
+    if (
+        row.has_dividend_income
+        or row.dividend_sources
+        or row.ex_dividend_date
+        or row.dividend_pay_date
+        or any(
+            (_number(value) or 0) > 0 for value in (row.dividend_per_share, row.dividend_yield_pct)
+        )
+    ):
+        return None
+    return "No dividends recorded"
 
 
 def _candidate(raw: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -161,10 +202,11 @@ def _portfolio_positions(
         if value is None and shares is not None and price is not None and price >= 0:
             value = shares * price
         industry = (industries or {}).get(row.ticker) or (industries or {}).get(ticker)
-        sector = normalize_sector(row.sector, industry)
+        label = holding_allocation_label(row, industry)
+        sector = label if label == FUND_ALLOCATION_LABEL else normalize_sector(label, industry)
         item = {"ticker": ticker, "shares": shares, "sector": sector, "market_value": value}
         if ticker in positions:
-            identical = item == positions[ticker]
+            identical = all(value == positions[ticker][key] for key, value in item.items())
             complete = complete and identical
             detail = "counted once" if identical else "has conflicting data; percentages withheld"
             warnings.append(
@@ -174,6 +216,7 @@ def _portfolio_positions(
                 }
             )
             continue
+        item["dividend_note"] = holding_dividend_note(row, label)
         positions[ticker] = item
         if (
             not ticker
@@ -213,8 +256,9 @@ def build_sector_exposure(
 ) -> dict[str, Any]:
     """JSON-safe response; missing valuations never use acquisition-cost estimates.
 
-    Duplicate snapshots are counted once. Conflicting duplicate positions and any
-    incomplete valuation withhold all percentages instead of changing the denominator.
+    Duplicate snapshots are counted once. Conflicts or incomplete valuations withhold
+    percentages. Sector targets apply to direct stock value. Allocation weights apply
+    to the whole portfolio, including funds.
     """
     warnings: list[dict[str, str]] = []
     targets = {}
@@ -224,6 +268,11 @@ def build_sector_exposure(
         warnings.append({"code": "invalid_targets", "message": str(exc)})
     ordered_positions, complete = _portfolio_positions(rows, industries, warnings)
     known_value = math.fsum(item["market_value"] or 0.0 for item in ordered_positions)
+    direct_stock_value = math.fsum(
+        item["market_value"] or 0.0
+        for item in ordered_positions
+        if item["sector"] != FUND_ALLOCATION_LABEL
+    )
     usable = complete and known_value > 0
     if complete and not usable:
         warnings.append(
@@ -250,10 +299,15 @@ def build_sector_exposure(
     sectors = []
     for sector, value in groups.items():
         current = value / known_value * 100 if usable else None
+        stock_weight = (
+            value / direct_stock_value * 100
+            if usable and direct_stock_value > 0 and sector in SECTOR_TAXONOMY
+            else None
+        )
         target = targets.get(sector) if targets else None
-        gap = current - target if current is not None and target is not None else None
+        gap = stock_weight - target if stock_weight is not None and target is not None else None
         status = None
-        if usable and sector != "Unknown":
+        if stock_weight is not None:
             if value == 0:
                 status = "Missing"
             elif gap is not None:
@@ -267,12 +321,17 @@ def build_sector_exposure(
                 "sector": sector,
                 "market_value": value if complete else None,
                 "current_pct": current,
+                "direct_stock_pct": stock_weight,
                 "target_pct": target,
                 "gap_pp": gap,
                 "status": status,
             }
         )
-        if current is not None and current >= SECTOR_CONCENTRATION_PCT:
+        if (
+            sector in SECTOR_TAXONOMY
+            and current is not None
+            and current >= SECTOR_CONCENTRATION_PCT
+        ):
             warnings.append(
                 {
                     "code": "sector_concentration",
@@ -286,14 +345,14 @@ def build_sector_exposure(
     if total_pct is not None and not math.isclose(total_pct, 100.0, abs_tol=0.01):
         raise ValueError("Sector exposures do not total 100%.")
     covered = [
-        item for item in sectors if item["sector"] != "Unknown" and groups[item["sector"]] > 0
+        item for item in sectors if item["sector"] in SECTOR_TAXONOMY and groups[item["sector"]] > 0
     ]
     held_sectors = (
         {sector for sector, value in groups.items() if value > 0}
         if complete
         else {item["sector"] for item in ordered_positions}
     )
-    largest = max(sectors, key=lambda item: item["market_value"] or 0) if usable else None
+    largest = max(covered, key=lambda item: item["market_value"], default=None) if usable else None
     return {
         "portfolio_value": known_value if complete else None,
         "known_market_value": known_value,

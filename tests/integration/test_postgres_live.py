@@ -19,6 +19,7 @@ def test_schema_and_market_document_roundtrip(pg_user_id: str) -> None:
     from data_ingestion.models import StockDocument
     from db.connection import ensure_schema, get_connection, use_cloud_sql
     from db.postgres_market_store import PostgresMarketStore
+    from services.stock_analysis_service import load_independent_stock_analysis
 
     assert use_cloud_sql()
     ensure_schema()
@@ -63,6 +64,13 @@ def test_schema_and_market_document_roundtrip(pg_user_id: str) -> None:
     assert loaded is not None
     assert loaded.name == "Intel Corp"
     assert store.count() >= 1
+
+    analysis = load_independent_stock_analysis(
+        "INTC", include_yield_channel=False, library_only=True
+    )
+    assert analysis is not None
+    assert analysis.stock_data.name == "Intel Corp"
+    assert analysis.history_summary["library_hit"] is True
 
     store.delete_symbols(["INTC"])
 
@@ -141,6 +149,78 @@ def test_user_store_upsert_and_admin_preserve(pg_user_id: str) -> None:
         is_admin=False,
     )
     assert again.is_admin is True
+
+
+def test_login_id_change_carries_owned_portfolio_and_research(pg_user_id: str) -> None:
+    from auth.user_context import bind_background_user_id
+    from auth.user_store import UserStore
+    from services.portfolio_context import create_portfolio_context
+    from services.research_screen import GrowthScreenSnapshotStore
+
+    users = UserStore()
+    email = f"{pg_user_id}@example.com"
+    users.upsert_from_login(user_id=pg_user_id, email=email, name="Local", picture_url=None)
+    users.set_sector_targets(pg_user_id, {"Consumer Staples": 100.0})
+    with bind_background_user_id(pg_user_id):
+        ctx = create_portfolio_context()
+        ctx.portfolio.upsert_holding("KO", shares=5, avg_cost_per_share=50.0)
+        ctx.journal.add_purchase("KO", date(2025, 1, 5), 50.0, shares=5)
+        ctx.deposits.upsert_deposit(
+            year=2025,
+            month=1,
+            label="Jan 2025",
+            deposit_eur=250.0,
+            deposit_usd=275.0,
+            portfolio_eur=250.0,
+        )
+        ctx.dividends.upsert_monthly_total(2025, 2, gross_usd=2.5, net_usd=2.25)
+        ctx.receipts.upsert_broker_receipt(
+            symbol="KO",
+            ex_date=date(2025, 2, 1),
+            pay_date=date(2025, 2, 15),
+            per_share_usd=0.5,
+            shares_held=5,
+            gross_usd=2.5,
+            withholding_usd=0.25,
+            net_usd=2.25,
+            dedup_key="ko-2025-02-15",
+        )
+        ctx.receipts.save_broker_dividend_schedule(
+            account="TEST-ACCOUNT",
+            period_start=date(2025, 2, 1),
+            period_end=date(2025, 2, 28),
+            payments=[],
+            updated_events=set(),
+        )
+        GrowthScreenSnapshotStore().save(
+            {
+                "run_id": "rekeyed-growth-list",
+                "run_at": datetime.now(timezone.utc).isoformat(),
+                "successful_count": 1,
+                "rows": [{"ticker": "KO"}],
+            },
+            name="Growth list",
+        )
+
+    canonical_id = f"{pg_user_id}-canonical"
+    user = users.upsert_from_login(
+        user_id=canonical_id, email=email, name="Signed in", picture_url=None
+    )
+    assert user.id == canonical_id
+    assert users.get_by_id(pg_user_id) is None
+    assert users.get_sector_targets(canonical_id)["Consumer Staples"] == 100.0
+    with bind_background_user_id(canonical_id):
+        ctx = create_portfolio_context()
+        assert ctx.portfolio.list_holdings()[0].symbol == "KO"
+        assert ctx.journal.list_purchases()[0].symbol == "KO"
+        assert ctx.deposits.list_deposits()[0].deposit_usd == 275.0
+        assert ctx.dividends.list_dividends()[0].net_usd == 2.25
+        assert ctx.receipts.list_for_symbol("KO")[0].net_usd == 2.25
+        schedule = ctx.receipts.list_broker_dividend_schedules()[0]
+        assert schedule.period_start == date(2025, 2, 1)
+        assert schedule.period_end == date(2025, 2, 28)
+        saved = GrowthScreenSnapshotStore().load("rekeyed-growth-list")
+        assert saved is not None and saved["rows"] == [{"ticker": "KO"}]
 
 
 def test_dividend_and_deposit_stores(pg_user_id: str, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -406,3 +486,64 @@ def test_broker_import_keeps_two_portfolios_isolated(
     assert row["document"]["symbol"] == "AAPL"
     assert all(not key.startswith("portfolio_") for key in row["document"])
     assert "in_portfolio" not in row["document"]
+
+
+def test_broker_replace_rolls_back_and_other_readers_see_committed_holdings(
+    pg_user_id: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    import pandas as pd
+
+    from auth.user_context import bind_background_user_id
+    from services.portfolio_broker_import_service import ImportMode, apply_import
+    from services.portfolio_context import create_portfolio_context
+
+    monkeypatch.setattr(
+        "utils.yfinance_history.fetch_price_history", lambda *args, **kwargs: pd.DataFrame()
+    )
+    monkeypatch.setattr("data_ingestion.providers.stooq.StooqProvider.fetch", lambda *_: None)
+    sample = (
+        Path(__file__).resolve().parents[1] / "fixtures" / "ibkr_activity_sample.csv"
+    ).read_text(encoding="utf-8")
+    db_path = tmp_path / "portfolio.db"
+    legacy_marker = db_path.with_name(f"portfolio.db.{pg_user_id}.replace-recovery.json")
+
+    def read_holdings() -> set[str]:
+        with bind_background_user_id(pg_user_id):
+            ctx = create_portfolio_context(db_path=db_path)
+            return {holding.symbol for holding in ctx.portfolio.list_holdings()}
+
+    def fail_after_clear(message: str, _fraction: float) -> None:
+        if message == "Opening portfolio stores…":
+            assert not legacy_marker.exists()
+            raise RuntimeError("injected failure after clear")
+
+    with bind_background_user_id(pg_user_id):
+        ctx = create_portfolio_context(db_path=db_path)
+        ctx.portfolio.upsert_holding("VZ", shares=2, avg_cost_per_share=40.0)
+        with pytest.raises(RuntimeError, match="injected failure after clear"):
+            apply_import(
+                sample, mode=ImportMode.REPLACE, db_path=db_path, progress=fail_after_clear
+            )
+        assert read_holdings() == {"VZ"}
+
+        archived_snapshot = json.dumps(
+            {"tables": [{"table": "holdings", "columns": [], "rows": []}]}
+        )
+        legacy_marker.write_text(archived_snapshot, encoding="utf-8")
+        observed = []
+        with ThreadPoolExecutor(max_workers=1) as reader:
+
+            def observe_after_clear(message: str, _fraction: float) -> None:
+                if message == "Opening portfolio stores…":
+                    observed.append(reader.submit(read_holdings).result(timeout=5))
+
+            result = apply_import(
+                sample, mode=ImportMode.REPLACE, db_path=db_path, progress=observe_after_clear
+            )
+
+        assert result.accepted
+        assert observed == [{"VZ"}]
+        assert read_holdings() == {"AAPL", "MSFT"}
+        assert legacy_marker.read_text(encoding="utf-8") == archived_snapshot

@@ -1,6 +1,6 @@
 # DividendScope v0.1.0-alpha.1 — scope and readiness
 
-**Status:** Draft alpha candidate; not tagged, published, or deployed. Local feature tests pass, but the hosted alpha is **not ready** until the release gates below are closed or explicitly accepted by the owner.
+**Status:** Scope for the current alpha checkout. The published `v0.1.0-alpha.1` tag is recorded in the [alpha release history](ALPHA_RELEASE_PLAN.md). Hosted release gates remain open.
 
 **Audience:** Public visitors may use the fictitious session-only demo. Saving real portfolios is invite-only and requires configured Google sign-in. This alpha is for controlled feedback, not unrestricted registration.
 
@@ -13,9 +13,9 @@
 | Manage portfolio | Manual holdings, purchase journal, deposits, background refresh, preview/apply for supported IBKR Activity Statement files | No live IBKR account connection, credential storage, orders, or rebalancing. Import recovery and rollback have local regression tests. |
 | Dividend income | Posted non-excluded broker receipts count as received cash. Market-history cash is estimated when posted receipts are absent; duplicate payment events are deduplicated. Legacy rows with unknown provenance remain identified separately. | Estimated net uses the displayed 10% withholding assumption, not a tax calculation. Completeness depends on imported receipts and available history. The personal month-by-month Yahoo/broker reconciliation has not been verified in this checkout. |
 | Calendar and growth | Payment calendar, projected/upcoming cash, dividend-growth and yield-history views | Forecasts are estimates and depend on source coverage; past market-history dates do not become confirmed receipts. |
-| Sector Exposure | Eleven-sector market-value allocation, user-specific optional targets, concentration notices, Missing/Underweight/Balanced distinctions, and Add / Review / Wait cards | Holdings and target weights stay local. Candidates come from validated Growth Screen results; there is no public REST API or automatic trade size. |
-| Growth Screen | New / Existing / Combined scope; one stock per model call; up to 40 reviews and top ten ranked results; structured reasons/risks; unchanged 55-column CSV; progress/errors | It scores a recent loaded-market-library shortlist, not all US stocks or all S&P 500 constituents. The prompt uses supplied evidence only; quote time, reporting periods, peer/fair-value evidence and live model judgment are not verified. Unsupported forward-upside and portfolio-diversification scores remain zero, so the current maximum score is 85. |
-| S&P 500 membership/history | Per-run full membership snapshot when a fresh source or complete cache is available; latest 20 PostgreSQL snapshots and full-list CSV; background checks for 252 distinct price dates and four dividend records for current payers | Membership capture is separate from model scoring. Without PostgreSQL, only the current session snapshot remains. No live 500-symbol provider backfill was exercised. |
+| Sector Exposure | Eleven equity sectors plus a fund allocation, optional direct-stock sector targets per user, concentration notices, and Add / Review / Wait cards | Holdings and target weights stay local. Candidates come from validated Growth Screen results; there is no public REST API or automatic trade size. |
+| Growth Screen | Shared-library pre-screen of current S&P 500 membership, optional model review of eligible stocks, configurable review and shortlist sizes, and named saved lists. The 55-column CSV includes model reasons and risks. | Reviews use one stock per provider call. The model score is capped at 45/100 because valuation, forward business growth, near-term upside, and portfolio diversification are unscored. |
+| S&P 500 membership/history | Complete live or recent cached membership lists are stored in PostgreSQL. The UI shows the latest 20 snapshots and allows CSV download. An administrator with automatic tasks enabled can queue shared price and dividend coverage checks. | Local runs can download the run’s ticker list. Persisted snapshot history requires PostgreSQL. The full provider backfill has yet to be verified. |
 | Reports and assistant | Existing research exports/PDF where evidence is available; local FAQ/session answers and optional server-side Hugging Face conversation | Optional provider/model availability and external processing are not guaranteed; do not enter private broker/account details in assistant messages. |
 
 ## Alpha boundary
@@ -24,7 +24,7 @@ DividendScope is educational monitoring and research. It does not trade, calcula
 
 Actual and estimated dividend cash are separate. Posted receipt rows are the received-cash evidence; library history is an estimate and may use shares on each ex-date. Historical totals whose source was not retained are labeled source-unknown. A displayed total can still be incomplete if statements or market history are missing.
 
-## Current verification evidence — 20 November 2026
+## Verification checkpoint — 20 November 2026
 
 | Check | Result |
 |---|---|
@@ -37,7 +37,7 @@ Actual and estimated dividend cash are separate. Posted receipt rows are the rec
 | Data/model/provider services | No live S&P fetch, 500-ticker history backfill, live model assessment, or market-data accuracy run was made |
 | Hosted release | OAuth/proxy/browser, backup/restore and deployed-provider behavior remain open |
 
-These results apply to the local worktree only. The source checkout is detached and dirty; the temporary validation image was removed, and no clean-commit release image or alpha tag exists yet.
+These results apply to the November 20 checkout and its temporary validation image.
 
 ## Release gates
 

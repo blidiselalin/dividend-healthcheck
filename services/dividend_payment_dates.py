@@ -14,7 +14,6 @@ import logging
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from sqlite3 import Error as SQLiteError
 from typing import TYPE_CHECKING, Any
 
 import requests
@@ -22,11 +21,6 @@ import requests
 from data_ingestion.models import DividendRecord, StockDocument
 from utils.dividend_amounts import normalize_payment_amount
 from utils.yfinance_compat import yahoo_network_errors
-
-try:
-    from psycopg import Error as PostgresError
-except ImportError:
-    PostgresError = type("PostgresError", (Exception,), {})
 
 if TYPE_CHECKING:
     from services.portfolio_holding_detail_service import HoldingDividendRow
@@ -51,7 +45,6 @@ class DividendDateReconcileStats:
     symbols_checked: int = 0
     receipts_updated: int = 0
     pay_dates_corrected: int = 0
-    nasdaq_lookups: int = 0
 
 
 @dataclass
@@ -360,39 +353,22 @@ def clear_payment_date_cache() -> None:
 
 def enrich_document_payment_dates(
     symbol: str,
-    document: StockDocument | None,
+    document: StockDocument,
     *,
-    fetch_nasdaq: bool = True,
+    fetch_remote: bool = True,
     reference_date: date | None = None,
-) -> StockDocument | None:
-    """
-    Fill missing payment dates on ``document.dividend_history``.
+) -> set[str]:
+    """Fill missing payment dates in place and return the sources for the lookup."""
+    if not document.dividend_history:
+        return set()
 
-    Priority: existing payment_date → Postgres history table → local CSV
-    downloads → Nasdaq API → Yahoo calendar → symbol median ex→pay lag.
-    """
-    if document is None or not document.dividend_history:
-        return document
-
-    symbol = symbol.strip().upper()
     today = reference_date or date.today()
     cutoff = date(today.year - 3, today.month, today.day)
-
-    try:
-        from db.connection import use_cloud_sql
-
-        if use_cloud_sql():
-            from db.postgres_market_history_store import PostgresMarketHistoryStore
-
-            document = PostgresMarketHistoryStore().attach_history_to_document(document)
-    except (ImportError, SQLiteError, PostgresError, OSError) as exc:
-        logger.debug("Could not attach Postgres dividend history for %s: %s", symbol, exc)
-
     records = list(document.dividend_history)
     payment_lookup = _build_payment_date_lookup(
         symbol,
         document_records=records,
-        fetch_remote=fetch_nasdaq,
+        fetch_remote=fetch_remote,
     )
     median_lag = payment_lookup.median_lag_days()
     stock = None
@@ -420,25 +396,7 @@ def enrich_document_payment_dates(
                 record.payment_date = inferred_date
 
     document.dividend_history = sorted(records, key=lambda item: item.ex_date)
-    return document
-
-
-def build_expected_dividend_rows(
-    symbol: str,
-    document: StockDocument | None,
-    *,
-    detail_service: Any,
-    current_shares: float,
-    tracking_since: date | None,
-) -> list[HoldingDividendRow]:
-    """Expected paid dividend rows using enriched payment dates."""
-    return detail_service.dividend_history(
-        symbol,
-        document,
-        current_shares=current_shares,
-        tracking_since=tracking_since,
-        prefer_stored=False,
-    )
+    return set(payment_lookup.sources)
 
 
 def _fuzzy_match_row(
@@ -468,11 +426,10 @@ def reconcile_receipt_dates(
     holdings: list[Any],
     documents: dict[str, StockDocument | None],
     *,
-    fetch_nasdaq: bool = True,
     reference_date: date | None = None,
 ) -> DividendDateReconcileStats:
     """
-    Align ``dividend_receipts`` pay/ex dates and cash with enriched library data.
+    Align stored receipt dates and cash with already resolved library documents.
     """
     today = reference_date or date.today()
     stats = DividendDateReconcileStats()
@@ -481,21 +438,12 @@ def reconcile_receipt_dates(
     for holding in holdings:
         symbol = holding.symbol.strip().upper()
         document = documents.get(symbol) or documents.get(holding.symbol)
-        document = enrich_document_payment_dates(
+        expected_rows = ctx.detail.dividend_history(
             symbol,
             document,
-            fetch_nasdaq=fetch_nasdaq,
-            reference_date=today,
-        )
-        if document is not None:
-            documents[symbol] = document
-
-        expected_rows = build_expected_dividend_rows(
-            symbol,
-            document,
-            detail_service=ctx.detail,
             current_shares=holding.shares,
             tracking_since=holding.dividend_tracking_since,
+            prefer_stored=False,
         )
         expected_paid = [row for row in expected_rows if row.pay_date <= today]
         if not expected_paid:
@@ -505,7 +453,6 @@ def reconcile_receipt_dates(
             symbols_checked=stats.symbols_checked + 1,
             receipts_updated=stats.receipts_updated,
             pay_dates_corrected=stats.pay_dates_corrected,
-            nasdaq_lookups=stats.nasdaq_lookups + (1 if fetch_nasdaq else 0),
         )
 
         by_key = {(row.ex_date, round(row.per_share_usd, 6)): row for row in expected_paid}
@@ -548,7 +495,6 @@ def reconcile_receipt_dates(
                 receipts_updated=stats.receipts_updated + 1,
                 pay_dates_corrected=stats.pay_dates_corrected
                 + (1 if receipt.pay_date != expected.pay_date else 0),
-                nasdaq_lookups=stats.nasdaq_lookups,
             )
             if receipt.pay_date != expected.pay_date:
                 corrections.append(

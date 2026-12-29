@@ -1,6 +1,7 @@
 """Shared Streamlit session state keys to avoid circular imports."""
 
 RESEARCH_SCREEN_RESULT_KEY = "research_screen_rows"
+SP500_HISTORY_JOB_KEY = "_research_screen_sp500_history_job"
 
 # Admin console
 ADMIN_VIEW_KEY = "admin_console_active"
@@ -18,5 +19,3 @@ HOME_TABLE_SELECTION_KEYS = (
     HOME_POSITIONS_TABLE_KEY,
     HOME_CLEAR_DIVIDEND_RISK_TABLE_KEY,
 )
-
-RESEARCH_SCREEN_RESULT_KEY = "research_screen_rows"

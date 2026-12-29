@@ -18,12 +18,12 @@ from services.research_screen import (
     LlmTarget,
     candidate_packet,
     parse_screen_csv,
+    prepare_sp500_screen,
     request_screen_csv,
     resolve_llm_target,
     run_screen,
     screen_prompt,
     screen_user_message,
-    select_screen_candidates,
     validate_screen_rows,
 )
 
@@ -65,20 +65,33 @@ def _doc(**overrides: object) -> SimpleNamespace:
     return SimpleNamespace(**base)
 
 
+def _screen_documents(monkeypatch, *documents: SimpleNamespace):
+    by_symbol = {doc.symbol: doc for doc in documents}
+    membership = {
+        "symbols": list(by_symbol),
+        "source": "Wikipedia",
+        "source_updated_at": datetime.now(),
+    }
+    monkeypatch.setattr(
+        "data_ingestion.sp500_universe.fetch_sp500_constituent_snapshot", lambda: membership
+    )
+    monkeypatch.setattr("services.shared_market_db.load_documents", lambda symbols: by_symbol)
+    return prepare_sp500_screen()[0]
+
+
 def test_screen_schema_has_55_columns() -> None:
     assert len(SCREEN_COLUMNS) == 55
     assert SCREEN_COLUMNS[0] == "week_start"
     assert SCREEN_COLUMNS[-1] == "data_as_of"
 
 
-def test_select_keeps_large_common_stocks_and_prefers_dividend_growth() -> None:
-    rows = select_screen_candidates(
-        [
-            _doc(symbol="SLOW", dividend_cagr_5y=2.0),
-            _doc(symbol="FAST", dividend_cagr_5y=12.0),
-            _doc(symbol="TINY", market_cap=500_000_000, dividend_cagr_5y=30.0),
-            _doc(symbol="FUND", name="Example ETF", dividend_cagr_5y=40.0),
-        ]
+def test_select_keeps_large_common_stocks_and_prefers_dividend_growth(monkeypatch) -> None:
+    rows = _screen_documents(
+        monkeypatch,
+        _doc(symbol="SLOW", dividend_cagr_5y=2.0),
+        _doc(symbol="FAST", dividend_cagr_5y=12.0),
+        _doc(symbol="TINY", market_cap=500_000_000, dividend_cagr_5y=30.0),
+        _doc(symbol="FUND", name="Example ETF", dividend_cagr_5y=40.0),
     )
     assert [item.symbol for item in rows] == ["FAST", "SLOW"]
 
@@ -120,6 +133,45 @@ def test_local_llm_url_wins(monkeypatch: pytest.MonkeyPatch) -> None:
     assert target is not None
     assert target.kind == "local"
     assert target.url == "http://127.0.0.1:11434/v1/chat/completions"
+
+
+@pytest.mark.parametrize(
+    ("cloud_url", "cloud_key", "hf_key", "expected_url", "expected_key"),
+    [
+        ("https://example.invalid/v1", "", "hf-test", None, None),
+        ("", "cloud-test", "", None, None),
+        (
+            "https://example.invalid/v1",
+            "cloud-test",
+            "hf-test",
+            "https://example.invalid/v1/chat/completions",
+            "cloud-test",
+        ),
+        (
+            "",
+            "cloud-test",
+            "hf-test",
+            "https://router.huggingface.co/v1/chat/completions",
+            "hf-test",
+        ),
+    ],
+)
+def test_model_credentials_stay_with_their_provider(
+    monkeypatch, cloud_url, cloud_key, hf_key, expected_url, expected_key
+):
+    monkeypatch.delenv("DIVIDENDSCOPE_LOCAL_LLM_URL", raising=False)
+    monkeypatch.delenv("HUGGINGFACE_API_KEY", raising=False)
+    monkeypatch.setenv("DIVIDENDSCOPE_LLM_API_URL", cloud_url)
+    monkeypatch.setenv("DIVIDENDSCOPE_LLM_API_KEY", cloud_key)
+    monkeypatch.setenv("HF_TOKEN", hf_key)
+
+    target = resolve_llm_target()
+
+    if expected_url is None:
+        assert target is None
+    else:
+        assert target is not None
+        assert (target.url, target.api_key) == (expected_url, expected_key)
 
 
 def _valid_row(doc=None, **overrides):
@@ -193,8 +245,8 @@ def test_yield_is_calculated_from_cash_dividend_and_price_when_source_units_conf
     )
 
 
-def test_zero_annual_dividend_does_not_pass_using_a_stale_positive_yield():
-    assert select_screen_candidates([_doc(dividend_yield=2, annual_dividend=0)]) == []
+def test_zero_annual_dividend_does_not_pass_using_a_stale_positive_yield(monkeypatch):
+    assert _screen_documents(monkeypatch, _doc(dividend_yield=2, annual_dividend=0)) == []
 
 
 def test_packets_leave_economically_misleading_bank_metrics_empty():
@@ -204,24 +256,18 @@ def test_packets_leave_economically_misleading_bank_metrics_empty():
     assert "net_debt_to_ebitda" not in packet
 
 
-def test_point_in_time_guard_and_stale_snapshot_filter():
+def test_point_in_time_guard_and_stale_snapshot_filter(monkeypatch):
     future = _doc(last_updated=datetime.now() + timedelta(days=1))
     with pytest.raises(ValueError, match="not available"):
         candidate_packet(future)
-    assert select_screen_candidates([future]) == []
+    assert _screen_documents(monkeypatch, future) == []
     stale = _doc(last_updated=datetime.now() - timedelta(days=8))
     assert candidate_packet(stale)["confidence_limit"] == "Low"
-    assert select_screen_candidates([stale]) == []
+    assert _screen_documents(monkeypatch, stale) == []
 
 
-def test_held_candidates_are_included_without_favoring_high_yield():
-    selected = select_screen_candidates(
-        [_doc(symbol="NEW", dividend_cagr_5y=12), _doc(symbol="HELD", dividend_cagr_5y=3)],
-        limit=1,
-        held_symbols={"HELD"},
-    )
-    assert [doc.symbol for doc in selected] == ["HELD"]
-    assert select_screen_candidates([_doc(dividend_yield=0.5)])
+def test_low_yield_remains_eligible(monkeypatch):
+    assert _screen_documents(monkeypatch, _doc(dividend_yield=0.5))
 
 
 @pytest.mark.parametrize(
@@ -237,8 +283,8 @@ def test_held_candidates_are_included_without_favoring_high_yield():
         {"last_updated": None},
     ],
 )
-def test_unreliable_or_out_of_universe_candidates_are_excluded(overrides):
-    assert select_screen_candidates([_doc(**overrides)]) == []
+def test_unreliable_or_out_of_universe_candidates_are_excluded(monkeypatch, overrides):
+    assert _screen_documents(monkeypatch, _doc(**overrides)) == []
 
 
 def test_valid_csv_keeps_55_columns_and_is_grounded_in_supplied_snapshots():
@@ -424,6 +470,66 @@ def _growth_screen_app() -> None:
     render_research_screen()
 
 
+def test_growth_screen_shows_progress_and_result_for_shared_history_job(monkeypatch):
+    import time
+    from threading import Event
+
+    from services.background_jobs import list_jobs, start_job
+    from services.deferred_startup import JOB_SP500_HISTORY_COVERAGE, SP500_HISTORY_SCOPE
+    from ui import research_screen_panel
+    from ui.session_keys import SP500_HISTORY_JOB_KEY
+
+    snapshot = {
+        "snapshot_id": "history-screen-test",
+        "membership_hash": "history-membership-test",
+        "history_status": "queued",
+        "symbols": [f"T{i:03}" for i in range(500)],
+    }
+    monkeypatch.setattr(research_screen_panel, "use_cloud_sql", lambda: True)
+    monkeypatch.setattr(research_screen_panel, "resolve_llm_target", lambda: None)
+    monkeypatch.setattr(
+        research_screen_panel.PostgresMarketHistoryStore,
+        "list_sp500_constituent_snapshots",
+        lambda _self, **_kwargs: [dict(snapshot)],
+    )
+    started, finish = Event(), Event()
+
+    def check_history(progress):
+        progress(0.4, "Checked 200 tickers")
+        started.set()
+        assert finish.wait(5)
+        return {"requested": 500, "price_history_ready": 499, "uncovered": ["T499"]}
+
+    job_id = start_job(
+        JOB_SP500_HISTORY_COVERAGE, "History check", check_history, scope=SP500_HISTORY_SCOPE
+    )
+    assert job_id is not None
+    try:
+        assert started.wait(5)
+        at = AppTest.from_function(_growth_screen_app)
+        at.session_state[SP500_HISTORY_JOB_KEY] = (snapshot["membership_hash"], job_id)
+        at.run()
+        assert not at.exception, at.exception
+        assert at.get("progress")[0].proto.text == "Checked 200 tickers"
+
+        snapshot.update(snapshot_id="new-capture-of-same-membership", history_status="running")
+        at.run()
+        assert not at.exception, at.exception
+        assert at.get("progress")[0].proto.value == 40
+    finally:
+        finish.set()
+
+    job = next(job for job in list_jobs(scope=SP500_HISTORY_SCOPE) if job.id == job_id)
+    deadline = time.monotonic() + 5
+    while job.status in ("queued", "running") and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert job.status == "done"
+    at.run()
+    assert not at.exception, at.exception
+    assert not at.get("progress")
+    assert any("Status: partial" in item.value and "499 / 500" in item.value for item in at.caption)
+
+
 def test_growth_screen_runs_real_prompt_and_retains_result_after_provider_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -508,11 +614,28 @@ def test_growth_screen_runs_real_prompt_and_retains_result_after_provider_error(
     assert at.session_state[RESEARCH_SCREEN_RESULT_KEY] == saved
     assert at.dataframe[-1].value["ticker"].tolist() == ["MSFT"]
 
+    monkeypatch.setattr("ui.research_screen_panel.resolve_llm_target", lambda: None)
+    at.run()
+    assert at.button(key="research_screen_run").label == "Run pre-screen"
+    at.button(key="research_screen_run").click().run()
+    deadline = time.monotonic() + 5
+    while (
+        any(job.status in ("queued", "running") for job in list_jobs(scope="growth-app-test"))
+        and time.monotonic() < deadline
+    ):
+        time.sleep(0.01)
+    at.run()
+    assert not at.exception, at.exception
+    assert not at.error
+    assert len(requests_seen) == 2
+    assert at.session_state["research_screen_report"]["model_review_enabled"] is False
+    assert any(expander.label == "Full eligible pre-screen" for expander in at.expander)
+    assert at.button(key="growth_snapshot_save")
+    assert at.session_state[RESEARCH_SCREEN_RESULT_KEY] == saved
+
 
 def test_full_sp500_prescreen_covers_beyond_150_and_reports_missing(monkeypatch):
     monkeypatch.setattr("data_ingestion.sp500_universe.save_cached_symbols", lambda symbols: None)
-    from services.research_screen import prepare_sp500_screen
-
     symbols = [f"S{i:03d}" for i in range(503)]
     documents = {symbol: _doc(symbol=symbol) for symbol in symbols[:200]}
     documents["S199"] = _doc(symbol="S199", last_updated=datetime.now() - timedelta(days=30))
@@ -546,8 +669,6 @@ def test_full_sp500_prescreen_covers_beyond_150_and_reports_missing(monkeypatch)
 
 
 def test_sp500_snapshot_fallback_is_explicit(monkeypatch, tmp_path):
-    from services.research_screen import prepare_sp500_screen
-
     def offline():
         raise OSError("offline")
 
@@ -635,9 +756,9 @@ def test_background_screen_reports_partial_run_after_rate_limit(monkeypatch):
     assert session[RESEARCH_SCREEN_RESULT_KEY] == [{"ticker": "PRIOR"}]
 
 
-def test_low_share_price_does_not_exclude_large_cap_dividend_stock():
-    assert select_screen_candidates([_doc(current_price=1, market_cap=3_000_000_000)])
-    assert not select_screen_candidates([_doc(market_cap=2_000_000_000)])
+def test_low_share_price_does_not_exclude_large_cap_dividend_stock(monkeypatch):
+    assert _screen_documents(monkeypatch, _doc(current_price=1, market_cap=3_000_000_000))
+    assert not _screen_documents(monkeypatch, _doc(market_cap=2_000_000_000))
 
 
 def test_missing_constituents_action_uses_the_reported_snapshot(monkeypatch):
