@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from data_ingestion.dividend_receipt_store import BrokerDividendSchedule, DividendReceipt
 from data_ingestion.models import DividendRecord, StockDocument
 from data_ingestion.portfolio_store import PortfolioHolding, PortfolioStore
 from services.portfolio_dividend_calendar import (
@@ -62,7 +64,7 @@ def test_month_dividend_exposure_received_cash() -> None:
     assert exposure.total_cash == pytest.approx(120.0)
 
 
-def test_month_comparison_chart_uses_estimated_totals_not_paid_only() -> None:
+def test_month_comparison_chart_keeps_posted_cash_and_market_estimates_distinct() -> None:
     from services.portfolio_dividend_calendar import (
         PortfolioDividendCalendar,
         create_month_comparison_chart,
@@ -116,9 +118,19 @@ def test_month_comparison_chart_uses_estimated_totals_not_paid_only() -> None:
         month_start=date(2026, 6, 1),
         label="June 2026",
         total_cash=90.0,
-        holdings=[],
+        holdings=[
+            HoldingMonthDividend(
+                symbol="O",
+                company="Realty Income",
+                shares=20,
+                expected_cash=90.0,
+                per_share=4.5,
+                payment_date=date(2026, 6, 25),
+                ex_date=None,
+                status="projected",
+            )
+        ],
     )
-    # paid-only for current would be $50; chart must use full estimate $120
     assert current.received_cash == pytest.approx(50.0)
     assert current.total_cash == pytest.approx(120.0)
 
@@ -131,8 +143,11 @@ def test_month_comparison_chart_uses_estimated_totals_not_paid_only() -> None:
     fig = create_month_comparison_chart(calendar)
     if fig is None:
         pytest.skip("plotly unavailable")
-    assert "Current (paid)" not in fig.layout.title.text
-    assert fig.data[0].y == (200.0, 120.0, 90.0)
+    assert fig.layout.barmode == "group"
+    assert {bar.name: bar.y for bar in fig.data} == {
+        "Posted cash": (200.0, 50.0, 0.0),
+        "Market estimate": (0.0, 70.0, 90.0),
+    }
 
 
 def test_month_label_for_may_2026() -> None:
@@ -220,10 +235,32 @@ def test_current_month_card_uses_open_holdings_only(monkeypatch: pytest.MonkeyPa
         seen["symbols"] = symbols if isinstance(symbols, set) else None
         return 10.0, 1, 8.5
 
+    payment = DividendReceipt(
+        "KO", date(2026, 5, 25), date(2026, 6, 11), 0.5, 10.0, 5.0, broker_account="test-a"
+    )
+    matched = replace(payment, pay_date=date(2026, 6, 9))
+    other_account = replace(payment, broker_account="test-b")
+    next_month = replace(payment, pay_date=date(2026, 7, 1), ex_date=date(2026, 6, 5))
+    sold = replace(payment, symbol="JNJ", pay_date=date(2026, 6, 10))
+
+    def _posted(start: date, end: date, *, symbols: set[str]) -> list[DividendReceipt]:
+        assert start <= matched.pay_date <= end
+        assert symbols == {"KO"}
+        return [matched]
+
     monkeypatch.setattr(
         "services.portfolio_month_dividends.create_portfolio_context",
         lambda db_path=None: SimpleNamespace(
-            portfolio=SimpleNamespace(list_open_holdings=lambda: [holding])
+            portfolio=SimpleNamespace(list_open_holdings=lambda: [holding]),
+            receipts=SimpleNamespace(
+                list_broker_dividend_schedules=lambda: [
+                    BrokerDividendSchedule(date(2026, 6, 1), date(2026, 6, 5), [payment, sold]),
+                    BrokerDividendSchedule(
+                        date(2026, 6, 1), date(2026, 6, 5), [other_account, next_month]
+                    ),
+                ],
+                list_posted_between=_posted,
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -239,7 +276,11 @@ def test_current_month_card_uses_open_holdings_only(monkeypatch: pytest.MonkeyPa
     assert paid.gross_usd == 10.0
     assert paid.net_usd == 8.5
     assert paid.net_is_estimate is False
+    assert paid.through_date == date(2026, 6, 10)
+    assert paid.statement_through == date(2026, 6, 5)
     assert paid.scope == "open_holdings"
+    assert paid.pending_broker_gross_usd == 5.0
+    assert paid.next_broker_payment_date == date(2026, 6, 11)
 
 
 def test_portfolio_section_labels_renamed() -> None:
@@ -286,6 +327,7 @@ def test_compute_month_received_uses_journal_shares_and_pay_date(
                 payment_date=date(2026, 6, 15),
                 amount=0.485,
             ),
+            DividendRecord(date(2026, 6, 10), date(2026, 6, 15), 0.485),
             DividendRecord(
                 ex_date=date(2026, 6, 12),
                 payment_date=date(2026, 6, 15),
@@ -309,16 +351,14 @@ def test_compute_month_received_uses_journal_shares_and_pay_date(
         "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.estimated_lots_for_symbol",
         lambda self, symbol: lots if symbol == "KO" else [],
     )
-    monkeypatch.setattr(
-        "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.stored_dividend_history",
-        lambda self, symbol: [],
-    )
+    with patch(
+        "services.portfolio_holding_detail_service.PortfolioHoldingDetailService.stored_dividend_history"
+    ) as imported:
+        gross, count = compute_month_received_from_holdings(
+            [holding], {"KO": doc}, reference_date=date(2026, 6, 19)
+        )
 
-    gross, count = compute_month_received_from_holdings(
-        [holding],
-        {"KO": doc},
-        reference_date=date(2026, 6, 19),
-    )
+    imported.assert_not_called()
     assert count == 1
     assert gross == pytest.approx(31.95, rel=0.01)
 

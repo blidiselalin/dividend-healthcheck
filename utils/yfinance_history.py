@@ -52,7 +52,7 @@ def _call_history(ticker: Any, **kwargs: Any) -> Any:
     """Call Ticker.history, using repair= when supported."""
     try:
         return ticker.history(repair=True, **kwargs)
-    except TypeError:
+    except (ImportError, TypeError):
         return ticker.history(**kwargs)
 
 

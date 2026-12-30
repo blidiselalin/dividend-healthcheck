@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import pandas as pd
 
@@ -85,6 +87,25 @@ def test_create_yield_channel_chart_uses_dark_theme() -> None:
     fig = service.create_yield_channel_chart(_sample_channel(), height=420, show_annotations=False)
     assert fig is not None
     assert fig.layout.paper_bgcolor == DARK_PALETTE["paper"]
+
+
+def test_library_only_yield_channel_uses_symbol_when_name_missing() -> None:
+    dates = pd.date_range("2025-01-01", periods=260, freq="B")
+    history = pd.DataFrame({"Close": 100.0, "Dividends": 0.0}, index=dates)
+    history.loc[dates[::63], "Dividends"] = 1.0
+    with (
+        patch("yfinance.Ticker", side_effect=AssertionError("Library chart must stay offline")),
+        patch(
+            "utils.yfinance_history.fetch_price_history_with_fallback",
+            return_value=(history, "market_library"),
+        ),
+    ):
+        channel = YieldChannelService(vector_store=object()).fetch_yield_channel_data(
+            "KO", document=SimpleNamespace(name="", dividend_history=[]), library_only=True
+        )
+    assert channel is not None
+    assert channel.company_name == "KO"
+    assert channel.data_points == len(history)
 
 
 def test_align_dividends_handles_timezone_aware_ex_dates() -> None:

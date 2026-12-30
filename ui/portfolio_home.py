@@ -4,7 +4,7 @@ Simplified portfolio home — welcome, quick actions, and try-it examples.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import streamlit as st
 
@@ -50,7 +50,7 @@ HOME_EXAMPLES: Sequence[dict] = (
     {
         "title": "Track dividend income",
         "example": "Calendar & cash",
-        "detail": "Monthly dividend calendar and estimated cash received after tax.",
+        "detail": "Posted gross and net dividends, pending payments, and forecasts.",
         "action": "Open income",
         "kind": "section",
         "section": "dividends",
@@ -85,7 +85,9 @@ def set_portfolio_section(section_key: str) -> None:
     clear_home_table_selections()
 
 
-def set_holding_selection(symbol: str, nav_tickers: list[str] | None = None) -> None:
+def set_holding_selection(
+    symbol: str, nav_tickers: list[str] | None = None, *, rerun: bool = True
+) -> None:
     symbol = (symbol or "").strip().upper()
     if not symbol:
         return
@@ -95,8 +97,11 @@ def set_holding_selection(symbol: str, nav_tickers: list[str] | None = None) -> 
     st.session_state["portfolio_analysis_ready"] = True
     st.session_state.pop("portfolio_research_mode", None)
     if nav_tickers is not None:
-        st.session_state["portfolio_nav_tickers"] = [t.upper() for t in nav_tickers]
-    st.rerun()
+        st.session_state["portfolio_nav_tickers"] = list(
+            dict.fromkeys(t.upper() for t in nav_tickers)
+        )
+    if rerun:
+        st.rerun()
 
 
 def set_sp500_research_selection(
@@ -232,18 +237,37 @@ def render_empty_home() -> None:
     render_real_user_getting_started()
 
 
-def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
-    """Show key figures and workspace shortcuts before supporting analysis."""
+def _render_home_actions() -> None:
+    from services.portfolio_refresh import schedule_portfolio_reload
+    from ui.portfolio_onboarding import mark_onboarding_live_reload_requested
+    from ui.user_guidance import navigate_guidance_route
+
+    refresh, import_statement = st.columns(2, gap="small")
+    if refresh.button("Refresh live prices", key="home_refresh_prices", width="stretch"):
+        mark_onboarding_live_reload_requested()
+        schedule_portfolio_reload(live_prices=True, sections=["all"])
+        st.toast("Refreshing live prices in the background.")
+        st.rerun()
+    if import_statement.button("Import IBKR statement", key="home_import_ibkr", width="stretch"):
+        st.toast("Upload the statement under Manage portfolio in the sidebar.")
+        navigate_guidance_route("manage:import")
+
+
+def render_compact_summary(
+    rows: list[PortfolioDetailRow], *, render_history: Callable[[], None] | None = None
+) -> None:
+    """Lead with portfolio standing and issues, then offer the supporting views."""
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
     from services.portfolio_month_dividends import cached_current_month_paid_dividends
     from ui.clear_dividend_risk_panel import render_portfolio_clear_dividend_risk
     from ui.portfolio_positions_table import render_positions_table
     from ui.portfolio_summary import (
-        render_dividend_focus_block,
         render_holdings_summary,
+        render_income_contributors,
         render_portfolio_health,
         render_recorded_results,
     )
+    from ui.sector_exposure_panel import render_sector_exposure
     from ui.sp500_research_picker import render_sp500_research_picker
 
     stock_cache = st.session_state.get("portfolio_stock_cache") or {}
@@ -258,26 +282,51 @@ def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
         else None
     )
 
-    month_paid = cached_current_month_paid_dividends(rows=rows, preload=preload)
+    with st.container(key="portfolio_snapshot", gap="xsmall"):
+        render_holdings_summary(
+            rows, month_paid=cached_current_month_paid_dividends(rows=rows, preload=preload)
+        )
+        render_portfolio_health(rows)
+    if not is_demo_session():
+        _render_home_actions()
+    priority_alerts = st.container(border=True, gap="xsmall")
 
-    render_holdings_summary(rows, month_paid=month_paid)
+    labels = ["Positions", "Dividends & risk", "Allocation"]
+    if render_history is not None:
+        labels.append("History")
+    tabs = st.tabs(labels)
+    positions, dividends, allocation = tabs[:3]
+    with positions:
+        positions_table = st.container()
+    with dividends:
+        render_income_contributors(rows)
+        risk_view = render_portfolio_clear_dividend_risk(
+            rows,
+            vector_docs=vector_docs,
+            stock_by_symbol=stock_cache,
+            yield_channels=yield_cache,
+            compact=True,
+            priority_container=priority_alerts,
+        )
+        if render_history is None:
+            render_recorded_results()
+    with positions_table:
+        render_positions_table(
+            rows, priority_by_symbol=risk_view.priority_by_symbol if risk_view is not None else None
+        )
+    with allocation:
+        render_sector_exposure(
+            rows, vector_docs=vector_docs, stock_by_symbol=stock_cache, compact=True
+        )
+    if render_history is not None:
+        with tabs[3]:
+            render_recorded_results()
+            render_history()
+
     render_portfolio_section_nav(include_home=False)
+
     with st.expander("Look up an S&P 500 stock", expanded=False):
         render_sp500_research_picker(key_prefix="main_home")
-    render_dividend_focus_block(rows, show_annual_income=False)
-    render_recorded_results()
-    render_portfolio_health(rows)
-    from ui.sector_exposure_panel import render_sector_exposure
-
-    render_sector_exposure(rows, vector_docs=vector_docs, stock_by_symbol=stock_cache, compact=True)
-    render_portfolio_clear_dividend_risk(
-        rows,
-        vector_docs=vector_docs if isinstance(vector_docs, dict) else {},
-        stock_by_symbol=stock_cache if isinstance(stock_cache, dict) else {},
-        yield_channels=yield_cache if isinstance(yield_cache, dict) else {},
-        compact=True,
-    )
-    render_positions_table(rows)
 
     from ui.beta_disclaimer import render_research_disclaimer
     from ui.beta_feedback import render_beta_feedback
@@ -289,6 +338,8 @@ def render_compact_summary(rows: list[PortfolioDetailRow]) -> None:
 
 def render_portfolio_home_header(
     rows: list[PortfolioDetailRow] | None,
+    *,
+    render_history: Callable[[], None] | None = None,
 ) -> bool:
     from ui.portfolio_onboarding import (
         render_onboarding_banner_if_needed,
@@ -297,10 +348,14 @@ def render_portfolio_home_header(
     from ui.sp500_research_picker import render_sp500_research_picker
     from ui.user_guidance import render_next_best_action_card
 
-    render_page_header("Portfolio overview")
+    ready = portfolio_data_ready()
+    loaded_at = st.session_state.get("portfolio_details_time") if ready and rows else None
+    render_page_header(
+        "Portfolio overview", f"Snapshot {loaded_at:%d %b %H:%M}" if loaded_at else ""
+    )
     render_test_user_banner()
 
-    if not portfolio_data_ready() or not rows:
+    if not ready or not rows:
         render_portfolio_section_nav(include_home=False)
         if not is_demo_session():
             render_onboarding_checklist(expanded=True)
@@ -310,7 +365,7 @@ def render_portfolio_home_header(
         render_empty_home()
         return False
 
-    render_compact_summary(rows)
+    render_compact_summary(rows, render_history=render_history)
     with st.expander(
         "Getting started and examples",
         expanded=bool(st.session_state.get("portfolio_onboarding_force_expand")),

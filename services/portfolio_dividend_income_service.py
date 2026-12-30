@@ -5,7 +5,7 @@ Charts and summaries for net dividend income (after tax).
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 
@@ -22,6 +22,9 @@ from utils.chart_theme import (
     outside_bar_text,
     style_figure,
 )
+
+if TYPE_CHECKING:
+    from services.portfolio_dividend_cash import DividendIncomeHistory
 
 try:
     import plotly.graph_objects as go
@@ -51,20 +54,17 @@ class PortfolioDividendIncomeService:
     def list_dividends(self) -> list[MonthlyNetDividend]:
         return self.store.list_dividends()
 
-    def list_dividends_for_display(
+    def income_history(
         self,
         *,
         holdings: list[Any] | None = None,
         preload: Any | None = None,
-    ) -> list[MonthlyNetDividend]:
-        """Stored monthly income merged with IBKR receipts and recent live computes."""
-        from services.portfolio_context import create_portfolio_context
-        from services.portfolio_dividend_cash import build_merged_dividend_income_records
+    ) -> DividendIncomeHistory:
+        """Return separate month-by-month histories for each income source."""
+        from services.portfolio_dividend_cash import build_dividend_income_history
 
-        ctx = create_portfolio_context()
-        return build_merged_dividend_income_records(
+        return build_dividend_income_history(
             store=self.store,
-            receipt_store=ctx.receipts,
             holdings=holdings,
             preload=preload,
         )
@@ -146,7 +146,6 @@ class PortfolioDividendIncomeService:
         records: list[MonthlyNetDividend] | None = None,
         *,
         ytd_year: int | None = None,
-        rows: list[Any] | None = None,
     ) -> DividendIncomeSummary:
         items = records if records is not None else self.list_dividends()
         if not items:
@@ -161,16 +160,6 @@ class PortfolioDividendIncomeService:
         yearly = self.yearly_summary(items)
         best_row = yearly.loc[yearly["Net $"].idxmax()]
 
-        if rows:
-            from data_ingestion.dividend_income_store import dividend_tax_rate
-
-            total_annual_gross = sum(row.annual_income or 0.0 for row in rows)
-            tax_rate = dividend_tax_rate(year)
-            estimated_annual_net = total_annual_gross * (1.0 - tax_rate)
-            avg_monthly = estimated_annual_net / 12.0
-        else:
-            avg_monthly = total_net / len(items) if items else 0.0
-
         return DividendIncomeSummary(
             total_net_usd=round(total_net, 2),
             total_gross_usd=round(total_gross, 2),
@@ -179,7 +168,7 @@ class PortfolioDividendIncomeService:
             ytd_year=year,
             best_year=int(best_row["Year"]),
             best_year_net=float(best_row["Net $"]),
-            avg_monthly_net=round(avg_monthly, 2),
+            avg_monthly_net=round(total_net / len(items), 2),
             month_count=len(items),
         )
 
@@ -211,13 +200,13 @@ class PortfolioDividendIncomeService:
                 y=yearly["Net $"],
                 name="Net",
                 marker_color=PALETTE["income"],
-                text=[f"${value:,.0f}" for value in yearly["Net $"]],
+                text=[f"${value:,.2f}" for value in yearly["Net $"]],
                 hovertemplate="%{x}<br>Net $%{y:,.2f}<extra></extra>",
                 **outside_bar_text(),
             )
         )
         fig.update_layout(
-            title="Net Dividends per Year",
+            title="Net Dividends per Recorded Year",
             yaxis_title="Net Income (USD)",
             height=380,
             margin={"t": 60, "b": 40},
@@ -288,7 +277,7 @@ class PortfolioDividendIncomeService:
             )
         )
         fig.update_layout(
-            title="Cumulative Net Dividends Since Inception",
+            title="Cumulative Net Dividends Across Recorded Months",
             yaxis_title="Cumulative Net Income (USD)",
             height=400,
             margin=evolution_chart_margins(n),

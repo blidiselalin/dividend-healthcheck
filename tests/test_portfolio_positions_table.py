@@ -63,8 +63,9 @@ def test_sort_positions_worst_first() -> None:
 
 
 def test_build_positions_table_df_columns() -> None:
-    df = build_home_positions_dataframe([_row("KO", profit_pct=-5.0)])
-    assert "Ticker" in df.columns
-    assert "Concerns" in df.columns
-    assert df.iloc[0]["Ticker"] == "KO"
-    assert df.iloc[0]["P/L %"] == -5.0
+    df = build_home_positions_dataframe([_row("KO", profit_pct=-5.0, current_value=999.25)])
+    row = df.iloc[0]
+    assert row["Ticker"] == "KO"
+    assert row["P/L %"] == -5.0
+    assert row["Value $"] == 999.25
+    assert row["Weight %"] == 10.0

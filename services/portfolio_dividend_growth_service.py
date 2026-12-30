@@ -5,7 +5,7 @@ Portfolio-wide dividend history and growth since 2021 (from the shared market li
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from sqlite3 import Error as SQLiteError
 from typing import Any
@@ -13,6 +13,13 @@ from typing import Any
 import pandas as pd
 
 from data_ingestion.portfolio_store import PortfolioStore
+from services.clear_dividend_risk import (
+    DividendPaymentEvidence,
+    DividendRiskEvidence,
+    comparable_annual_payments,
+    evidence_from_stock_document,
+    observed_regular_payments,
+)
 from utils.chart_theme import PALETTE, bottom_legend, outside_bar_text, style_figure
 
 try:
@@ -40,6 +47,8 @@ class SymbolDividendGrowth:
     latest_annual: float | None
     shares: float
     first_owned_year: int | None = None  # year user first held this stock
+    annual_growth_pct: dict[int, float] = field(default_factory=dict)
+    cagr_start_year: int | None = None
 
 
 class PortfolioDividendGrowthService:
@@ -89,47 +98,33 @@ class PortfolioDividendGrowthService:
 
     def _annual_dividends_from_history(
         self,
-        records: Any,
+        evidence: DividendRiskEvidence,
         *,
         since_year: int = SINCE_YEAR,
-        document: Any = None,
-    ) -> dict[int, float]:
-        totals: dict[int, float] = defaultdict(float)
-        counts: dict[int, int] = defaultdict(int)
-        for record in records:
-            year = record.ex_date.year
-            if year >= since_year:
-                totals[year] += float(record.amount)
-                counts[year] += 1
+        today: date | None = None,
+    ) -> tuple[dict[int, float], dict[int, float]]:
+        """Group regular payouts by ex-date and compare adjacent completed years."""
+        reference = today or date.today()
+        grouped: dict[int, list[DividendPaymentEvidence]] = defaultdict(list)
+        for payment in observed_regular_payments(evidence.dividend_payments, reference):
+            if payment.ex_date.year >= since_year:
+                grouped[payment.ex_date.year].append(payment)
 
-        from utils.yield_history_tables import estimate_annual_dividend_for_year
-
-        today = date.today()
-        if today.year in totals:
-            display, _, _ = estimate_annual_dividend_for_year(
-                today.year,
-                totals[today.year],
-                counts[today.year],
-                document=document,
-                all_records=records,
-                today=today,
-            )
-            totals[today.year] = display
-        return dict(sorted(totals.items()))
+        totals = {year: sum(payment.amount for payment in group) for year, group in grouped.items()}
+        growth = {
+            year: round((totals[year] / totals[year - 1] - 1) * 100, 2)
+            for year, current_group in grouped.items()
+            if year < reference.year
+            and (previous_group := grouped.get(year - 1))
+            and comparable_annual_payments(previous_group, current_group)
+        }
+        return totals, growth
 
     @staticmethod
-    def _consecutive_growth_years(annual: dict[int, float]) -> int:
-        years = sorted(annual)
-        if len(years) < 2:
-            return 0
+    def _consecutive_growth_years(changes: dict[int, float], latest_year: int) -> int:
         streak = 0
-        for index in range(len(years) - 1, 0, -1):
-            year = years[index]
-            prev = years[index - 1]
-            if annual[year] > annual[prev]:
-                streak += 1
-            else:
-                break
+        while changes.get(latest_year - streak, 0.0) > 0:
+            streak += 1
         return streak
 
     @staticmethod
@@ -159,16 +154,18 @@ class PortfolioDividendGrowthService:
         # falling back to the holding's dividend_tracking_since date.
         journal_first_years = self._first_owned_years()
 
+        today = date.today()
+        completed_year = today.year - 1
         results: list[SymbolDividendGrowth] = []
         for symbol, holding in sorted(holdings.items()):
             sym = symbol.strip().upper()
             doc = docs.get(sym) or docs.get(symbol)
             if not doc or not doc.dividend_history:
                 continue
-            annual = self._annual_dividends_from_history(
-                doc.dividend_history,
+            annual, growth = self._annual_dividends_from_history(
+                evidence_from_stock_document(doc),
                 since_year=since_year,
-                document=doc,
+                today=today,
             )
             if not annual:
                 continue
@@ -178,16 +175,26 @@ class PortfolioDividendGrowthService:
             if first_owned_year is None and holding.dividend_tracking_since is not None:
                 first_owned_year = holding.dividend_tracking_since.year
 
+            cagr_start = completed_year
+            while cagr_start in growth:
+                cagr_start -= 1
+            comparison = (
+                {cagr_start: annual[cagr_start], completed_year: annual[completed_year]}
+                if cagr_start < completed_year
+                else {}
+            )
             results.append(
                 SymbolDividendGrowth(
                     symbol=symbol,
                     company=doc.name or symbol,
                     annual_by_year=annual,
-                    growth_years=self._consecutive_growth_years(annual),
-                    cagr_since_start=self._cagr(annual),
+                    growth_years=self._consecutive_growth_years(growth, completed_year),
+                    cagr_since_start=self._cagr(comparison),
                     latest_annual=annual[max(annual)],
                     shares=holding.shares,
                     first_owned_year=first_owned_year,
+                    annual_growth_pct=growth,
+                    cagr_start_year=cagr_start if comparison else None,
                 )
             )
         return results
@@ -199,27 +206,30 @@ class PortfolioDividendGrowthService:
         if not items:
             return pd.DataFrame()
 
-        from utils.yield_history_tables import year_column_label
-
+        current_year = date.today().year
         years = sorted({year for item in items for year in item.annual_by_year})
         rows = []
         for item in items:
             row: dict[str, Any] = {"Ticker": item.symbol, "Company": item.company}
             for year in years:
-                row[year_column_label(year, estimated=False)] = item.annual_by_year.get(year)
+                label = f"{year} YTD" if year == current_year else str(year)
+                row[label] = item.annual_by_year.get(year)
             row["Growth years"] = item.growth_years
             row["CAGR %"] = item.cagr_since_start
+            row["CAGR period"] = (
+                f"{item.cagr_start_year}–{current_year - 1}"
+                if item.cagr_start_year is not None
+                else None
+            )
             rows.append(row)
         return pd.DataFrame(rows)
 
     def portfolio_cash_by_year(
         self, symbols: list[SymbolDividendGrowth] | None = None
     ) -> pd.DataFrame:
-        """Estimated annual dividend cash = annual DPS x shares.
+        """Estimate gross dividends using annual market payouts and current shares.
 
-        Only counts cash for years in which the user actually held the stock.
-        Years before ``first_owned_year`` are skipped so that the bar chart
-        reflects dividends actually *received*, not theoretical pre-ownership values.
+        Skip years before the first known purchase when ownership history is available.
         """
         items = symbols if symbols is not None else self.build_symbol_growth()
         totals: dict[int, float] = defaultdict(float)
@@ -228,12 +238,11 @@ class PortfolioDividendGrowthService:
                 if item.first_owned_year is not None and year < item.first_owned_year:
                     continue
                 totals[year] += dps * item.shares
-        from utils.yield_history_tables import year_column_label
-
+        current_year = date.today().year
         return pd.DataFrame(
             [
                 {
-                    "Year": year_column_label(year, estimated=False),
+                    "Year": f"{year} YTD" if year == current_year else str(year),
                     "Est. dividends $": round(value, 2),
                 }
                 for year, value in sorted(totals.items())
@@ -245,58 +254,20 @@ class PortfolioDividendGrowthService:
         if not items:
             return pd.DataFrame()
 
-        from utils.yield_history_tables import year_column_label
-
+        current_year = date.today().year
         rows = []
         for item in items:
-            row: dict[str, Any] = {"Ticker": item.symbol}
-            sorted_years = sorted(item.annual_by_year)
-            for index, year in enumerate(sorted_years):
-                label = year_column_label(year, estimated=False)
-                if index == 0:
-                    row[label] = None
-                    continue
-                prev = sorted_years[index - 1]
-                prev_val = item.annual_by_year[prev]
-                curr_val = item.annual_by_year[year]
-                if prev_val > 0:
-                    row[label] = round((curr_val - prev_val) / prev_val * 100, 1)
-                else:
-                    row[label] = None
-            rows.append(row)
-        return pd.DataFrame(rows)
-
-    def create_annual_heatmap(self, symbols: list[SymbolDividendGrowth] | None = None) -> Any:
-        if not PLOTLY_AVAILABLE:
-            return None
-        items = symbols if symbols is not None else self.build_symbol_growth()
-        if not items:
-            return None
-
-        from utils.yield_history_tables import year_column_label
-
-        items_sorted = sorted(items, key=lambda item: item.latest_annual or 0, reverse=True)
-        years = sorted({year for item in items for year in item.annual_by_year})
-        year_labels = [year_column_label(year, estimated=False) for year in years]
-        y_labels = [f"{item.symbol}" for item in items_sorted]
-        z = [[item.annual_by_year.get(year) for year in years] for item in items_sorted]
-
-        fig = go.Figure(
-            go.Heatmap(
-                z=z,
-                x=year_labels,
-                y=y_labels,
-                colorscale="Greens",
-                colorbar={"title": "$/share", "thickness": 14, "len": 0.8},
-                hovertemplate="%{y} %{x}<br>$%{z:.4f}/share<extra></extra>",
+            rows.append(
+                {
+                    "Ticker": item.symbol,
+                    **{
+                        str(year): item.annual_growth_pct.get(year)
+                        for year in sorted(item.annual_by_year)
+                        if year < current_year
+                    },
+                }
             )
-        )
-        fig.update_layout(
-            title=f"Annual Dividend per Share Since {SINCE_YEAR}",
-            height=max(480, 18 * len(items_sorted)),
-            margin={"t": 60, "b": 40, "l": 60},
-        )
-        return style_figure(fig)
+        return pd.DataFrame(rows)
 
     def create_growth_lines_chart(
         self,
@@ -310,21 +281,14 @@ class PortfolioDividendGrowthService:
         if not items:
             return None
 
-        ranked = sorted(
-            items,
-            key=lambda item: (item.cagr_since_start or 0, item.growth_years),
-            reverse=True,
-        )[:max_lines]
-
-        from utils.yield_history_tables import year_column_label
-
         fig = go.Figure()
-        for item in ranked:
-            years = sorted(item.annual_by_year)
+        current_year = date.today().year
+        for item in items[:max_lines]:
+            years = range(min(item.annual_by_year), max(item.annual_by_year) + 1)
             fig.add_trace(
                 go.Scatter(
-                    x=[year_column_label(year, estimated=False) for year in years],
-                    y=[item.annual_by_year[year] for year in years],
+                    x=[f"{year} YTD" if year == current_year else str(year) for year in years],
+                    y=[item.annual_by_year.get(year) for year in years],
                     mode="lines+markers",
                     name=item.symbol,
                     hovertemplate=(
@@ -333,7 +297,7 @@ class PortfolioDividendGrowthService:
                 )
             )
         fig.update_layout(
-            title=f"Dividend Growth — Top {len(ranked)} by CAGR Since {SINCE_YEAR}",
+            title="Observed regular dividends per share",
             yaxis_title="Dividend per Share (USD / year)",
             height=480,
             margin={"t": 60, "b": 60},
@@ -353,16 +317,14 @@ class PortfolioDividendGrowthService:
                 x=cash_df["Year"].astype(str),
                 y=cash_df["Est. dividends $"],
                 marker_color=PALETTE["income"],
-                text=[f"${value:,.0f}" for value in cash_df["Est. dividends $"]],
-                hovertemplate="%{x}<br>$%{y:,.0f}<extra></extra>",
+                text=[f"${value:,.2f}" for value in cash_df["Est. dividends $"]],
+                hovertemplate="%{x}<br>$%{y:,.2f} estimated gross<extra></extra>",
                 **outside_bar_text(),
             )
         )
         fig.update_layout(
-            title=(
-                f"Estimated portfolio dividends received (DPS x shares owned, since {SINCE_YEAR})"
-            ),
-            yaxis_title="Estimated Income (USD / year)",
+            title="Regular dividend illustration at current share counts",
+            yaxis_title="Illustrative gross USD",
             height=380,
             margin={"t": 60, "b": 40},
         )
@@ -376,7 +338,7 @@ class PortfolioDividendGrowthService:
             return None
 
         yoy = self.yoy_growth_matrix(items)
-        if yoy.empty:
+        if yoy.empty or not yoy.drop(columns="Ticker").notna().to_numpy().any():
             return None
 
         years = [column for column in yoy.columns if column != "Ticker"]

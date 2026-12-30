@@ -14,7 +14,7 @@ PORTFOLIO_NAV: list[tuple[str, str, str]] = [
     ("Home", "dashboard", "Portfolio snapshot and watchlists"),
     ("Holdings", "holdings", "Explore positions, returns, and allocation"),
     ("Dividend income", "dividends", "See payments, net cash, and the calendar"),
-    ("Dividend growth", "dividend_growth", "Track payout growth by holding"),
+    ("Dividend growth", "dividend_growth", "Compare payout and business growth by holding"),
     ("Purchase journal", "journal", "Review trades, lots, and realized P/L"),
     (
         "Deposits & benchmarks",
@@ -277,6 +277,11 @@ def inject_app_theme() -> None:
             min-height: 2.4rem;
             word-break: break-word;
         }
+        @media (max-width: 639px) {
+            .st-key-portfolio_snapshot .ds-metric-card:last-child {
+                grid-column: 1 / -1;
+            }
+        }
         .ds-onboarding-sidebar-hint {
             font-size: 0.82rem;
             color: var(--ds-text);
@@ -356,18 +361,15 @@ def current_portfolio_section_key() -> str:
 
 
 def render_portfolio_section_nav(*, include_home: bool = True) -> str:
-    """Visible section picker — full list with descriptions. Returns internal section key."""
+    """Render workspace shortcuts and return the active section key."""
     active_label = resolve_portfolio_section_label(st.session_state.get("portfolio_section_label"))
     st.session_state["portfolio_section_label"] = active_label
 
     from ui.design_system import render_html
     from ui.portfolio_home import set_portfolio_section
 
-    render_html(
-        '<div class="ds-portfolio-nav-section">'
-        '<h2 class="ds-portfolio-nav-title">Portfolio sections</h2>'
-        "</div>"
-    )
+    title = '<h2 class="ds-portfolio-nav-title">Portfolio sections</h2>'
+    render_html(f'<div class="ds-portfolio-nav-section">{title}</div>' if include_home else title)
 
     sections = [entry for entry in PORTFOLIO_NAV if include_home or entry[1] != "dashboard"]
     for start in range(0, len(sections), 3):
@@ -383,7 +385,8 @@ def render_portfolio_section_nav(*, include_home: bool = True) -> str:
                     on_click=set_portfolio_section,
                     args=(key,),
                 )
-                render_html(f'<p class="ds-portfolio-nav-hint">{hint}</p>')
+                if include_home:
+                    render_html(f'<p class="ds-portfolio-nav-hint">{hint}</p>')
 
     return PORTFOLIO_SECTION_BY_LABEL[active_label]
 

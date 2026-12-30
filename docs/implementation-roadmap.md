@@ -1,8 +1,8 @@
 # DividendScope implementation roadmap
 
-Authoritative register for June–November 2026 requirements and Integration Plan v3.0.
+Historical register for June–November 2026 requirements and Integration Plan v3.0.
 
-The register begins with the November 12 baseline and records later validation checkpoints. For the current module boundaries, see the [architecture guide](../.cursor/rules/architecture.mdc) and [alpha scope](releases/ALPHA_SCOPE.md).
+The register begins with the November 12 baseline and preserves the module map, decisions, and validation results from those checkpoints. See the [architecture guide](../.cursor/rules/architecture.mdc) and [changelog](../CHANGELOG.md) for current behavior.
 
 Do not delete a row. If a decision replaces an older one, keep the old ID and set **Change** to `Superseded by <ID>`.
 
@@ -26,7 +26,7 @@ Status values: **Implemented**, **Partial**, **Missing**, **Broken**, **Deferred
 
 Tracked product docs that exist: `README.md`, `CHANGELOG.md`, `AGENTS.md`, `.cursor/rules/*.mdc`, `docs/releases/BETA_SCOPE.md`, `docs/releases/v0.1.0-beta.1.md` (draft, owner placeholders), `docs/product/dividendscope_launch_pitch_demo.html`, `DEPLOY-GCP.md` (still describes Chroma and SQLite as the live disk layout; runtime rule is PostgreSQL when `DATABASE_URL` is set).
 
-## Dependency map
+## Historical dependency map
 
 One owner per box. Later features must call that owner.
 

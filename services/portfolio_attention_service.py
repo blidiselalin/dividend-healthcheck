@@ -222,12 +222,17 @@ class PortfolioAttentionService:
             receipt_store=ctx.receipts,
         )
 
-        current_payers = {item.symbol for item in calendar.current_month.holdings}
+        upcoming_this_month = [
+            item
+            for item in calendar.current_month.holdings
+            if item.status != "received"
+            and item.payment_date is not None
+            and item.payment_date >= today
+        ]
+        current_payers = {item.symbol for item in upcoming_this_month}
         next_payers = {item.symbol for item in calendar.next_month.holdings}
         scheduled_now = {
-            item.symbol
-            for item in calendar.current_month.holdings
-            if item.status in ("scheduled", "projected")
+            item.symbol for item in upcoming_this_month if item.status in ("scheduled", "projected")
         }
 
         risk_scored: list[AttentionItem] = []
@@ -347,11 +352,6 @@ class PortfolioAttentionService:
             reasons.append("Dividend cash expected this month")
         elif row.ticker in next_payers:
             reasons.append("Dividend expected next month")
-
-        from services.dividend_timing import PAID, TIMING_LABELS
-
-        if timing == TIMING_LABELS[PAID]:
-            return None
 
         if not reasons:
             return None

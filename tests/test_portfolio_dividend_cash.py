@@ -10,7 +10,7 @@ from data_ingestion.dividend_receipt_store import DividendReceipt
 from data_ingestion.models import DividendRecord, StockDocument
 from data_ingestion.portfolio_store import PortfolioHolding
 from services.portfolio_dividend_cash import (
-    build_merged_dividend_income_records,
+    build_dividend_income_history,
     collect_dividend_data_warnings,
     resolve_dividend_documents,
     resolve_month_dividend_cash,
@@ -159,49 +159,36 @@ def test_resolve_month_dividend_cash_estimates_when_receipts_are_absent() -> Non
     assert cash.net_is_estimate is True
 
 
-def test_build_merged_dividend_income_records_fills_current_month_from_compute() -> None:
-    today = date.today()
-    store = SimpleNamespace(list_dividends=lambda: [])
-    receipts = SimpleNamespace(
-        list_posted_between=lambda *args, **kwargs: [], list_broker_dividend_schedules=list
-    )
-    ctx = SimpleNamespace(
-        dividends=store,
-        receipts=receipts,
-        portfolio=SimpleNamespace(list_open_holdings=lambda: [_holding()]),
-        detail=None,
-    )
+def test_history_places_current_month_market_cash_only_in_estimates(tmp_path) -> None:
+    from services.portfolio_context import create_portfolio_context
 
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("KO", shares=10, avg_cost_per_share=40)
+    ctx.receipts.sync_receipt(
+        "KO",
+        ex_date=date(2026, 5, 27),
+        pay_date=date(2026, 6, 10),
+        per_share_usd=0.5,
+        shares_held=10,
+        gross_usd=5,
+    )
     with (
-        patch(
-            "services.portfolio_context.create_portfolio_context",
-            return_value=ctx,
-        ),
+        patch("services.portfolio_context.create_portfolio_context", return_value=ctx),
         patch(
             "services.portfolio_dividend_cash.resolve_dividend_documents",
             return_value=({}, {}),
         ),
-        patch(
-            "services.portfolio_dividend_cash.resolve_month_dividend_cash",
-            return_value=SimpleNamespace(
-                gross_usd=42.0, net_usd=37.8, payer_count=2, source="computed"
-            ),
-        ),
     ):
-        records = build_merged_dividend_income_records(
-            store=store,
-            receipt_store=receipts,
-            holdings=[_holding()],
-            preload=None,
-        )
+        history = build_dividend_income_history(reference_date=date(2026, 6, 19))
 
-    current = [item for item in records if item.year == today.year and item.month == today.month]
-    assert len(current) == 1
-    assert current[0].gross_usd == 42.0
-    assert current[0].net_usd == 37.8
+    assert history.received == []
+    assert history.accrued == []
+    assert len(history.estimated) == 1
+    assert history.estimated[0].gross_usd == 5.0
+    assert history.estimated[0].net_usd == 4.5
 
 
-def test_merged_records_keep_broker_withholding() -> None:
+def test_received_history_keeps_broker_withholding() -> None:
     store = SimpleNamespace(list_dividends=lambda: [])
     receipts = SimpleNamespace(
         list_broker_dividend_schedules=list,
@@ -222,26 +209,31 @@ def test_merged_records_keep_broker_withholding() -> None:
         "services.portfolio_context.create_portfolio_context",
         return_value=ctx,
     ):
-        records = build_merged_dividend_income_records(
+        history = build_dividend_income_history(
             store=store,
             receipt_store=receipts,
             holdings=[],
             preload=None,
+            reference_date=date(2026, 6, 1),
         )
-    assert len(records) == 1
-    assert records[0].gross_usd == 100.0
-    assert records[0].net_usd == 85.0
-    assert records[0].tax_withheld_usd == 15.0
+    assert len(history.received) == 1
+    assert history.received[0].gross_usd == 100.0
+    assert history.received[0].net_usd == 85.0
+    assert history.received[0].tax_withheld_usd == 15.0
+    (payer,) = history.posted_payers_ytd
+    assert (payer.symbol, payer.gross_usd, payer.net_usd, payer.entries) == ("KO", 100.0, 85.0, 1)
+    assert payer.last_payment == date(2026, 5, 15)
 
 
 def test_posted_receipts_replace_inflated_month_and_exclude_future_months() -> None:
     from data_ingestion.dividend_income_store import MonthlyNetDividend
 
-    this_year = date.today().year
+    this_year = 2026
     future_year = this_year + 1
     store = SimpleNamespace(
         list_dividends=lambda: [
             MonthlyNetDividend(date(this_year, 1, 1), this_year, 1, "Jan", 9.0, 55, 20.0, 11.0),
+            MonthlyNetDividend(date(this_year, 2, 1), this_year, 2, "Feb", 8.0, 20, 10.0, 2.0),
             MonthlyNetDividend(
                 date(future_year, 1, 1), future_year, 1, "Jan", 90.0, 10, 100.0, 10.0
             ),
@@ -259,14 +251,15 @@ def test_posted_receipts_replace_inflated_month_and_exclude_future_months() -> N
     )
     ctx = SimpleNamespace(dividends=store, receipts=receipts)
     with patch("services.portfolio_context.create_portfolio_context", return_value=ctx):
-        records = build_merged_dividend_income_records(
-            store=store, receipt_store=receipts, holdings=[]
+        history = build_dividend_income_history(
+            store=store, receipt_store=receipts, holdings=[], reference_date=date(2026, 3, 1)
         )
 
-    assert len(records) == 1
-    assert records[0].gross_usd == 10.0
-    assert records[0].net_usd == 9.0
-    assert records[0].tax_withheld_usd == 1.0
+    assert len(history.received) == 1
+    assert history.received[0].gross_usd == 10.0
+    assert history.received[0].net_usd == 9.0
+    assert history.received[0].tax_withheld_usd == 1.0
+    assert [item.period_key for item in history.stored] == ["2026-02"]
 
 
 def test_completed_months_use_estimates_for_missing_payments(tmp_path) -> None:
@@ -334,12 +327,7 @@ def test_completed_months_use_estimates_for_missing_payments(tmp_path) -> None:
     holdings = ctx.portfolio.list_open_holdings()
 
     def history():
-        return {
-            row.period_key: row
-            for row in build_merged_dividend_income_records(
-                holdings=holdings, reference_date=reference
-            )
-        }
+        return build_dividend_income_history(holdings=holdings, reference_date=reference)
 
     with (
         patch("services.portfolio_context.create_portfolio_context", return_value=ctx),
@@ -348,12 +336,14 @@ def test_completed_months_use_estimates_for_missing_payments(tmp_path) -> None:
         ),
     ):
         records = history()
-        assert records["2026-10"].gross_usd == 20
-        assert records["2026-10"].net_usd == 18
-        assert records["2026-10"].source == "Estimated from payment history"
-        assert records["2026-11"].gross_usd == 106
-        assert records["2026-11"].net_usd == 90.4
-        assert records["2026-11"].source == "Broker receipts + estimate"
+        estimated = {row.period_key: row for row in records.estimated}
+        received = {row.period_key: row for row in records.received}
+        assert estimated["2026-10"].gross_usd == 20
+        assert estimated["2026-10"].net_usd == 18
+        assert received["2026-11"].gross_usd == 100
+        assert received["2026-11"].net_usd == 85
+        assert estimated["2026-11"].gross_usd == 6
+        assert estimated["2026-11"].net_usd == 5.4
 
         calendar = build_portfolio_dividend_calendar(
             holdings,
@@ -365,11 +355,15 @@ def test_completed_months_use_estimates_for_missing_payments(tmp_path) -> None:
         assert calendar.last_month.received_cash == 100
         assert calendar.last_month.estimated_paid_cash == 6
         chart = create_month_comparison_chart(calendar)
-        assert chart.data[0].customdata[0] == "Posted and estimated gross"
+        assert {bar.name: bar.y[0] for bar in chart.data} == {
+            "Posted cash": 100,
+            "Market estimate": 6,
+        }
 
         # A broker payment with a different ex-date/amount replaces the estimate on its cash date.
         save_payment("SBUX", date(2026, 11, 27), date(2026, 11, 27), 7, imported=True, net=6)
         records = history()
-        assert records["2026-11"].gross_usd == 107
-        assert records["2026-11"].net_usd == 91
-        assert records["2026-11"].source == "Broker receipts"
+        posted_november = next(row for row in records.received if row.period_key == "2026-11")
+        assert posted_november.gross_usd == 107
+        assert posted_november.net_usd == 91
+        assert "2026-11" not in {row.period_key for row in records.estimated}

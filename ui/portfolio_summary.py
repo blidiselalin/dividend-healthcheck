@@ -11,10 +11,10 @@ import streamlit as st
 from services.portfolio_context import create_portfolio_context
 from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_holdings_summary import HoldingsSummary, compute_holdings_summary
-from services.sector_exposure import holding_dividend_note
+from services.portfolio_position_table import missing_dividend_estimate
 from ui.design_system import (
     render_dividend_focus_panel,
-    render_home_panel,
+    render_metric_grid,
     render_metric_strip,
     render_section_header,
 )
@@ -81,110 +81,147 @@ def build_portfolio_health(rows: list[PortfolioDetailRow]) -> PortfolioHealthSna
 
 
 def render_portfolio_health(rows: list[PortfolioDetailRow]) -> None:
-    """Show data gaps and projected income concentration on Home."""
+    """Surface concentration and the data gaps that affect the headline figures."""
     if not rows:
         return
     health = build_portfolio_health(rows)
-    render_section_header(
-        "Portfolio health", "Allocation, income concentration, and dividend sustainability."
-    )
-    missing_income = [
-        row.ticker
-        for row in rows
-        if row.annual_income is None and holding_dividend_note(row) is None
-    ]
-    if health.unpriced or missing_income:
-        st.warning(
-            "Summary totals use available data and may be incomplete. "
-            f"Missing market values: {', '.join(health.unpriced) or 'None'}. "
-            f"Missing income estimates: {', '.join(missing_income) or 'None'}."
+    if health.sectors and not health.unpriced:
+        sector, sector_weight = health.sectors[0]
+        concentration = f"Largest allocation {sector} {sector_weight:.1f}%"
+        if health.largest_positions:
+            symbol, position_weight = health.largest_positions[0]
+            concentration = f"Largest holding {symbol} {position_weight:.1f}% · {concentration}"
+        st.caption(f"{concentration} · Share of holdings value")
+
+    missing_income = [row.ticker for row in rows if missing_dividend_estimate(row)]
+    gaps = [
+        f"{len(tickers)} {label}{'s' if len(tickers) != 1 else ''}"
+        for label, tickers in (
+            ("missing price", health.unpriced),
+            ("missing dividend estimate", missing_income),
+            ("stale price", health.stale_prices),
         )
-    if health.stale_prices:
-        st.info("Cached prices are stale for " + ", ".join(health.stale_prices))
-    if health.income_leaders:
-        income = " · ".join(f"{ticker} {weight:.1f}%" for ticker, weight in health.income_leaders)
-        st.caption("Projected income concentration: " + income)
+        if tickers
+    ]
+    if not gaps:
+        return
+    with st.expander("Data quality · " + " · ".join(gaps)):
+        if health.unpriced or missing_income:
+            st.warning("Summary totals use available data and may be incomplete.")
+        if health.unpriced:
+            st.write("Missing market values: " + ", ".join(health.unpriced))
+        if missing_income:
+            st.write("Missing income estimates: " + ", ".join(missing_income))
+        if health.stale_prices:
+            st.info("Cached prices are stale for " + ", ".join(health.stale_prices))
 
 
-def _projected_annual_income(rows: list[PortfolioDetailRow]) -> float:
-    return sum(row.annual_income or 0.0 for row in rows)
+def _projected_annual_income(rows: list[PortfolioDetailRow]) -> float | None:
+    estimates = [row.annual_income for row in rows if row.annual_income is not None]
+    return sum(estimates) if estimates else None
 
 
-def _month_dividend_card(
-    month_paid: CurrentMonthPaidDividends | None,
-) -> tuple[str, str, str, bool]:
-    label = "Dividends this month"
+def _render_current_month_dividends(month_paid: CurrentMonthPaidDividends | None) -> None:
     if month_paid is None:
-        return label, "—", "Payment data unavailable", True
+        return
     if not month_paid.payer_count:
-        return label, f"${month_paid.gross_usd:,.2f}", "No payments recorded", True
-
-    basis = "Gross estimate" if month_paid.net_is_estimate else "Gross received"
-    hint = f"{basis} {month_paid.through_label}"
-    if month_paid.net_usd is not None:
-        net_label = "Est. net" if month_paid.net_is_estimate else "Net"
-        hint += f" · {net_label} ${month_paid.net_usd:,.2f}"
-    return label, f"${month_paid.gross_usd:,.2f}", hint, True
+        detail = f"No posted dividend receipts for {month_paid.month_label}"
+    else:
+        label = (
+            f"Estimated dividends {month_paid.through_label}"
+            if month_paid.net_is_estimate
+            else f"Posted dividends · {month_paid.month_label}"
+        )
+        detail = f"{label} · **${month_paid.gross_usd:,.2f} gross**"
+        if month_paid.net_usd is not None:
+            basis = "est. net" if month_paid.net_is_estimate else "net"
+            detail += f" · **${month_paid.net_usd:,.2f} {basis}**"
+        detail += " · USD"
+    detail += " · Open holdings"
+    if month_paid.statement_label:
+        detail += f" · {month_paid.statement_label}"
+    st.caption(detail)
+    pending = []
+    if month_paid.pending_broker_gross_usd is not None:
+        pending.append(
+            f"Pending IBKR · {month_paid.month_label} · **${month_paid.pending_broker_gross_usd:,.2f} gross USD**"
+        )
+    if month_paid.next_broker_payment_date is not None:
+        pending.append(f"Next IBKR payment on file {month_paid.next_broker_payment_date:%d %b %Y}")
+    if pending:
+        st.caption(" · ".join(pending))
 
 
 def render_dividend_focus_block(
     rows: list[PortfolioDetailRow],
     *,
     month_paid: CurrentMonthPaidDividends | None = None,
-    show_annual_income: bool = True,
 ) -> None:
     """Top-of-page strip highlighting dividend income metrics investors care about most."""
     if not rows and month_paid is None:
         return
 
     total_annual = _projected_annual_income(rows)
-    total_value = sum(row.current_value or 0.0 for row in rows)
+    priced_rows = [row for row in rows if row.current_value is not None]
+    priced_income = _projected_annual_income(priced_rows)
+    priced_value = sum(row.current_value or 0.0 for row in priced_rows)
     portfolio_yield = (
-        (total_annual / total_value * 100) if total_value > 0 and total_annual > 0 else None
+        priced_income / priced_value * 100
+        if priced_value > 0 and priced_income is not None
+        else None
+    )
+    costed_rows = [row for row in rows if row.acquisition_value > 0]
+    costed_income = _projected_annual_income(costed_rows)
+    yield_on_cost = (
+        100 * costed_income / sum(row.acquisition_value for row in costed_rows)
+        if costed_income is not None
+        else None
     )
 
-    metrics: list[tuple[str, str, str, bool]] = []
-    if month_paid is not None:
-        metrics.append(_month_dividend_card(month_paid))
-    if show_annual_income:
-        metrics.append(
-            (
-                "Est. annual income",
-                f"${total_annual:,.2f}" if total_annual else "—",
-                "Annual dividend per share × shares held",
-                True,
-            )
-        )
-    metrics.extend(
+    render_dividend_focus_panel(
+        "Dividend outlook",
+        "Gross USD from available market dividend rates and current shares",
         [
             (
-                "Est. monthly average",
-                f"${total_annual / 12:,.2f}" if total_annual else "—",
-                "Estimated annual income ÷ 12",
+                "Est. annual dividends",
+                f"${total_annual:,.2f}" if total_annual is not None else "—",
+                "Annual payout rate × current shares",
                 True,
             ),
             (
-                "Portfolio yield",
-                f"{portfolio_yield:.2f}%" if portfolio_yield is not None else "—",
-                "Income ÷ portfolio value",
+                "Est. monthly average",
+                f"${total_annual / 12:,.2f}" if total_annual is not None else "—",
+                "Annual estimate ÷ 12",
                 True,
             ),
-        ]
+            (
+                "Est. yield on priced holdings",
+                f"{portfolio_yield:.2f}%" if portfolio_yield is not None else "—",
+                "Available annual estimates ÷ value of priced holdings",
+                True,
+            ),
+            (
+                "Est. yield on cost",
+                f"{yield_on_cost:.2f}%" if yield_on_cost is not None else "—",
+                "Available annual estimates ÷ known acquisition costs",
+                False,
+            ),
+        ],
     )
-    render_dividend_focus_panel(
-        "Dividend outlook" if month_paid is None else "Dividend income at a glance",
-        "Estimates for the positions you hold",
-        metrics,
-    )
+    _render_current_month_dividends(month_paid)
+    render_income_contributors(rows)
 
+
+def render_income_contributors(rows: list[PortfolioDetailRow]) -> None:
+    """Keep the largest income positions available as direct holding links."""
     ranked = sorted(rows, key=lambda row: row.annual_income or 0.0, reverse=True)
     chips = [
         (
             row.ticker,
-            f"${row.annual_income:,.0f}/yr"
+            f"${row.annual_income:,.2f}/yr"
             + (
-                f" · {row.dividend_yield_pct:.1f}%"
-                if getattr(row, "dividend_yield_pct", None) is not None
+                f" · {row.income_weight_pct:.1f}%"
+                if getattr(row, "income_weight_pct", None) is not None
                 else ""
             ),
         )
@@ -192,7 +229,7 @@ def render_dividend_focus_block(
         if row.annual_income
     ]
     if chips:
-        st.caption("Top income contributors — click to open analysis")
+        st.caption("Top income contributors · annual gross USD and share of estimated income")
         nav = [symbol for symbol, _detail in chips]
         cols = st.columns(min(len(chips), 5))
         for index, (symbol, detail) in enumerate(chips):
@@ -200,7 +237,7 @@ def render_dividend_focus_block(
                 if st.button(
                     f"{symbol} · {detail}",
                     key=f"home_income_chip_{symbol}",
-                    use_container_width=True,
+                    width="stretch",
                 ):
                     from ui.portfolio_home import set_holding_selection
 
@@ -215,40 +252,48 @@ def render_holdings_summary(
     """Show the essential investing figures from the current portfolio snapshot."""
     summary: HoldingsSummary = compute_holdings_summary(rows)
     total_annual = _projected_annual_income(rows)
-    cards = [
-        (
-            "Portfolio value",
-            f"${summary.total_value_usd:,.2f}"
-            if summary.positions > len(summary.unpriced_symbols)
-            else "—",
-            f"{summary.positions} open positions · excludes cash",
-            True,
-        ),
-        (
-            "Unrealized P/L",
-            f"${summary.unrealized_gl_usd:+,.2f}" if summary.unrealized_gl_usd is not None else "—",
-            _format_delta(summary.unrealized_gl_usd, summary.unrealized_gl_pct)
-            if summary.unrealized_gl_usd is not None
-            else "No current prices",
-            True,
-        ),
-        _month_dividend_card(month_paid),
-        (
-            "Est. annual dividends",
-            f"${total_annual:,.2f}" if total_annual else "—",
-            "Projected over 12 months",
-            True,
-        ),
-    ]
-    render_home_panel("Key figures", "USD · open holdings", cards)
+    position_label = "position" if summary.positions == 1 else "positions"
+    priced = summary.positions - len(summary.unpriced_symbols)
+    coverage = f" · {priced} priced" if priced < summary.positions else ""
+    render_metric_grid(
+        [
+            (
+                "Holdings value",
+                f"${summary.total_value_usd:,.2f}" if priced else "—",
+                f"USD · {summary.positions} open {position_label}{coverage} · excludes cash",
+                True,
+            ),
+            (
+                "Unrealized gain / loss",
+                f"${summary.unrealized_gl_usd:+,.2f}"
+                if summary.unrealized_gl_usd is not None
+                else "—",
+                f"{_format_delta(summary.unrealized_gl_usd, summary.unrealized_gl_pct)} vs cost basis{coverage}"
+                if summary.unrealized_gl_pct is not None
+                else "USD · priced holdings",
+                False,
+            ),
+            (
+                "Est. annual dividends",
+                f"${total_annual:,.2f}" if total_annual is not None else "—",
+                "Gross USD · current shares and available rates",
+                False,
+            ),
+        ]
+    )
+    _render_current_month_dividends(month_paid)
     if summary.day_change_usd is not None:
         day_pct = f" ({summary.day_change_pct:+.2f}%)" if summary.day_change_pct is not None else ""
-        st.caption(f"Day change ${summary.day_change_usd:+,.2f}{day_pct} vs previous close")
-    if summary.unpriced_symbols:
-        st.caption(
-            "Market value and unrealized P/L include priced holdings. Awaiting prices for "
-            + ", ".join(summary.unpriced_symbols)
+        coverage = (
+            f" · {summary.day_change_positions} of {summary.positions} holdings"
+            if summary.day_change_positions != summary.positions
+            else ""
         )
+        st.caption(
+            f"Day change ${summary.day_change_usd:+,.2f}{day_pct} vs previous close{coverage}"
+        )
+    else:
+        st.caption("Day change unavailable · Current quotes with a previous close are needed")
 
 
 def render_recorded_results() -> None:
@@ -260,9 +305,9 @@ def render_recorded_results() -> None:
     if posted_dividends:
         cards.append(
             (
-                "Net dividends received",
+                "Posted net dividends",
                 f"${sum(posted_dividends.values()):,.2f}",
-                "Posted cash after withholding · all imported dates",
+                "USD after withholding · all imported holdings and dates",
                 True,
             )
         )
@@ -281,5 +326,5 @@ def render_recorded_results() -> None:
         cards.append(("Realized sales P/L", value, sale_hint, True))
 
     if cards:
-        with st.expander("Recorded dividends and realized sales"):
-            render_metric_strip(cards)
+        render_section_header("Recorded dividends and realized sales")
+        render_metric_strip(cards)

@@ -488,6 +488,7 @@ def compute_yield_preload_payload(
     vector_docs: dict[str, Any],
     *,
     progress_callback: ProgressCallback | None = None,
+    allow_library_backfill: bool = True,
 ) -> dict[str, Any]:
     """Build yield-channel preload payload (safe to run off the UI thread)."""
     from services.portfolio_analysis_preload import preload_portfolio_analysis
@@ -497,7 +498,7 @@ def compute_yield_preload_payload(
         stock_cache,
         dict(vector_docs),
         progress_callback=progress_callback,
-        allow_library_backfill=True,
+        allow_library_backfill=allow_library_backfill,
     )
     return {
         "yield_channels": preload.yield_channels,

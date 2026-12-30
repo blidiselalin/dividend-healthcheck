@@ -57,7 +57,7 @@ def _quarterly_records(amount: float = 0.48) -> list[DividendRecord]:
     return records
 
 
-def test_monthly_portfolio_june_matches_annual_divided_by_twelve() -> None:
+def test_monthly_portfolio_june_projection_matches_annual_divided_by_twelve() -> None:
     holdings = [
         PortfolioHolding(
             symbol="O",
@@ -104,9 +104,9 @@ def test_monthly_portfolio_june_matches_annual_divided_by_twelve() -> None:
     )
     june = calendar.current_month
     expected = round((0.27 * 30) + (0.12 * 20), 2)
-    assert june.confirmed_cash == expected
+    assert june.confirmed_cash == 0.0
     assert june.payer_count == 2
-    assert june.projected_cash == 0.0
+    assert june.projected_cash == expected
 
 
 def test_quarterly_stock_not_projected_into_non_payment_month() -> None:
@@ -390,7 +390,7 @@ def test_future_ex_date_uses_the_current_position_snapshot(
     assert calendar.next_month.holdings[0].shares == 4
 
 
-def test_forecast_uses_posted_cash_months_and_latest_regular_dividend(tmp_path: Path) -> None:
+def test_forecast_uses_posted_dates_but_amounts_come_from_market(tmp_path: Path) -> None:
     from services.portfolio_context import create_portfolio_context
 
     ctx = create_portfolio_context(tmp_path / "portfolio.db")
@@ -405,15 +405,16 @@ def test_forecast_uses_posted_cash_months_and_latest_regular_dividend(tmp_path: 
     docs = {"PEP": StockDocument(symbol="PEP", name="PepsiCo", dividend_history=history)}
     paid_dates = [date(2026, 1, 6), date(2026, 3, 31), date(2026, 6, 30), date(2026, 9, 30)]
     for day, record in zip(paid_dates, history, strict=True):
+        broker_rate = record.amount + 0.10
         ctx.receipts.upsert_broker_receipt(
             symbol="PEP",
             ex_date=record.ex_date,
             pay_date=day,
-            per_share_usd=record.amount,
+            per_share_usd=broker_rate,
             shares_held=10,
-            gross_usd=record.amount * 10,
+            gross_usd=broker_rate * 10,
             withholding_usd=0,
-            net_usd=record.amount * 10,
+            net_usd=broker_rate * 10,
             dedup_key=f"pep-{day}",
         )
     ctx.receipts.upsert_broker_receipt(
@@ -558,3 +559,176 @@ def test_calendar_matches_broker_cash_date_when_ex_date_differs(tmp_path: Path) 
     assert calendar.current_month.scheduled_cash == 2.5
     assert calendar.current_month.total_cash == 7.5
     assert calendar.current_month.posted_net_cash == 4.5
+
+
+def test_statement_coverage_only_replaces_covered_broker_estimates(tmp_path: Path) -> None:
+    from data_ingestion.dividend_receipt_store import DividendReceipt
+    from services.portfolio_context import create_portfolio_context
+
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    for symbol in ("KO", "MANUAL"):
+        ctx.portfolio.upsert_holding(symbol, shares=10, avg_cost_per_share=40)
+
+    for account, day in (("previous", date(2024, 10, 1)), ("active", date(2026, 12, 5))):
+        ctx.receipts.upsert_broker_receipt(
+            symbol="KO",
+            ex_date=day,
+            pay_date=day,
+            per_share_usd=1,
+            shares_held=10,
+            gross_usd=10,
+            withholding_usd=1,
+            net_usd=9,
+            broker_account=account,
+            dedup_key=f"KO-{day}",
+        )
+    cutoff = date(2026, 12, 16)
+    assert ctx.receipts.save_broker_dividend_schedule(
+        account="active",
+        period_start=date(2026, 1, 1),
+        period_end=cutoff,
+        payments=[
+            DividendReceipt("KO", date(2026, 12, 12), date(2026, 12, 24), 4.1, 10, 41, net_usd=36.9)
+        ],
+        updated_events=set(),
+    )
+    docs = {
+        "KO": StockDocument(
+            symbol="KO",
+            name="Coca-Cola",
+            dividend_history=[
+                DividendRecord(date(2026, 12, 3), cutoff, 0.5),
+                DividendRecord(date(2026, 12, 12), date(2026, 12, 24), 4.1),
+                DividendRecord(date(2026, 12, 19), date(2026, 12, 28), 0.7),
+            ],
+        ),
+        "MANUAL": StockDocument(
+            symbol="MANUAL",
+            name="Manual holding",
+            dividend_history=[DividendRecord(date(2026, 12, 1), cutoff, 0.3)],
+        ),
+    }
+
+    calendar = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs=docs,
+        stock_data={},
+        reference_date=date(2026, 12, 29),
+        receipt_store=ctx.receipts,
+    )
+
+    assert calendar.statement_through == cutoff
+    assert calendar.current_month.received_cash == 10
+    assert calendar.current_month.accrued_cash == 41
+    assert calendar.current_month.market_estimate_cash == 10
+    nets = {
+        (item.status, item.payment_date): item.net_cash for item in calendar.current_month.holdings
+    }
+    assert nets["received", date(2026, 12, 5)] == 9.0
+    assert nets["accrued", date(2026, 12, 24)] == 36.9
+    assert nets["estimated", date(2026, 12, 28)] is None
+    assert {(item.symbol, item.payment_date) for item in calendar.current_month.holdings} == {
+        ("KO", date(2026, 12, 5)),
+        ("KO", date(2026, 12, 24)),
+        ("KO", date(2026, 12, 28)),
+        ("MANUAL", cutoff),
+    }
+
+
+def test_full_year_outlook_replaces_shifted_forecast_and_keeps_separate_payout(
+    tmp_path: Path,
+) -> None:
+    from data_ingestion.dividend_receipt_store import DividendReceipt
+    from services.portfolio_context import create_portfolio_context
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("O", shares=10, avg_cost_per_share=50)
+    today = date(2026, 5, 31)
+    ctx.receipts.upsert_broker_receipt(
+        symbol="O",
+        ex_date=date(2026, 5, 15),
+        pay_date=date(2026, 5, 28),
+        per_share_usd=0.5,
+        shares_held=10,
+        gross_usd=5,
+        withholding_usd=0.5,
+        net_usd=4.5,
+        broker_account="activity",
+        dedup_key="o-may",
+    )
+    ctx.receipts.save_broker_dividend_schedule(
+        account="activity",
+        period_start=date(2026, 1, 1),
+        period_end=today,
+        payments=[
+            DividendReceipt("O", date(2026, 8, 5), date(2026, 8, 16), 0.6, 10, 6, net_usd=5.4),
+            DividendReceipt("O", date(2026, 9, 5), date(2026, 9, 20), 2.0, 10, 20, net_usd=18),
+        ],
+        updated_events=set(),
+    )
+    docs = {
+        "O": StockDocument(
+            symbol="O",
+            name="Realty Income",
+            payment_frequency=12,
+            dividend_history=_monthly_records(0.5),
+        )
+    }
+    calendar = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs=docs,
+        stock_data={},
+        reference_date=today,
+        receipt_store=ctx.receipts,
+        months_ahead=12,
+    )
+
+    assert len(calendar.months) == 14
+    assert calendar.months[-1].month_start == date(2027, 5, 1)
+    assert calendar.months[-1].projected_cash == 5.0
+    assert calendar.current_month.received_cash == 5.0
+    assert calendar.current_month.posted_net_cash == 4.5
+    august = next(month for month in calendar.months if month.month_start == date(2026, 8, 1))
+    assert [(item.status, item.expected_cash, item.net_cash) for item in august.holdings] == [
+        ("accrued", 6.0, 5.4)
+    ]
+    september = next(month for month in calendar.months if month.month_start == date(2026, 9, 1))
+    assert september.accrued_cash == 20.0
+    assert september.projected_cash == 5.0
+
+
+def test_shifted_accrual_replaces_only_the_closest_forecast_across_months(tmp_path: Path) -> None:
+    from data_ingestion.dividend_receipt_store import DividendReceipt
+    from services.portfolio_context import create_portfolio_context
+
+    ctx = create_portfolio_context(tmp_path / "portfolio.db")
+    ctx.portfolio.upsert_holding("O", shares=10, avg_cost_per_share=50)
+    today = date(2026, 8, 1)
+    ctx.receipts.save_broker_dividend_schedule(
+        account="activity",
+        period_start=date(2026, 1, 1),
+        period_end=today,
+        payments=[DividendReceipt("O", today, date(2026, 8, 25), 0.6, 10, 6, net_usd=5.4)],
+        updated_events=set(),
+    )
+    history = [
+        DividendRecord(day, day, 0.5)
+        for year, count in ((2025, 12), (2026, 7))
+        for month in range(1, count + 1)
+        if (day := date(year, month, 1)) < today
+    ]
+    calendar = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs={
+            "O": StockDocument(
+                symbol="O", name="Realty Income", payment_frequency=12, dividend_history=history
+            )
+        },
+        stock_data={},
+        reference_date=today,
+        receipt_store=ctx.receipts,
+    )
+
+    assert calendar.current_month.projected_cash == 5.0
+    assert calendar.current_month.accrued_cash == 6.0
+    assert calendar.next_month.projected_cash == 0.0

@@ -57,6 +57,8 @@ class SingleStockView:
         vector_doc=None,
     ) -> None:
         """Render the full single-stock dashboard for a symbol."""
+        from ui.clear_dividend_risk_panel import render_holding_news_review
+
         if data is None:
             with st.spinner(f"Loading data for {symbol}..."):
                 data = load_stock_data(symbol, include_yield_channel=False)
@@ -84,7 +86,11 @@ class SingleStockView:
             data,
             symbol=symbol,
             vector_doc=vector_doc,
+            yield_channel_data=yield_channel_data,
         )
+        with st.expander("News & sentiment", expanded=False):
+            if not render_holding_news_review(symbol):
+                UIComponents.display_news_summary(symbol, days=7)
 
         st.divider()
         UIComponents.display_yield_channel_chart(
@@ -121,9 +127,6 @@ class SingleStockView:
             UIComponents.display_profitability(data)
             st.divider()
             UIComponents.display_performance(data)
-
-        with st.expander("News & sentiment", expanded=False):
-            UIComponents.display_news_summary(symbol, days=7)
 
         if show_sector and data.sector != "N/A":
             with st.expander("Sector comparison", expanded=False):

@@ -206,9 +206,10 @@ def clear_portfolio_session_state() -> None:
     except Exception:
         return
 
-    from ui.session_keys import RESEARCH_SCREEN_RESULT_KEY
+    from ui.session_keys import PORTFOLIO_NEWS_SCAN_KEY, RESEARCH_SCREEN_RESULT_KEY
 
     keys = [
+        PORTFOLIO_NEWS_SCAN_KEY,
         RESEARCH_SCREEN_RESULT_KEY,
         "portfolio_details_rows",
         "portfolio_details_time",

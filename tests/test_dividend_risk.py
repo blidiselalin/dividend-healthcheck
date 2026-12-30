@@ -66,10 +66,10 @@ def test_stored_payout_and_fcf_reach_risk_input() -> None:
     assert result.risk_level is RiskLevel.MONITOR
 
 
-def test_fcf_above_100_is_high() -> None:
+def test_fcf_above_100_with_covered_earnings_stays_on_monitor() -> None:
     evidence = evidence_from_stock_document(_doc(payout_ratio=55.0, fcf_payout_ratio=110.0))
     result = assess_holding_dividend_risk(evidence, today=date(2026, 8, 6))
-    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert result.risk_level is RiskLevel.MONITOR
 
 
 def test_negative_fcf_remains_valid_evidence() -> None:
@@ -77,15 +77,15 @@ def test_negative_fcf_remains_valid_evidence() -> None:
         _doc(fcf_payout_ratio=None, free_cash_flow=-1_000_000.0)
     )
     assert evidence.raw_free_cash_flow == -1_000_000.0
-    assert evidence.fcf_zero_or_undefined is True
+    assert evidence.fcf_zero_or_undefined is False
     result = assess_holding_dividend_risk(evidence, today=date(2026, 8, 6))
-    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert result.risk_level is RiskLevel.MONITOR
 
 
 def test_zero_fcf_does_not_raise() -> None:
     evidence = evidence_from_stock_document(_doc(fcf_payout_ratio=None, free_cash_flow=0.0))
     result = assess_holding_dividend_risk(evidence, today=date(2026, 8, 6))
-    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert result.risk_level is RiskLevel.MONITOR
 
 
 def test_dividend_history_reaches_risk_input() -> None:

@@ -1,9 +1,4 @@
-"""
-Compact portfolio positions table for the home view.
-
-Worst performers first; click a row (ticker) to open full holding analysis.
-Plain dataframe + row selection avoids the styled-grid overlay-editor JS chunk.
-"""
+"""Search, filter, and open portfolio holdings from Home."""
 
 from __future__ import annotations
 
@@ -14,80 +9,107 @@ import streamlit as st
 if TYPE_CHECKING:
     from services.portfolio_details_service import PortfolioDetailRow
 
-from services.portfolio_holdings_summary import sort_positions_worst_first
 from services.portfolio_position_table import (
     build_home_positions_dataframe,
-    risk_hints_by_ticker,
     style_home_positions_dataframe,
 )
 from ui.design_system import render_section_header
 from ui.session_keys import HOME_POSITIONS_TABLE_KEY
 
-
-def _load_risk_hints() -> dict[str, str]:
-    try:
-        from ui.portfolio_risk_panel import get_cached_attention_summary
-
-        summary = get_cached_attention_summary()
-        if summary is None:
-            return {}
-        return risk_hints_by_ticker(getattr(summary, "risk_items", None))
-    except Exception:
-        return {}
+_SORT_ORDERS = {
+    "Largest market value": ("Value $", False),
+    "Lowest unrealized P/L %": ("P/L %", True),
+    "Highest estimated dividends": ("Est. dividends $", False),
+}
 
 
 def render_positions_table(
     rows: list[PortfolioDetailRow],
     *,
+    priority_by_symbol: dict[str, str] | None = None,
     table_key: str = HOME_POSITIONS_TABLE_KEY,
 ) -> None:
-    """Interactive positions table — row click opens dividend analysis."""
     if not rows:
         return
 
     from ui.portfolio_home import set_holding_selection
 
-    sorted_rows = sort_positions_worst_first(rows)
-    nav_tickers = [row.ticker for row in sorted_rows]
-    df = build_home_positions_dataframe(sorted_rows, risk_hints=_load_risk_hints())
-    styled_df = style_home_positions_dataframe(df)
-
-    render_section_header(
-        "All positions",
-        "Worst performers first · click a row to open dividend analysis. "
-        "Red = loss · green = gain.",
+    render_section_header("All positions")
+    search_col, filter_col, sort_col = st.columns([2, 1.5, 1.5], gap="small")
+    query = search_col.text_input(
+        "Find a holding", placeholder="Ticker or company", key=f"{table_key}_search"
+    ).strip()
+    holding_filter = filter_col.selectbox(
+        "Show",
+        ("All holdings", "Priority alerts", "Estimated dividends", "Data gaps"),
+        key=f"{table_key}_filter",
     )
+    sort_order = sort_col.selectbox("Sort by", _SORT_ORDERS, key=f"{table_key}_sort")
 
-    selection = st.dataframe(
-        styled_df,
-        use_container_width=True,
+    frame = build_home_positions_dataframe(rows, priority_by_symbol=priority_by_symbol)
+    if query:
+        frame = frame[
+            frame["Ticker"].str.contains(query, case=False, regex=False)
+            | frame["Company"].str.contains(query, case=False, regex=False)
+        ]
+    if holding_filter == "Priority alerts":
+        frame = frame[frame["Priority alert"].ne("")]
+    elif holding_filter == "Estimated dividends":
+        frame = frame[frame["Est. dividends $"].gt(0)]
+    elif holding_filter == "Data gaps":
+        frame = frame[frame["Data gaps"].ne("")]
+
+    if frame.empty:
+        st.info("No holdings match. Change the search or filter to see more positions.")
+        return
+
+    sort_column, ascending = _SORT_ORDERS[sort_order]
+    frame = frame.sort_values(
+        [sort_column, "Ticker"], ascending=[ascending, True], ignore_index=True
+    )
+    focus_column = {"Priority alerts": "Priority alert", "Data gaps": "Data gaps"}.get(
+        holding_filter
+    )
+    if focus_column is not None:
+        frame.insert(1, focus_column, frame.pop(focus_column))
+    nav_tickers = frame["Ticker"].tolist()
+
+    def open_selected_holding() -> None:
+        selected = st.session_state[table_key]["selection"]["rows"]
+        if selected and 0 <= selected[0] < len(nav_tickers):
+            set_holding_selection(nav_tickers[selected[0]], nav_tickers=nav_tickers, rerun=False)
+
+    st.caption(f"{len(frame)} of {len(rows)} holdings · Select a row to open its analysis")
+
+    st.dataframe(
+        style_home_positions_dataframe(frame),
+        width="stretch",
         hide_index=True,
-        on_select="rerun",
+        on_select=open_selected_holding,
         selection_mode="single-row",
         key=table_key,
         column_config={
             "Ticker": st.column_config.TextColumn(
                 width="small",
+                pinned=True,
                 help="Click the row to open full analysis for this holding.",
             ),
             "Company": st.column_config.TextColumn(width="medium"),
-            "Concerns": st.column_config.TextColumn(
+            "Data gaps": st.column_config.TextColumn(
                 width="large",
-                help="Data quality, performance, yield, and risk flags to review.",
+                help="Missing or stale prices, missing income estimates, and thin dividend history.",
             ),
-            "Status": st.column_config.TextColumn(
-                width="small",
-                help="⏳ stale price · 📉 thin history · ✓ OK",
+            "Priority alert": st.column_config.TextColumn(
+                help="Critical or High alerts from Needs attention.",
             ),
             "P/L %": st.column_config.NumberColumn(
                 format="%+.1f%%",
                 help="Unrealized gain/loss on cost basis.",
             ),
-            "P/L": st.column_config.ProgressColumn(
-                format="%.0f",
-                min_value=0,
-                max_value=100,
-                help="Visual P/L: bar left of center = loss (red), right = gain (green).",
+            "Est. dividends $": st.column_config.NumberColumn(
+                "Annual div. est.",
+                format="dollar",
+                help="Estimated annual gross USD from current shares and available dividend rates.",
             ),
             "Day %": st.column_config.NumberColumn(
                 format="%+.2f%%",
@@ -99,12 +121,7 @@ def render_positions_table(
             ),
             "Yield %": st.column_config.NumberColumn(format="%.2f%%"),
             "Weight %": st.column_config.NumberColumn(format="%.1f%%"),
-            "Value $": st.column_config.NumberColumn(format="$%.0f"),
-            "Sector": st.column_config.TextColumn(width="small"),
+            "Value $": st.column_config.NumberColumn("Market value", format="dollar"),
+            "Sector": st.column_config.TextColumn(width="medium"),
         },
     )
-
-    selected_rows = getattr(getattr(selection, "selection", None), "rows", None)
-    if selected_rows:
-        ticker = df.iloc[selected_rows[0]]["Ticker"]
-        set_holding_selection(str(ticker), nav_tickers=nav_tickers)

@@ -36,7 +36,7 @@ def _record(*, year: int, month: int, net: float, gross: float, tax: float) -> M
     )
 
 
-def test_summarize_with_rows_uses_estimated_annual_net() -> None:
+def test_summarize_averages_recorded_monthly_net() -> None:
     service = PortfolioDividendIncomeService(store=SimpleNamespace(list_dividends=lambda: []))
     records = [
         _record(year=2025, month=12, net=90.0, gross=100.0, tax=10.0),
@@ -44,16 +44,14 @@ def test_summarize_with_rows_uses_estimated_annual_net() -> None:
         _record(year=2026, month=2, net=180.0, gross=200.0, tax=10.0),
     ]
 
-    # 360 annual gross -> 10% withholding => 324 net annual => 27 monthly avg
-    rows = [SimpleNamespace(annual_income=120.0), SimpleNamespace(annual_income=240.0)]
-    summary = service.summarize(records=records, ytd_year=2026, rows=rows)
+    summary = service.summarize(records=records, ytd_year=2026)
 
     assert summary.total_net_usd == 360.0
     assert summary.ytd_year == 2026
     assert summary.ytd_net_usd == 270.0
     assert summary.best_year == 2026
     assert summary.best_year_net == 270.0
-    assert summary.avg_monthly_net == 27.0
+    assert summary.avg_monthly_net == 120.0
     assert summary.month_count == 3
 
 

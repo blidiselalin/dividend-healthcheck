@@ -265,12 +265,6 @@ def test_late_price_refresh_cannot_restore_a_closed_holding(risk_portfolio, monk
     assert summary.risk_items == summary.dividend_items == summary.opportunity_items == []
 
 
-def test_portfolio_details_view_imports_refresh_portfolio_risks() -> None:
-    import ui.portfolio_details_view as view
-
-    assert callable(view.refresh_portfolio_risks)
-
-
 def test_monitor_include_news_only_for_risk_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
     attention = PortfolioAttentionService()
     monitor = PortfolioRiskMonitorService(attention=attention)

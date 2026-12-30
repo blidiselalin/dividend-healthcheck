@@ -9,23 +9,31 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from dataclasses import dataclass, replace
-from datetime import date
+from dataclasses import dataclass, field, replace
+from datetime import date, datetime, timezone
 from html import escape
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from services.clear_dividend_risk import (
+    ALERT_COMPANY_INCOME_CONCENTRATION,
+    ALERT_SECTOR_INCOME_CONCENTRATION,
+    EARNINGS_PAYOUT_HIGH_MIN_PCT,
     METHODOLOGY_VERSION,
     MIN_DIVIDEND_GROWTH_YEARS,
+    SIGNAL_DIVIDEND_CUT_MAJOR,
+    SIGNAL_YIELD_CHANNEL_ZONE,
+    SIGNAL_YIELD_TRAP,
     ConcentrationLevel,
     ConfidenceLevel,
     DividendGrowthStreak,
     DividendRiskAlert,
+    DividendRiskEvidence,
     HoldingDividendRiskAssessment,
     PortfolioDividendIncomeRisk,
     PortfolioHoldingIncomeInput,
     RiskLevel,
     RiskSignal,
+    SecurityType,
     assess_holding_dividend_risk,
     assess_holdings_dividend_risk,
     assess_portfolio_dividend_income_risk,
@@ -34,9 +42,21 @@ from services.clear_dividend_risk import (
     dividend_history_alerts,
     evidence_from_stock_data,
     evidence_from_stock_document,
-    load_risk_evidence_batch,
+    load_risk_documents,
     with_yield_channel,
 )
+from services.company_risk import CompanyRiskAlert, assess_company_risk
+from services.portfolio_news_alerts import (
+    HoldingNewsAlert,
+    PortfolioNewsScan,
+    PriceDropAlert,
+    is_recent_news_article,
+    material_price_drops,
+)
+from ui.session_keys import PORTFOLIO_NEWS_SCAN_KEY
+
+if TYPE_CHECKING:
+    from streamlit.delta_generator import DeltaGenerator
 
 DISCLAIMER = (
     "Dividend sustainability is an educational research indicator based on "
@@ -76,8 +96,6 @@ def assess_holding_for_ui(
     elif stock is not None:
         evidence = evidence_from_stock_data(stock)
     else:
-        from services.clear_dividend_risk import DividendRiskEvidence, SecurityType
-
         evidence = DividendRiskEvidence(
             symbol=symbol_u or "UNKNOWN",
             security_type=SecurityType.UNKNOWN,
@@ -135,7 +153,7 @@ def evidence_table_rows(
             detail = f"{detail} (threshold: {signal.threshold_description})"
         if signal.observed_value is not None:
             detail = f"{detail} · observed={signal.observed_value}"
-        rows.append((f"Signal · {signal.code}", detail))
+        rows.append((f"Signal · {signal.severity.title()}", detail))
 
     observed = assessment.observed_values or {}
     for key in (
@@ -193,7 +211,7 @@ def resolve_estimated_annual_income(
 def format_income(amount: float | None) -> str:
     if amount is None:
         return "Not available"
-    return f"${amount:,.0f}"
+    return f"${amount:,.2f}"
 
 
 def _render_evidence_expander(
@@ -231,6 +249,7 @@ def render_holding_clear_dividend_risk(
     *,
     stock: Any | None = None,
     vector_doc: Any | None = None,
+    yield_channel: Any | None = None,
     estimated_annual_income: float | None = None,
     assessment: HoldingDividendRiskAssessment | None = None,
     show_income: bool = True,
@@ -254,6 +273,7 @@ def render_holding_clear_dividend_risk(
         symbol=symbol_u,
         stock=stock,
         vector_doc=vector_doc,
+        yield_channel=yield_channel,
     )
 
     portfolio_rows = st.session_state.get("portfolio_details_rows")
@@ -285,25 +305,38 @@ def render_holding_clear_dividend_risk(
     if show_income:
         metric_items.append(
             (
-                "Est. annual income (holding)",
+                "Est. annual dividends for this holding",
                 format_income(income),
-                "From portfolio shares × dividend — not risk-adjusted",
+                "Gross USD · current shares × annual dividend rate",
                 True,
             )
         )
     observed = result.observed_values or {}
-    metric_items.extend(
-        [
+    if observed.get("security_type") == SecurityType.REIT.value:
+        affo = observed.get("affo_payout_ratio")
+        metric_items.append(
+            (
+                "AFFO / FFO payout",
+                _fmt_pct(affo if affo is not None else observed.get("ffo_payout_ratio")),
+                "Dividend coverage based on reported REIT funds from operations",
+                False,
+            )
+        )
+    elif observed.get("security_type") != SecurityType.BANK_INSURER.value:
+        metric_items.append(
             (
                 "FCF payout",
                 _fmt_pct(observed.get("fcf_payout_ratio")),
-                f"High ≥ {result.threshold_descriptions.get('fcf_payout_high_min_pct', '90%')}",
+                "A single cash-flow shortfall needs corroborating evidence for High",
                 False,
-            ),
+            )
+        )
+    metric_items.extend(
+        [
             (
                 "Earnings payout",
                 _fmt_pct(observed.get("earnings_payout_ratio")),
-                f"High ≥ {result.threshold_descriptions.get('earnings_payout_high_min_pct', '90%')}",
+                f"Above {EARNINGS_PAYOUT_HIGH_MIN_PCT:.0f}% signals an earnings shortfall",
                 False,
             ),
             (
@@ -357,6 +390,10 @@ def render_holding_clear_dividend_risk(
         for message in reasons:
             st.markdown(f"- {message}")
 
+    _render_yield_history(result)
+    if vector_doc is not None and (company_risk := assess_company_risk(vector_doc)) is not None:
+        with st.expander("Reported company risks"):
+            _render_company_alert(company_risk)
     _render_evidence_expander(result, key_suffix=symbol_u or "unknown")
     render_disclaimer_banner(DISCLAIMER)
     return result
@@ -410,6 +447,9 @@ class PortfolioClearRiskView:
     alerts: tuple[DividendRiskAlert, ...] = ()
     history_alerts: tuple[HoldingDividendAlerts, ...] = ()
     dividend_growers: tuple[DividendGrowthStreak, ...] = ()
+    price_alerts: dict[str, tuple[PriceDropAlert, ...]] = field(default_factory=dict)
+    company_alerts: dict[str, CompanyRiskAlert] = field(default_factory=dict)
+    priority_by_symbol: dict[str, str] = field(default_factory=dict)
 
 
 def _history_alert_priority(alert: DividendRiskAlert) -> tuple[int, float]:
@@ -494,7 +534,20 @@ def build_portfolio_clear_dividend_risk(
         for symbol in symbols
         if (doc := _lookup_cached(vector_docs, symbol)) is not None
     }
-    evidence_by_symbol = load_risk_evidence_batch(symbols, documents=cached_docs)
+    documents = load_risk_documents(symbols, documents=cached_docs)
+    evidence_by_symbol = {
+        symbol: evidence_from_stock_document(doc) for symbol, doc in documents.items()
+    }
+    price_alerts = {
+        symbol: drops
+        for symbol, doc in documents.items()
+        if (drops := material_price_drops(getattr(doc, "price_history", None) or (), today=today))
+    }
+    company_alerts = {
+        symbol: alert
+        for symbol, doc in documents.items()
+        if (alert := assess_company_risk(doc, today=today)) is not None
+    }
     for symbol in symbols:
         if symbol in evidence_by_symbol:
             continue
@@ -502,8 +555,6 @@ def build_portfolio_clear_dividend_risk(
         if stock is not None:
             evidence_by_symbol[symbol] = evidence_from_stock_data(stock)
         else:
-            from services.clear_dividend_risk import DividendRiskEvidence, SecurityType
-
             evidence_by_symbol[symbol] = DividendRiskEvidence(
                 symbol=symbol,
                 security_type=SecurityType.UNKNOWN,
@@ -592,6 +643,8 @@ def build_portfolio_clear_dividend_risk(
         alerts=alerts,
         history_alerts=tuple(history_alerts),
         dividend_growers=tuple(growers),
+        price_alerts=price_alerts,
+        company_alerts=company_alerts,
     )
 
 
@@ -601,15 +654,15 @@ def portfolio_income_metric_items(
     """Headline metrics for the Dividend income risk strip (keep high-level)."""
     items: list[tuple[str, str, str] | tuple[str, str, str, bool]] = [
         (
-            "Estimated annual income",
+            "Est. annual dividends",
             format_income(portfolio.total_estimated_annual_income),
-            "Sum of holding estimates — not risk-adjusted",
+            "Gross USD · next 12 months · available rates",
             True,
         ),
         (
-            "Income to watch",
+            "Est. annual dividends to review",
             format_income(portfolio.income_elevated_risk),
-            f"{portfolio.income_elevated_share_pct:.0f}% on Monitor or High",
+            f"Gross USD on Monitor or High · {portfolio.income_elevated_share_pct:.1f}% of estimates",
             True,
         ),
         (
@@ -701,29 +754,30 @@ def _render_watch_holding_buttons(
                 set_holding_selection(symbol, nav_tickers=nav_tickers)
 
 
-def _render_high_value_alerts(alerts: Sequence[DividendRiskAlert]) -> None:
+def _render_high_value_alerts(
+    alerts: Sequence[DividendRiskAlert], *, include_holding_alerts: bool
+) -> None:
     import streamlit as st
 
     from ui.design_system import render_status_badge
 
-    if not alerts:
+    concentration_codes = {ALERT_COMPANY_INCOME_CONCENTRATION, ALERT_SECTOR_INCOME_CONCENTRATION}
+    high_alerts = [
+        alert
+        for alert in alerts
+        if alert.severity == "high"
+        and (include_holding_alerts or alert.code in concentration_codes)
+    ]
+    if not high_alerts:
         return
 
-    st.markdown("**Alerts worth a look**")
+    st.markdown("**High portfolio alerts**")
     st.caption(
         "Educational flags only — not buy, sell, or hold advice. "
         "Concentration alerts need yield above 6%."
     )
-    for alert in alerts:
-        if alert.code in {
-            "ALERT_COMPANY_INCOME_CONCENTRATION",
-            "ALERT_SECTOR_INCOME_CONCENTRATION",
-        }:
-            badge = "High concentration"
-        elif alert.severity == "high":
-            badge = "High observed risk"
-        else:
-            badge = "Monitor"
+    for alert in high_alerts:
+        badge = "High concentration" if alert.code in concentration_codes else "High observed risk"
         cols = st.columns([1, 4])
         with cols[0]:
             render_status_badge(badge)
@@ -859,6 +913,303 @@ def _render_dividend_growers(growers: Sequence[DividendGrowthStreak]) -> None:
         )
 
 
+def _render_grok_alert_scan() -> None:
+    import streamlit as st
+
+    from services.background_jobs import list_jobs
+    from services.deferred_startup import JOB_PORTFOLIO_NEWS_ALERTS, schedule_portfolio_news_alerts
+
+    jobs = [job for job in list_jobs() if job.kind == JOB_PORTFOLIO_NEWS_ALERTS]
+    job = jobs[-1] if jobs else None
+    running = job is not None and job.status in {"queued", "running"}
+
+    @st.dialog("Confirm paid Grok AI scan")
+    def _confirm_scan() -> None:
+        st.warning("Cursor meters model usage by token and may charge the account tied to the key.")
+        st.write(
+            "This sends holding tickers, recent public headlines, and available financial "
+            "and yield-channel summaries to Cursor for review by Grok."
+        )
+        confirm, cancel = st.columns(2)
+        if confirm.button("Run paid scan", key="confirm_portfolio_news_scan", type="primary"):
+            if schedule_portfolio_news_alerts():
+                st.rerun()
+            st.info("A news scan is already running or the portfolio is currently updating.")
+        if cancel.button("Cancel", key="cancel_portfolio_news_scan"):
+            st.rerun()
+
+    st.caption("Cursor usage charges may apply.")
+    if st.button(
+        "Run Grok AI scan (paid)",
+        key="scan_portfolio_news",
+        help="Uses the Cursor API key saved in Admin.",
+        disabled=running,
+    ):
+        _confirm_scan()
+    if job is not None and running:
+        st.progress(job.progress, text=job.message or "Checking headlines…")
+    elif job is not None and job.status == "error":
+        st.warning("Could not complete the scan. Check the Cursor configuration or try again.")
+
+
+def _render_portfolio_alerts(
+    nav_tickers: list[str],
+    assessments: Mapping[str, HoldingDividendRiskAssessment],
+    high_history_alerts: Sequence[HoldingDividendAlerts],
+    *,
+    price_alerts: Mapping[str, tuple[PriceDropAlert, ...]] | None = None,
+    company_alerts: Mapping[str, CompanyRiskAlert] | None = None,
+    allow_grok: bool,
+) -> dict[str, str]:
+    import streamlit as st
+
+    from db.cursor_alert_credentials import cursor_alerts_configured
+    from ui.portfolio_home import set_holding_selection
+
+    st.subheader("Needs attention")
+    if not nav_tickers:
+        st.caption("No open holdings to check.")
+        return {}
+
+    symbols = set(nav_tickers)
+    now = datetime.now(timezone.utc)
+    grok_enabled = allow_grok and cursor_alerts_configured()
+    report = st.session_state.get(PORTFOLIO_NEWS_SCAN_KEY) if grok_enabled else None
+    reviewed: list[HoldingNewsAlert] = []
+    if isinstance(report, PortfolioNewsScan):
+        reviewed = [item for item in report.holdings if item.symbol in symbols]
+    news_by_symbol = {item.symbol: item for item in reviewed if item.current_risk_event(now=now)}
+
+    high_risk = {
+        symbol: risk
+        for symbol, risk in assessments.items()
+        if symbol in symbols and risk.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    }
+    payout_alerts = {
+        holding.symbol: holding.alerts
+        for holding in high_history_alerts
+        if holding.symbol in symbols
+    }
+    price_by_symbol = {
+        symbol: drops
+        for symbol, drops in (price_alerts or {}).items()
+        if symbol in symbols and drops
+    }
+    company_by_symbol = {
+        symbol: alert for symbol, alert in (company_alerts or {}).items() if symbol in symbols
+    }
+    flagged = (
+        high_risk.keys()
+        | payout_alerts.keys()
+        | news_by_symbol.keys()
+        | price_by_symbol.keys()
+        | company_by_symbol.keys()
+    )
+    critical = {
+        symbol
+        for symbol, item in news_by_symbol.items()
+        if item.risk_event is not None and item.risk_event.is_critical
+    }
+
+    def priority(symbol: str) -> tuple[bool, int, str]:
+        news = news_by_symbol.get(symbol)
+        risk = assessments.get(symbol) if symbol in high_risk or symbol in payout_alerts else None
+        published = news.cited_articles[0].published_at if news is not None else None
+        if published is not None:
+            evidence_date = published.date()
+        elif risk is not None:
+            evidence_date = risk.data_as_of
+            if symbol in payout_alerts:
+                evidence_date = risk.dividend_history_through or evidence_date
+        else:
+            evidence_date = None
+        price = price_by_symbol.get(symbol)
+        company = company_by_symbol.get(symbol)
+        company_date = company.period_end if company is not None else None
+        rank_date = max(
+            evidence_date or date.min,
+            price[0].as_of if price else date.min,
+            company_date or date.min,
+        )
+        return (symbol not in critical, -rank_date.toordinal(), symbol)
+
+    ordered_symbols = sorted(flagged, key=priority)
+    priority_by_symbol = {
+        symbol: "Critical" if symbol in critical else "High" for symbol in ordered_symbols
+    }
+    if ordered_symbols:
+        st.caption(f"{len(critical)} Critical · {len(flagged) - len(critical)} High")
+        preview_count = max(len(critical), 3)
+        if len(ordered_symbols) > preview_count and not st.toggle(
+            f"Show all {len(ordered_symbols)} alerts", key="home_show_all_priority_alerts"
+        ):
+            ordered_symbols = ordered_symbols[:preview_count]
+    else:
+        st.caption("No Critical or High alerts for individual holdings in the available data.")
+
+    for symbol in ordered_symbols:
+        news = news_by_symbol.get(symbol)
+        event = news.risk_event if news is not None else None
+        cuts = payout_alerts.get(symbol, ())
+        drops = price_by_symbol.get(symbol, ())
+        company = company_by_symbol.get(symbol)
+        risk = high_risk.get(symbol)
+        if event is not None:
+            reason = event.value.capitalize()
+        elif cuts:
+            reason = cuts[0].title
+        elif risk is not None and any(
+            signal.code == SIGNAL_DIVIDEND_CUT_MAJOR and signal.severity == "high"
+            for signal in risk.risk_signals
+        ):
+            reason = "Dividend cut"
+        elif company is not None:
+            reason = company.reasons[0]
+        elif risk is not None and any(
+            signal.code == SIGNAL_YIELD_TRAP for signal in risk.risk_signals
+        ):
+            reason = "Possible yield trap"
+        elif drops:
+            reason = f"Price down {drops[0].decline_pct:.1f}% over {drops[0].session_window}"
+        else:
+            reason = "Dividend sustainability risk"
+        severity = priority_by_symbol[symbol]
+
+        with st.expander(f"{severity} · {symbol} · {reason}"):
+            if news is not None:
+                _render_news_sources(news, now=now)
+
+            if company is not None:
+                _render_company_alert(company, primary_reason=reason)
+            if cuts:
+                st.caption("Market library · Dividend history")
+                for alert in cuts:
+                    st.text(alert.message)
+            if risk is not None:
+                signals = [
+                    signal.message
+                    for signal in risk.risk_signals
+                    if signal.severity == "high"
+                    and (not cuts or signal.code != SIGNAL_DIVIDEND_CUT_MAJOR)
+                ]
+                if signals:
+                    period = (
+                        f"Reporting period {format_as_of(risk.fundamentals_period_end)}"
+                        if risk.fundamentals_period_end is not None
+                        else "Reporting period unavailable"
+                    )
+                    st.caption(f"Market library · Dividend risk · {period}")
+                    for message in signals[:3]:
+                        st.text(message)
+            if drops:
+                st.caption(
+                    f"Market library · Adjusted closes through {format_as_of(drops[0].as_of)}"
+                )
+                for drop in drops:
+                    st.text(
+                        f"Down {drop.decline_pct:.1f}% over {drop.session_window} "
+                        f"from {format_as_of(drop.start_date)} "
+                        f"(alert threshold {drop.threshold_pct:g}%)."
+                    )
+            if (assessment := assessments.get(symbol)) is not None:
+                _render_yield_history(assessment)
+            if st.button(f"Open {symbol} holding", key=f"news_alert_holding_{symbol}"):
+                set_holding_selection(symbol, nav_tickers=nav_tickers)
+
+    if grok_enabled:
+        _render_grok_alert_scan()
+        if isinstance(report, PortfolioNewsScan):
+            if reviewed:
+                completed = sum(item.reviewed or item.risk_event is not None for item in reviewed)
+                st.caption(
+                    f"Last Grok scan {report.checked_at:%b %d, %Y %H:%M} UTC "
+                    f"· Articles reviewed for {completed} of {len(reviewed)} current holdings"
+                )
+            if report.provider_error:
+                st.warning("Grok could not review every holding.")
+    return priority_by_symbol
+
+
+def _render_yield_history(assessment: HoldingDividendRiskAssessment) -> None:
+    import streamlit as st
+
+    for signal in assessment.risk_signals:
+        if signal.code == SIGNAL_YIELD_CHANNEL_ZONE:
+            st.caption(signal.message)
+            break
+
+
+def _render_news_sources(
+    review: HoldingNewsAlert, *, now: datetime, include_recent: bool = False
+) -> bool:
+    import streamlit as st
+
+    event = review.current_risk_event(now=now)
+    sources = review.articles if include_recent else review.cited_articles
+    articles = [article for article in sources if is_recent_news_article(article, now=now)]
+    if not articles:
+        return False
+    if event is not None:
+        sentiment = f" · {review.sentiment.title()} sentiment" if review.sentiment else ""
+        st.caption(f"Grok news review · {event.value.capitalize()}{sentiment}")
+        if review.summary:
+            st.text(review.summary)
+        if review.evidence_quote:
+            st.text(review.evidence_quote)
+    elif review.risk_event is not None:
+        st.caption("The source for the previous alert is outside the current news window.")
+    elif review.reviewed:
+        st.caption("Grok found no priority event in the current reviewed articles.")
+    else:
+        st.caption("Recent articles · Grok review incomplete")
+
+    cited = review.cited_articles if event is not None else ()
+    # In the full stock view, lead with the sources that directly support the alert.
+    articles.sort(key=lambda article: article not in cited)
+    for index, article in enumerate(articles, start=1):
+        source = f"{article.source} · {article.published_at:%d %b %Y}"
+        if article in cited and include_recent:
+            source += " · Alert source"
+        st.caption(source)
+        st.text(article.title)
+        if article.url:
+            st.link_button(f"Read {review.symbol} source {index}", article.url)
+    return True
+
+
+def render_holding_news_review(symbol: str) -> bool:
+    """Reuse recent articles from the current portfolio scan in a holding's news tab."""
+    import streamlit as st
+
+    report = st.session_state.get(PORTFOLIO_NEWS_SCAN_KEY)
+    if not isinstance(report, PortfolioNewsScan):
+        return False
+    review = next((item for item in report.holdings if item.symbol == symbol.upper()), None)
+    if review is None:
+        return False
+    from db.cursor_alert_credentials import cursor_alerts_configured
+
+    if not cursor_alerts_configured():
+        return False
+    return _render_news_sources(review, now=datetime.now(timezone.utc), include_recent=True)
+
+
+def _render_company_alert(alert: CompanyRiskAlert, *, primary_reason: str | None = None) -> None:
+    import streamlit as st
+
+    period = (
+        f"Reporting period {format_as_of(alert.period_end)}"
+        if alert.period_end is not None
+        else "Reporting period unavailable"
+    )
+    st.caption(f"Market library · Company fundamentals · {period}")
+    for reason in alert.reasons:
+        if reason != primary_reason:
+            st.text(reason)
+    for evidence in alert.evidence:
+        st.text(evidence)
+
+
 def render_portfolio_clear_dividend_risk(
     rows: Sequence[Any],
     *,
@@ -867,8 +1218,9 @@ def render_portfolio_clear_dividend_risk(
     stock_by_symbol: Mapping[str, Any] | None = None,
     yield_channels: Mapping[str, Any] | None = None,
     compact: bool = False,
+    priority_container: DeltaGenerator | None = None,
 ) -> PortfolioClearRiskView | None:
-    """Home / Dividend Income portfolio Clear Dividend Risk summary."""
+    """Render the risk evidence and, on Home, place priority alerts at the top."""
     from collections import Counter
 
     import pandas as pd
@@ -900,32 +1252,62 @@ def render_portfolio_clear_dividend_risk(
         cached_channels = st.session_state.get("portfolio_yield_cache") or {}
         yield_channels = cached_channels if isinstance(cached_channels, dict) else {}
 
+    demo = is_demo_session()
     view = build_portfolio_clear_dividend_risk(
         rows,
         vector_docs=vector_docs,
         stock_by_symbol=stock_by_symbol,
         yield_channels=yield_channels,
-        open_symbols=None if is_demo_session() else open_portfolio_symbols(),
+        open_symbols=None if demo else open_portfolio_symbols(),
     )
     portfolio = view.portfolio
     nav_tickers = [row.symbol for row in view.table_rows]
+    high_history_alerts = tuple(
+        HoldingDividendAlerts(holding.symbol, high_alerts)
+        for holding in view.history_alerts
+        if (high_alerts := tuple(alert for alert in holding.alerts if alert.severity == "high"))
+    )
 
-    with st.expander("Dividend alerts", expanded=bool(view.history_alerts)):
-        if view.history_alerts:
-            st.caption(
-                "Payout decreases rank first, followed by overdue updates, "
-                "no increase in 12 months, and slower growth."
+    if compact:
+        with priority_container if priority_container is not None else nullcontext():
+            priorities = _render_portfolio_alerts(
+                nav_tickers,
+                view.assessments,
+                high_history_alerts,
+                price_alerts=view.price_alerts,
+                company_alerts=view.company_alerts,
+                allow_grok=not demo,
             )
-            render_html(_dividend_alert_table_markup(view.history_alerts))
-        else:
-            st.caption("No alerts in the available dividend history.")
+            _render_high_value_alerts(view.alerts, include_holding_alerts=False)
+            if (
+                not demo
+                and not yield_channels
+                and not st.session_state.get("portfolio_analysis_ready")
+                and any((getattr(row, "annual_income", None) or 0) > 0 for row in rows)
+            ):
+                from services.deferred_startup import trigger_yield_preload
+
+                st.button(
+                    "Load yield history",
+                    key="home_load_risk_yield_history",
+                    help="Build yield channels from saved market data in the background.",
+                    on_click=trigger_yield_preload,
+                    kwargs={"allow_library_backfill": False},
+                )
+        view = replace(view, priority_by_symbol=priorities)
+    else:
+        with st.expander("High dividend history alerts", expanded=bool(high_history_alerts)):
+            if high_history_alerts:
+                st.caption("Largest regular payout reductions first.")
+                render_html(_dividend_alert_table_markup(high_history_alerts))
+            else:
+                st.caption("No high alerts in the available dividend history.")
 
     _render_dividend_growers(view.dividend_growers)
 
     render_home_panel(
         "Dividend income risk",
-        "Quick view of which holdings need a closer look. "
-        "Coverage and cuts drive risk; yield-channel zones add valuation context. "
+        "Review payout coverage, dividend cuts, and sustained shifts in trailing yield. "
         f"Research only · methodology {METHODOLOGY_VERSION}.",
         portfolio_income_metric_items(portfolio)[1:3]
         if compact
@@ -965,7 +1347,8 @@ def render_portfolio_clear_dividend_risk(
         else "—"
     )
     _render_concentration_summary(portfolio, zone_summary=zone_summary)
-    _render_high_value_alerts(view.alerts)
+    if not compact:
+        _render_high_value_alerts(view.alerts, include_holding_alerts=True)
 
     if not view.table_rows:
         st.info("No open holdings with dividend-risk assessments yet.")
@@ -987,8 +1370,12 @@ def render_portfolio_clear_dividend_risk(
             column_config={
                 "Holding": st.column_config.TextColumn(width="small"),
                 "Company": st.column_config.TextColumn(width="medium"),
-                "Est. annual income": st.column_config.NumberColumn(format="$%.0f"),
-                "Share of income %": st.column_config.NumberColumn(format="%.1f%%"),
+                "Est. annual income": st.column_config.NumberColumn(
+                    "Est. annual gross USD", format="$%.2f"
+                ),
+                "Share of income %": st.column_config.NumberColumn(
+                    "Share of est. income %", format="%.1f%%"
+                ),
                 "Sustainability": st.column_config.TextColumn(width="medium"),
                 "Confidence": st.column_config.TextColumn(width="small"),
                 "Yield zone": st.column_config.TextColumn(width="small"),

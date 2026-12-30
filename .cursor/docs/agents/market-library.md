@@ -1,39 +1,20 @@
-# Market library pipeline (agent deep dive)
+# Shared market library
 
-One shared library, three layers. Legacy Chroma stored time series inside each document; Postgres splits them.
+Read company data through `services.shared_market_db`. Market refresh, enrichment, and backfill jobs use `data_ingestion.stock_enricher.create_stock_enricher()`. The shared library holds `stock_documents` and normalized price and dividend history. Reads assemble the document and available history for the ticker.
 
-```
-Legacy Chroma / fallback_store.json
-        │  migrate_to_cloud_sql.py / auto_import_market_library.py
-        ▼
-stock_documents          ← aggregated fundamentals (JSONB + indexed columns)
-        │  enrich / backfill / hourly update (yfinance)
-        │  add_documents() dual-writes history arrays in JSONB
-        ▼
-stock_price_history      ← daily OHLCV (yield charts)
-stock_dividend_history   ← ex-date payments (yield charts, monthly exposure)
-```
+## Dividend dates and forecasts
 
-## Commands
+`services.dividend_payment_dates` enriches payment dates from market records. Massive and Alpha Vantage are optional US calendar feeds configured with `MASSIVE_API_KEY` and `ALPHA_VANTAGE_API_KEY`. The adapters cache results and limit requests. Explicit **Sync dividends** can fetch configured sources. Portfolio views read saved data and available cached dates.
 
-| Step | When | Command |
-|------|------|---------|
-| 1. Schema | Every deploy / container start | `python -m db --migrate` |
-| 2. Legacy import | One-time if `/data/vectordb` exists | `./scripts/update_cloud_docker.sh --migrate-files` |
-| 3. S&P populate | Empty library or refresh | `ingest_data.py --ensure-sp500 --enrich-existing` |
-| 4. History enrich | Thin rows (<252 prices or <4 dividends) | `ingest_data.py --backfill-history --backfill-limit 120` |
-| 5. JSONB → tables | Tables lag JSONB | `ingest_data.py --sync-history-tables` (repeat until synced=0) |
+`services.portfolio_dividend_calendar` builds open-holding payment schedules and market projections. The calendar reconciliation matches broker events to avoid counting the same payment twice. [Portfolio cash views](portfolio-ui.md#analysis-views)
 
-**Automatic on container start:** schema migrate → auto Chroma import → sync up to **250 pending** symbols.
+## Maintenance
 
-**Admin UI:** Sidebar → **Sync history tables** (background job).
+| Task | Command |
+| --- | --- |
+| Populate or enrich the library | `python ingest_data.py --ensure-sp500 --enrich-existing` |
+| Backfill thin price or dividend history | `python ingest_data.py --backfill-history --backfill-limit 120` |
+| Fill normalized history from document data | `python ingest_data.py --sync-history-tables` |
+| Import an archived market library | `./scripts/update_cloud_docker.sh --no-pull --migrate-files` |
 
-**Runtime reads:** `get_by_symbol()` merges `stock_documents` with history tables (prefers tables when richer).
-
-**Post-import history sync** in `import_legacy_market_library()` is best-effort — failures must not abort the import.
-
-## Agent discipline
-
-- Read via `services.shared_market_db` — do not add new Chroma paths or local JSON runtime stores.
-- Enrich via `create_stock_enricher()` — do not wire raw yfinance calls in UI or new one-off services.
-- Backfill/sync scripts already exist (`ingest_data.py`, admin UI) — extend them instead of duplicate CLI tools.
+PostgreSQL deployments run shared price refresh and thin-history jobs by default. Configure the intervals in [`.env.example`](../../../.env.example). The container applies migrations at startup and can import archived Chroma data and sync pending history. [Storage ownership](storage.md)

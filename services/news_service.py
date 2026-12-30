@@ -346,9 +346,13 @@ class NewsService:
                     title = content.get("title", "")
                     summary = content.get("summary", content.get("description", ""))
                     pub_date_str = content.get("pubDate", "")
-                    url = item.get("clickThroughUrl", {}).get("url", "") or item.get(
-                        "canonicalUrl", {}
-                    ).get("url", "")
+                    link = (
+                        content.get("canonicalUrl")
+                        or content.get("clickThroughUrl")
+                        or item.get("canonicalUrl")
+                        or item.get("clickThroughUrl")
+                    )
+                    url = link.get("url") if isinstance(link, dict) else item.get("link")
                     provider = content.get("provider", {}).get("displayName", "") or item.get(
                         "provider", {}
                     ).get("displayName", "Yahoo Finance")

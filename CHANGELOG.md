@@ -1,24 +1,27 @@
 # Changelog
 
-This file records the current release candidate. No version has been tagged or published.
-
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project aims to follow [Semantic Versioning](https://semver.org/) with
 explicit prerelease labels for public alpha builds.
 
 ## [Unreleased]
 
+### Added
+
+- Home shows portfolio standing, searchable positions, and Critical and High alerts with holding-level evidence.
+- Sustained yield pressure and company fundamentals inform alerts. The optional paid Cursor/Grok review adds recent articles with dated links.
+- Portfolio growth compares regular payouts and the business results of current holdings.
+- Optional Massive and Alpha Vantage feeds supplement US dividend calendars.
+
+### Changed
+
+- Dividend Income separates a 12-month calendar and forecast from posted broker cash. Posted cash groups year-to-date receipts by ticker and includes sold positions.
+- Payout growth uses comparable completed years and shows year-to-date payouts separately.
+
 ### Fixed
 
-- Docker Compose now mounts Streamlit secrets and requires authentication before portfolio access.
-- The yield-history test fixture keeps dividend dates inside the generated price-history window.
-
-### Scope
-
-- Full run-dated S&P 500 constituent snapshots and complete market-history coverage are deferred to a later alpha.
-- Yahoo portfolio-level month-by-month dividend reconciliation is deferred until a dated transaction/receipt ledger is available.
-
-See [the alpha release plan](docs/releases/ALPHA_RELEASE_PLAN.md) for current validation gates and boundaries.
+- Hosted Compose mounts Streamlit secrets and requires authentication for portfolio access.
+- Matching broker receipts, IBKR accruals, and market estimates are reconciled to avoid duplicate payments in the calendar.
 
 ## [0.1.0-alpha.1] — 2026-11-23
 

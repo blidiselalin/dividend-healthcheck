@@ -143,3 +143,27 @@ def test_analyze_article_sentiment_from_keywords() -> None:
 
     assert service._analyze_article_sentiment(positive) == "positive"
     assert service._analyze_article_sentiment(negative) == "negative"
+
+
+def test_yahoo_news_uses_link_from_article_content(monkeypatch) -> None:
+    from datetime import timezone
+    from types import SimpleNamespace
+
+    link = "https://example.com/dividends"
+    ticker = SimpleNamespace(
+        info={},
+        news=[
+            {
+                "content": {
+                    "title": "Coca-Cola updates its dividend",
+                    "pubDate": datetime.now(timezone.utc).isoformat(),
+                    "provider": {"displayName": "Newswire"},
+                    "canonicalUrl": {"url": link},
+                }
+            }
+        ],
+    )
+    monkeypatch.setattr("services.news_service.yf.Ticker", lambda symbol: ticker)
+    monkeypatch.setattr("services.news_service.FEEDPARSER_AVAILABLE", False)
+    summary = NewsService().fetch_news_summary("KO")
+    assert [article.url for article in summary.articles] == [link]

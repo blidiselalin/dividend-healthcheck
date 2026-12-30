@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import date, timedelta
 from math import isclose, isfinite
@@ -20,7 +21,7 @@ from data_ingestion.portfolio_store import PortfolioHolding
 
 if TYPE_CHECKING:
     from data_ingestion.dividend_income_store import MonthlyNetDividend
-    from data_ingestion.dividend_receipt_store import DividendReceiptStore
+    from data_ingestion.dividend_receipt_store import BrokerDividendSchedule, DividendReceiptStore
     from data_ingestion.models import StockDocument
     from services.portfolio_analysis_preload import PortfolioAnalysisPreload
     from services.portfolio_details_service import PortfolioDetailRow
@@ -46,6 +47,42 @@ class MonthDividendCash:
     payer_count: int
     source: str
     net_is_estimate: bool = False
+
+
+@dataclass(frozen=True)
+class PostedDividendPayer:
+    """Year-to-date posted cash from one ticker, across imported accounts."""
+
+    symbol: str
+    gross_usd: float
+    net_usd: float
+    entries: int
+    last_payment: date
+
+
+@dataclass(frozen=True)
+class DividendIncomeHistory:
+    """Monthly figures with separate bases for cash, accruals, and estimates."""
+
+    received: list[MonthlyNetDividend]
+    accrued: list[MonthlyNetDividend]
+    estimated: list[MonthlyNetDividend]
+    stored: list[MonthlyNetDividend]
+    posted_payers_ytd: tuple[PostedDividendPayer, ...] = ()
+
+
+def latest_broker_statement_through(
+    schedules: Sequence[BrokerDividendSchedule], *, as_of: date
+) -> date | None:
+    """Report the latest imported statement coverage available by the reference date."""
+    return max(
+        (
+            min(schedule.period_end, as_of)
+            for schedule in schedules
+            if schedule.period_start <= as_of
+        ),
+        default=None,
+    )
 
 
 def resolve_dividend_documents(
@@ -186,6 +223,35 @@ def matches_posted_dividend(
     )
 
 
+def unposted_broker_accruals(
+    payments: Sequence[DividendReceipt], posted: Sequence[DividendReceipt]
+) -> list[DividendReceipt]:
+    """Keep broker accruals whose cash has yet to be posted to the same account."""
+    posted_by_symbol: dict[str, list[DividendReceipt]] = defaultdict(list)
+    for receipt in posted:
+        posted_by_symbol[receipt.symbol].append(receipt)
+    return [
+        payment
+        for payment in payments
+        if not any(
+            (
+                not actual.broker_account
+                or not payment.broker_account
+                or actual.broker_account == payment.broker_account
+            )
+            and (
+                actual.pay_date == payment.pay_date
+                or actual.ex_date == payment.ex_date
+                or (
+                    abs((actual.pay_date - payment.pay_date).days) <= 7
+                    and isclose(actual.per_share_usd, payment.per_share_usd, abs_tol=0.0001)
+                )
+            )
+            for actual in posted_by_symbol.get(payment.symbol, ())
+        )
+    ]
+
+
 def completed_dividend_estimates(  # noqa: C901
     *,
     receipts: DividendReceiptStore,
@@ -195,10 +261,13 @@ def completed_dividend_estimates(  # noqa: C901
     detail: PortfolioHoldingDetailService | None,
     through: date,
     since: date = date.min,
+    accruals_through: date | None = None,
+    schedules: Sequence[BrokerDividendSchedule] | None = None,
 ) -> list[DividendReceipt]:
-    """Use broker schedules first and market history for remaining uncovered dates."""
+    """Reconcile completed estimates and optional later accruals with posted cash."""
     latest_posted = max((receipt.pay_date for receipt in posted), default=date.min)
-    schedules = receipts.list_broker_dividend_schedules()
+    if schedules is None:
+        schedules = receipts.list_broker_dividend_schedules()
     active_symbols = {holding.symbol for holding in holdings}
     posted_periods = {(receipt.pay_date.year, receipt.pay_date.month) for receipt in posted}
     posted_by_symbol: dict[str, list[DividendReceipt]] = defaultdict(list)
@@ -231,20 +300,14 @@ def completed_dividend_estimates(  # noqa: C901
 
     broker_payments = [payment for schedule in schedules for payment in schedule.payments]
     broker_keys = {(item.symbol, item.ex_date) for item in broker_payments}
-    broker_estimates = [
-        payment
-        for payment in broker_payments
-        if since <= payment.pay_date <= through
-        and not any(
-            actual.pay_date == payment.pay_date
-            or actual.ex_date == payment.ex_date
-            or (
-                abs((actual.pay_date - payment.pay_date).days) <= 7
-                and isclose(actual.per_share_usd, payment.per_share_usd, abs_tol=0.0001)
-            )
-            for actual in posted_by_symbol.get(payment.symbol, ())
-        )
-    ]
+    broker_estimates = unposted_broker_accruals(
+        [
+            payment
+            for payment in broker_payments
+            if since <= payment.pay_date <= (accruals_through or through)
+        ],
+        posted,
+    )
     estimates: dict[tuple[str, date], DividendReceipt] = {}
     cached_keys = set(broker_keys)
     for receipt in receipts.list_posted_between(date.min, through, computed_only=True):
@@ -298,15 +361,21 @@ def completed_dividend_estimates(  # noqa: C901
     return [*broker_estimates, *estimates.values()]
 
 
-def build_merged_dividend_income_records(
+def _receipt_net(payment: DividendReceipt) -> float:
+    if payment.net_usd is not None:
+        return payment.net_usd
+    return payment.gross_usd - payment.withholding_usd
+
+
+def build_dividend_income_history(
     *,
     store: Any | None = None,
     receipt_store: Any | None = None,
     holdings: list[PortfolioHolding] | None = None,
     preload: PortfolioAnalysisPreload | None = None,
     reference_date: date | None = None,
-) -> list[MonthlyNetDividend]:
-    """Combine confirmed cash with labeled estimates for gaps in completed months."""
+) -> DividendIncomeHistory:
+    """Summarize each source separately after matching payments to posted cash."""
     from data_ingestion.dividend_income_store import (
         MONTH_LABELS,
         MonthlyNetDividend,
@@ -320,9 +389,6 @@ def build_merged_dividend_income_records(
     holdings = holdings if holdings is not None else ctx.portfolio.list_open_holdings()
     today = reference_date or date.today()
     current_month = today.replace(day=1)
-    records = {
-        item.period: item for item in income_store.list_dividends() if item.period <= current_month
-    }
 
     def month_record(period: date, gross: float, net: float, source: str) -> MonthlyNetDividend:
         withheld = round(gross - net, 2)
@@ -338,69 +404,66 @@ def build_merged_dividend_income_records(
             source=source,
         )
 
-    posted = receipts.list_posted_between(date.min, today)
-    gross_paid: dict[date, float] = defaultdict(float)
-    net_paid: dict[date, float] = defaultdict(float)
-    for receipt in posted:
-        month = receipt.pay_date.replace(day=1)
-        gross_paid[month] += receipt.gross_usd
-        net_paid[month] += (
-            receipt.net_usd
-            if receipt.net_usd is not None
-            else receipt.gross_usd - receipt.withholding_usd
-        )
+    def monthly_records(payments: list[DividendReceipt], source: str) -> list[MonthlyNetDividend]:
+        gross: dict[date, float] = defaultdict(float)
+        net: dict[date, float] = defaultdict(float)
+        for payment in payments:
+            month = payment.pay_date.replace(day=1)
+            gross[month] += payment.gross_usd
+            net[month] += _receipt_net(payment)
+        return [month_record(month, gross[month], net[month], source) for month in sorted(gross)]
 
+    posted = receipts.list_posted_between(date.min, today)
     docs, _ = resolve_dividend_documents(holdings, preload) if holdings else ({}, {})
+    accruals: list[DividendReceipt] = []
     estimated: dict[date, float] = defaultdict(float)
-    accrued_gross: dict[date, float] = defaultdict(float)
-    accrued_net: dict[date, float] = defaultdict(float)
     for payment in completed_dividend_estimates(
         receipts=receipts,
         posted=posted,
         holdings=holdings,
         documents=docs,
         detail=ctx.detail if holdings else None,
-        through=current_month - timedelta(days=1),
+        through=today,
     ):
-        month = payment.pay_date.replace(day=1)
         if payment.source == DIVIDEND_SOURCE_IBKR_ACCRUAL:
-            accrued_gross[month] += payment.gross_usd
-            accrued_net[month] += payment.net_usd or 0.0
+            accruals.append(payment)
         else:
-            estimated[month] += payment.gross_usd
+            estimated[payment.pay_date.replace(day=1)] += payment.gross_usd
 
-    for month in gross_paid.keys() | accrued_gross.keys() | estimated.keys():
-        sources = []
-        if month in gross_paid:
-            sources.append("Broker receipts")
-        if month in accrued_gross:
-            sources.append("IBKR accruals")
-        if month in estimated:
-            sources.append("estimate" if sources else "Estimated from payment history")
-        gross_estimate = estimated.get(month, 0.0)
-        estimated_net = round(gross_estimate * (1.0 - dividend_tax_rate(month.year)), 2)
-        records[month] = month_record(
-            month,
-            gross_paid.get(month, 0.0) + accrued_gross.get(month, 0.0) + gross_estimate,
-            net_paid.get(month, 0.0) + accrued_net.get(month, 0.0) + estimated_net,
-            " + ".join(sources),
+    received = monthly_records(posted, "Broker receipts")
+    accrued = monthly_records(accruals, "IBKR accruals")
+    market_estimates = [
+        month_record(month, gross, gross * (1.0 - dividend_tax_rate(month.year)), "Market estimate")
+        for month, gross in sorted(estimated.items())
+    ]
+    detailed_months = estimated.keys() | {row.period for row in received + accrued}
+    stored = [
+        row
+        for row in income_store.list_dividends()
+        if row.period <= current_month and row.period not in detailed_months
+    ]
+
+    receipts_by_symbol: dict[str, list[DividendReceipt]] = defaultdict(list)
+    for payment in posted:
+        if payment.pay_date.year == today.year:
+            receipts_by_symbol[payment.symbol.strip().upper()].append(payment)
+    payers = [
+        PostedDividendPayer(
+            symbol=symbol,
+            gross_usd=round(sum(payment.gross_usd for payment in payments), 2),
+            net_usd=round(sum(_receipt_net(payment) for payment in payments), 2),
+            entries=len(payments),
+            last_payment=max(payment.pay_date for payment in payments),
         )
-
-    if holdings and current_month not in records:
-        cash = resolve_month_dividend_cash(
-            year=today.year,
-            month=today.month,
-            through=today,
-            holdings=holdings,
-            vector_docs=docs,
-            receipt_store=receipts,
-        )
-        if cash.gross_usd > 0 and cash.net_usd is not None:
-            records[current_month] = month_record(
-                current_month, cash.gross_usd, cash.net_usd, "Estimated from payment history"
-            )
-
-    return [records[month] for month in sorted(records)]
+        for symbol, payments in receipts_by_symbol.items()
+    ]
+    return DividendIncomeHistory(
+        received,
+        accrued,
+        market_estimates,
+        stored,
+        posted_payers_ytd=tuple(sorted(payers, key=lambda payer: (-payer.net_usd, payer.symbol))),
+    )
 
 
 def ensure_dividend_cash_materialized() -> bool:
@@ -492,7 +555,7 @@ def render_dividend_data_warnings_streamlit(warnings: list[DividendDataWarning])
             f"**Missing dividend history:** {tickers}{suffix}. "
             "Upcoming ex-dates and monthly **estimates** may show **$0** until the market "
             "library is populated or you run **Sync dividends**. "
-            "**Imported broker payments** are shown separately from receipts.",
+            "Cash history lists posted broker payments.",
             icon="⚠️",
         )
         with st.expander("Details — symbols without payment history"):

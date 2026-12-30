@@ -3,10 +3,11 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 
 from data_ingestion.models import PriceHistory, StockDocument
 from services import db_price_refresh
+from utils.yfinance_history import _call_history
 
 
 def test_apply_latest_price_updates_existing_today_row() -> None:
@@ -35,6 +36,23 @@ def test_apply_latest_price_appends_when_today_missing() -> None:
 
     assert doc.price_history[0].date == date.today()
     assert doc.price_history[0].close == 15.0
+
+
+def test_adjusted_history_still_loads_without_optional_repair_dependencies() -> None:
+    calls = []
+
+    class Ticker:
+        def history(self, **kwargs):
+            calls.append(kwargs)
+            if kwargs.get("repair"):
+                raise ImportError("Optional price repair dependencies are unavailable")
+            return "adjusted prices"
+
+    assert _call_history(Ticker(), period="3mo", auto_adjust=True) == "adjusted prices"
+    assert calls == [
+        {"repair": True, "period": "3mo", "auto_adjust": True},
+        {"period": "3mo", "auto_adjust": True},
+    ]
 
 
 def test_refresh_market_library_prices_updates_and_skips(monkeypatch) -> None:
@@ -103,7 +121,10 @@ def test_collect_symbols_prioritizes_portfolio_holdings(monkeypatch) -> None:
 
 def test_refresh_market_library_prices_includes_portfolio_symbol_count(monkeypatch) -> None:
     doc = StockDocument(symbol="KO", name="KO")
-    doc.price_history = []
+    through = date.today() - timedelta(days=1)
+    while through.weekday() >= 5:
+        through -= timedelta(days=1)
+    doc.price_history = [PriceHistory(through, 65.0, 65.0, 65.0, 65.0, 0)]
 
     class _Store:
         def get_all_documents(self):
@@ -115,11 +136,27 @@ def test_refresh_market_library_prices_includes_portfolio_symbol_count(monkeypat
     monkeypatch.setattr("services.shared_market_db.get_shared_vector_store", lambda: _Store())
     monkeypatch.setattr(db_price_refresh, "_fetch_latest_price", lambda symbol: 61.5)
     monkeypatch.setattr(db_price_refresh, "_portfolio_holding_symbols", lambda: {"KO", "JNJ"})
+    fetched = []
+
+    def adjusted_bars(symbol, through):
+        fetched.append(symbol)
+        return (PriceHistory(through, 62.0, 62.0, 62.0, 62.0, 100, adjusted_close=62.0),)
+
+    monkeypatch.setattr(db_price_refresh, "_fetch_adjusted_bars", adjusted_bars)
 
     stats = db_price_refresh.refresh_market_library_prices(symbols=["KO"], max_workers=1)
 
     assert stats["portfolio_symbols"] == 2
     assert stats["updated"] == 1
+    assert stats["adjusted_history_updated"] == 1
+    assert fetched == ["KO"]
+    merged = next(point for point in doc.price_history if point.date == through)
+    assert merged.close == 65.0
+    assert merged.adjusted_close == 62.0
+
+    stats = db_price_refresh.refresh_market_library_prices(symbols=["KO"], max_workers=1)
+    assert stats["adjusted_history_updated"] == 0
+    assert fetched == ["KO"]
 
 
 def test_remove_delisted_from_market_library_uses_sorted_symbols(monkeypatch) -> None:

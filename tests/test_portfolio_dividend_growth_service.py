@@ -11,6 +11,7 @@ import pytest
 from data_ingestion.models import DataSource, DividendRecord, StockDocument
 from data_ingestion.portfolio_store import PortfolioHolding
 from data_ingestion.purchase_journal_store import PurchaseRecord
+from services.clear_dividend_risk import evidence_from_stock_document
 from services.portfolio_dividend_growth_service import (
     PortfolioDividendGrowthService,
     SymbolDividendGrowth,
@@ -81,8 +82,10 @@ def _make_doc(symbol: str, records: list[DividendRecord]) -> StockDocument:
 
 
 def test_consecutive_growth_years() -> None:
-    annual = {2021: 1.0, 2022: 1.1, 2023: 1.2, 2024: 1.3}
-    assert PortfolioDividendGrowthService._consecutive_growth_years(annual) == 3
+    streak = PortfolioDividendGrowthService._consecutive_growth_years
+    assert streak({2022: 10, 2023: 9, 2024: 8}, 2024) == 3
+    assert streak({2022: 10, 2024: 8}, 2024) == 1
+    assert streak({2022: 10, 2023: 8}, 2024) == 0
 
 
 def test_cagr_requires_positive_values() -> None:
@@ -91,30 +94,37 @@ def test_cagr_requires_positive_values() -> None:
     assert PortfolioDividendGrowthService._cagr({2021: 1.0}) is None
 
 
-def test_annual_dividends_estimates_current_year(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        "services.portfolio_dividend_growth_service.date",
-        type(
-            "date",
-            (),
-            {"today": staticmethod(lambda: date(2025, 5, 19))},
-        ),
-    )
+def test_dividend_growth_uses_regular_observed_payouts_and_completed_years() -> None:
     doc = StockDocument(symbol="KO", name="Coca-Cola", source=DataSource.YAHOO)
     doc.annual_dividend = 2.0
-    records = [
+    doc.dividend_history = [
+        DividendRecord(ex_date=date(2023, 2, 1), payment_date=None, amount=0.4),
+        DividendRecord(ex_date=date(2023, 5, 1), payment_date=None, amount=0.4),
+        DividendRecord(ex_date=date(2024, 2, 1), payment_date=None, amount=0.5),
         DividendRecord(ex_date=date(2024, 2, 1), payment_date=None, amount=0.5),
         DividendRecord(ex_date=date(2024, 5, 1), payment_date=None, amount=0.5),
+        DividendRecord(
+            ex_date=date(2024, 6, 1), payment_date=None, amount=4.0, frequency="special"
+        ),
         DividendRecord(ex_date=date(2025, 2, 1), payment_date=None, amount=0.52),
+        DividendRecord(ex_date=date(2025, 8, 1), payment_date=None, amount=0.52),
     ]
     service = PortfolioDividendGrowthService(portfolio_store=MagicMockPortfolio())  # type: ignore[arg-type]
-    annual = service._annual_dividends_from_history(
-        records,
-        since_year=2024,
-        document=doc,
+    annual, changes = service._annual_dividends_from_history(
+        evidence_from_stock_document(doc),
+        since_year=2023,
+        today=date(2025, 5, 19),
     )
-    assert annual[2024] == 1.0
-    assert annual[2025] == 2.0
+    assert annual == {2023: 0.8, 2024: 1.0, 2025: 0.52}
+    assert changes == {2024: 25.0}
+
+    annual, changes = service._annual_dividends_from_history(
+        evidence_from_stock_document(doc),
+        since_year=2023,
+        today=date(2026, 1, 1),
+    )
+    assert annual[2025] == 1.04
+    assert changes == {2024: 25.0}
 
 
 def test_portfolio_cash_by_year() -> None:
@@ -145,6 +155,7 @@ def test_yoy_growth_matrix_first_year_is_blank() -> None:
             cagr_since_start=10.0,
             latest_annual=1.1,
             shares=10.0,
+            annual_growth_pct={2024: 10.0},
         )
     ]
     service = PortfolioDividendGrowthService(portfolio_store=MagicMockPortfolio())  # type: ignore[arg-type]

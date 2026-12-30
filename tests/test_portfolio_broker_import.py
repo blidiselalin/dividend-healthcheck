@@ -1093,7 +1093,9 @@ def test_later_statement_preserves_estimated_opening_date_for_history(
 
 
 def test_november_income_uses_ibkr_accruals_until_cash_posts(tmp_path: Path) -> None:
-    from services.portfolio_dividend_cash import build_merged_dividend_income_records
+    from data_ingestion.models import DividendRecord, StockDocument
+    from services.portfolio_dividend_calendar import build_portfolio_dividend_calendar
+    from services.portfolio_dividend_cash import build_dividend_income_history
 
     db = tmp_path / "portfolio.db"
     position_rows = (
@@ -1152,13 +1154,31 @@ def test_november_income_uses_ibkr_accruals_until_cash_posts(tmp_path: Path) -> 
                 "services.portfolio_dividend_cash.resolve_dividend_documents", return_value=({}, {})
             ),
         ):
-            records = build_merged_dividend_income_records(reference_date=date(2026, 12, 2))
-        return next(record for record in records if record.period == date(2026, 11, 1))
+            return build_dividend_income_history(reference_date=date(2026, 12, 2))
 
     assert len(ctx.receipts.list_posted_between(date(2026, 11, 1), date(2026, 11, 30))) == 1
-    assert november().gross_usd == 189.0
-    assert november().net_usd == 173.6
-    assert november().source == "Broker receipts + IBKR accruals"
+    history = november()
+    assert history.received[0].gross_usd == 35.0
+    assert history.accrued[0].gross_usd == 154.0
+    assert history.accrued[0].net_usd == 138.60
+    assert history.estimated == []
+
+    calendar = build_portfolio_dividend_calendar(
+        ctx.portfolio.list_open_holdings(),
+        vector_docs={
+            "SBUX": StockDocument(
+                symbol="SBUX",
+                name="Starbucks",
+                dividend_history=[DividendRecord(date(2026, 11, 13), date(2026, 11, 27), 0.63)],
+            ),
+        },
+        stock_data={},
+        reference_date=date(2026, 11, 24),
+        receipt_store=ctx.receipts,
+    )
+    assert calendar.current_month.received_cash == 35.0
+    assert calendar.current_month.accrued_cash == 154.0
+    assert calendar.current_month.market_estimate_cash == 0.0
 
     partial = statement(
         "November 25, 2026 - November 26, 2026",
@@ -1170,8 +1190,10 @@ def test_november_income_uses_ibkr_accruals_until_cash_posts(tmp_path: Path) -> 
     )
     assert apply_import(partial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
     assert not apply_import(initial, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
-    assert november().gross_usd == 189.0
-    assert november().net_usd == 173.6
+    history = november()
+    assert history.received[0].gross_usd == 157.50
+    assert history.received[0].net_usd == 145.25
+    assert history.accrued[0].gross_usd == 31.50
 
     final = statement(
         "November 27, 2026 - November 30, 2026",
@@ -1182,6 +1204,7 @@ def test_november_income_uses_ibkr_accruals_until_cash_posts(tmp_path: Path) -> 
         'Withholding Tax,Data,USD,2026-11-27,"SBUX(US8552441094) Cash Dividend - US Tax",-3.15\n'
     )
     assert apply_import(final, mode=ImportMode.MERGE, db_path=db).dividend_schedule_updated
-    assert november().gross_usd == 189.0
-    assert november().net_usd == 173.6
-    assert november().source == "Broker receipts"
+    history = november()
+    assert history.received[0].gross_usd == 189.0
+    assert history.received[0].net_usd == 173.6
+    assert history.accrued == []

@@ -6,10 +6,15 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
-from typing import Any
+from dataclasses import replace
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+from typing import TYPE_CHECKING, Any
 
 import requests
+
+if TYPE_CHECKING:
+    from data_ingestion.models import PriceHistory
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +74,45 @@ def _apply_latest_price(document: Any, price: float) -> None:
     document.price_history.sort(key=lambda point: point.date, reverse=True)
 
 
+@lru_cache(maxsize=256)
+def _fetch_adjusted_bars(symbol: str, through: date) -> tuple[PriceHistory, ...]:
+    """Fetch a comparable window of adjusted daily bars for a held symbol."""
+    from data_ingestion.models import PriceHistory
+    from utils.json_safe import finite_float
+    from utils.yfinance_history import fetch_price_history
+
+    frame = fetch_price_history(symbol, period="3mo", years=None)
+    bars = []
+    for index, row in frame.iterrows():
+        day = index.date()
+        close = finite_float(row.get("Close"))
+        if day > through or close is None or close <= 0:
+            continue
+        bars.append(
+            PriceHistory(
+                date=day,
+                open=finite_float(row.get("Open")) or close,
+                high=finite_float(row.get("High")) or close,
+                low=finite_float(row.get("Low")) or close,
+                close=close,
+                volume=int(finite_float(row.get("Volume")) or 0),
+                adjusted_close=close,
+            )
+        )
+    if not bars:
+        raise ValueError("Adjusted price history unavailable")
+    return tuple(bars)
+
+
+def _apply_adjusted_bars(document: Any, bars: tuple[PriceHistory, ...]) -> None:
+    """Fill adjusted closes while preserving existing raw price marks."""
+    history = {point.date: point for point in document.price_history}
+    for bar in bars:
+        prior = history.get(bar.date, bar)
+        history[bar.date] = replace(prior, adjusted_close=bar.adjusted_close)
+    document.price_history = sorted(history.values(), key=lambda point: point.date, reverse=True)
+
+
 def _portfolio_holding_symbols() -> set[str]:
     """Symbols held by any user (Postgres) plus the current-session portfolio."""
     symbols: set[str] = set()
@@ -76,7 +120,7 @@ def _portfolio_holding_symbols() -> set[str]:
     try:
         from services.portfolio_context import create_portfolio_context
 
-        for holding in create_portfolio_context().portfolio.list_holdings():
+        for holding in create_portfolio_context().portfolio.list_open_holdings():
             if holding.symbol:
                 symbols.add(holding.symbol.upper())
     except Exception as exc:  # noqa: BLE001
@@ -87,7 +131,9 @@ def _portfolio_holding_symbols() -> set[str]:
 
         if use_cloud_sql():
             with open_app_db() as conn:
-                rows = conn.execute("SELECT DISTINCT symbol FROM holdings").fetchall()
+                rows = conn.execute(
+                    "SELECT DISTINCT symbol FROM holdings WHERE shares > 0"
+                ).fetchall()
             for row in rows:
                 symbol = row.get("symbol") if isinstance(row, dict) else row[0]
                 if symbol:
@@ -146,6 +192,7 @@ def refresh_market_library_prices(
         "skipped": 0,
         "errors": 0,
         "portfolio_symbols": len(portfolio_symbols),
+        "adjusted_history_updated": 0,
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -159,10 +206,27 @@ def refresh_market_library_prices(
         if document.symbol
     }
 
+    through = date.today() - timedelta(days=1)
+    while through.weekday() >= 5:
+        through -= timedelta(days=1)
+    history_targets = [
+        symbol
+        for symbol in sorted(portfolio_symbols.intersection(target_symbols, documents))
+        if not any(
+            point.date == through and (point.adjusted_close or 0) > 0
+            for point in documents[symbol].price_history
+        )
+    ]
+
     prices: dict[str, float] = {}
+    adjusted: dict[str, tuple[PriceHistory, ...]] = {}
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {
             executor.submit(_fetch_latest_price, symbol): symbol for symbol in target_symbols
+        }
+        history_futures = {
+            executor.submit(_fetch_adjusted_bars, symbol, through): symbol
+            for symbol in history_targets
         }
         for future in as_completed(futures):
             symbol = futures[future]
@@ -175,19 +239,33 @@ def refresh_market_library_prices(
                 stats["skipped"] += 1
                 continue
             prices[symbol] = price
+        for future in as_completed(history_futures):
+            symbol = history_futures[future]
+            try:
+                adjusted[symbol] = future.result()
+            except (ValueError, requests.exceptions.RequestException) as exc:
+                logger.debug("Adjusted price history unavailable for %s: %s", symbol, exc)
 
     modified = []
-    for symbol, price in prices.items():
+    for symbol in dict.fromkeys((*prices, *adjusted)):
         document = documents.get(symbol)
         if document is None:
             stats["skipped"] += 1
             continue
-        _apply_latest_price(document, price)
+        if symbol in prices:
+            _apply_latest_price(document, prices[symbol])
+            stats["updated"] += 1
+        if symbol in adjusted:
+            _apply_adjusted_bars(document, adjusted[symbol])
+            stats["adjusted_history_updated"] += 1
         modified.append(document)
-        stats["updated"] += 1
 
     if modified:
         store.add_documents(modified)
-        logger.info("Updated prices for %s symbols in market library", len(modified))
+        logger.info(
+            "Updated quotes for %s symbols and adjusted history for %s holdings",
+            stats["updated"],
+            stats["adjusted_history_updated"],
+        )
 
     return stats

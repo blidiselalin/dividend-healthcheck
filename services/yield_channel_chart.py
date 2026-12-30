@@ -201,15 +201,13 @@ class YieldChannelService:
                 logger.debug(f"Vector DB lookup failed for {symbol}: {e}")
 
         try:
-            ticker = yf.Ticker(symbol)
-
             # Get company name
             company_name = symbol
             if doc_to_use and doc_to_use.name:
                 company_name = doc_to_use.name
-            else:
+            elif not library_only:
                 try:
-                    info = ticker.info
+                    info = yf.Ticker(symbol).info
                     company_name = info.get("shortName") or info.get("longName") or symbol
                 except YFinanceError:  # noqa: S110
                     pass

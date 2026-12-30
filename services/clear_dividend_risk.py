@@ -12,7 +12,7 @@ Three concepts stay separate:
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from enum import Enum
 from itertools import pairwise
@@ -20,12 +20,14 @@ from math import isfinite
 from statistics import median
 from typing import Any, Final
 
-METHODOLOGY_VERSION: Final[str] = "1.2"
+from utils.json_safe import finite_float
+
+METHODOLOGY_VERSION: Final[str] = "1.5"
 MIN_DIVIDEND_GROWTH_YEARS: Final[int] = 2
 
 # --- Threshold constants (single source; UI must import these) ---
-# Coverage / cuts define sustainability. Absolute yield and leverage are soft
-# context; Weiss yield-channel zones confirm yield traps (not automatic High).
+# Coverage and cuts define sustainability. Sustained historical yield and weak
+# funding together can identify a possible yield trap.
 DIVIDEND_CUT_MAJOR_PCT: Final[float] = 10.0
 FCF_PAYOUT_MONITOR_MIN_PCT: Final[float] = 80.0
 FCF_PAYOUT_HIGH_MIN_PCT: Final[float] = 100.0
@@ -39,10 +41,13 @@ DIVIDEND_YIELD_STRETCH_PCT: Final[float] = 9.0
 DIVIDEND_YIELD_EXTREME_PCT: Final[float] = 14.0
 # Hard monitor signals required to escalate Monitor → High (soft signals excluded).
 MULTI_MONITOR_HIGH_COUNT: Final[int] = 3
-# Weiss channel: high historical-yield percentile can signal value — or a trap
-# when coverage is already stressed.
-YIELD_CHANNEL_TRAP_ZONES: Final[frozenset[str]] = frozenset({"Deep Value", "Value"})
-YIELD_CHANNEL_RICH_ZONES: Final[frozenset[str]] = frozenset({"Caution", "Expensive"})
+YIELD_CHANNEL_RECENT_SESSIONS: Final[int] = 20
+YIELD_CHANNEL_MIN_HIGH_SESSIONS: Final[int] = 10
+_YIELD_CHANNEL_MIN_HISTORY_SESSIONS = 252
+_YIELD_CHANNEL_MIN_HISTORY_DAYS = 365
+_YIELD_CHANNEL_RECENT_MAX_DAYS = 35
+_YIELD_CHANNEL_MAX_AGE_DAYS = 7
+_YIELD_CHANNEL_MAX_TRAILING_PAYOUT_RATIO = 1.20
 DATA_FRESHNESS_WARNING_DAYS: Final[int] = 120
 DATA_STALE_LOW_CONFIDENCE_DAYS: Final[int] = 365
 COMPANY_INCOME_CONCENTRATION_MONITOR_PCT: Final[float] = 25.0
@@ -121,6 +126,7 @@ SIGNAL_DEBT_TO_EBITDA_ELEVATED = "DEBT_TO_EBITDA_ELEVATED"
 SIGNAL_DEBT_TO_EBITDA_HIGH = "DEBT_TO_EBITDA_HIGH"
 SIGNAL_INTEREST_COVERAGE_WEAK = "INTEREST_COVERAGE_WEAK"
 SIGNAL_INTEREST_COVERAGE_CRITICAL = "INTEREST_COVERAGE_CRITICAL"
+SIGNAL_DIVIDEND_BALANCE_SHEET_STRESS = "DIVIDEND_BALANCE_SHEET_STRESS"
 SIGNAL_DIVIDEND_YIELD_STRETCHED = "DIVIDEND_YIELD_STRETCHED"
 SIGNAL_DIVIDEND_YIELD_EXTREME = "DIVIDEND_YIELD_EXTREME"
 SIGNAL_YIELD_CHANNEL_ZONE = "YIELD_CHANNEL_ZONE"
@@ -130,7 +136,11 @@ SIGNAL_DATA_FRESHNESS_WARNING = "DATA_FRESHNESS_WARNING"
 SIGNAL_DATA_STALE = "DATA_STALE_LOW_CONFIDENCE"
 SIGNAL_MISSING_AS_OF = "MISSING_AS_OF_DATE"
 SIGNAL_CONFLICTING_COVERAGE = "CONFLICTING_COVERAGE_SOURCES"
+SIGNAL_EARNINGS_MEASURE_CONFLICT = "CONFLICTING_EARNINGS_COVERAGE"
 SIGNAL_ZERO_DENOMINATOR = "ZERO_DENOMINATOR_COVERAGE"
+
+_FCF_SHORTFALL_CODES = frozenset({SIGNAL_FCF_NEGATIVE, SIGNAL_FCF_PAYOUT_CRITICAL})
+_EARNINGS_SHORTFALL_CODES = frozenset({SIGNAL_EARNINGS_NEGATIVE, SIGNAL_EARNINGS_PAYOUT_CRITICAL})
 
 # Soft monitors inform the UI but do not escalate to High by themselves.
 SOFT_MONITOR_CODES: Final[frozenset[str]] = frozenset(
@@ -221,6 +231,9 @@ class DividendRiskEvidence:
     yield_channel_median: float | None = None
     yield_channel_10th: float | None = None
     yield_channel_90th: float | None = None
+    yield_channel_as_of: date | None = None
+    yield_channel_high_sessions: int | None = None
+    yield_channel_trailing_dividend: float | None = None
     # Kept separate: fundamentals period vs document refresh vs history through.
     fundamentals_period_end: date | None = None
     document_updated_at: date | None = None
@@ -410,10 +423,7 @@ def evidence_from_stock_document(doc: Any) -> DividendRiskEvidence:
     raw_fcf = getattr(doc, "free_cash_flow", None)
     if raw_fcf is None:
         raw_fcf = getattr(doc, "raw_free_cash_flow", None)
-    fcf_zero = bool(raw_fcf is not None and raw_fcf <= 0)
-    fcf_periods: tuple[float, ...] = ()
-    if raw_fcf is not None:
-        fcf_periods = (float(raw_fcf),)
+    raw_fcf = finite_float(raw_fcf)
 
     return DividendRiskEvidence(
         symbol=symbol,
@@ -426,8 +436,8 @@ def evidence_from_stock_document(doc: Any) -> DividendRiskEvidence:
         earnings_payout_ratio=getattr(doc, "payout_ratio", None),
         fcf_payout_ratio=getattr(doc, "fcf_payout_ratio", None),
         dividend_coverage=getattr(doc, "dividend_coverage", None),
-        fcf_periods=fcf_periods,
-        raw_free_cash_flow=float(raw_fcf) if raw_fcf is not None else None,
+        fcf_periods=(raw_fcf,) if raw_fcf is not None else (),
+        raw_free_cash_flow=raw_fcf,
         affo_payout_ratio=getattr(doc, "affo_payout_ratio", None),
         ffo_payout_ratio=getattr(doc, "ffo_payout_ratio", None),
         dividend_cagr_3y=cagr_3y,
@@ -440,7 +450,7 @@ def evidence_from_stock_document(doc: Any) -> DividendRiskEvidence:
         dividend_history_through=history_through,
         data_as_of=data_as_of,
         source_names=sources,
-        fcf_zero_or_undefined=fcf_zero,
+        fcf_zero_or_undefined=raw_fcf == 0,
     )
 
 
@@ -486,23 +496,58 @@ def evidence_from_stock_data(stock: Any) -> DividendRiskEvidence:
     )
 
 
+def _channel_high_yield_sessions(channel: Any, upper_band: float | None) -> int | None:
+    """Count upper-band days only with a full history and a recent, usable daily window."""
+    dates = getattr(channel, "dates", ()) or ()
+    yields = getattr(channel, "yields", ()) or ()
+    if upper_band is None or upper_band <= 0 or len(dates) != len(yields):
+        return None
+    if len(dates) < _YIELD_CHANNEL_MIN_HISTORY_SESSIONS:
+        return None
+
+    first = _coerce_date(dates[0])
+    recent_dates = [
+        day for value in dates[-YIELD_CHANNEL_RECENT_SESSIONS:] if (day := _coerce_date(value))
+    ]
+    if (
+        first is None
+        or len(recent_dates) != YIELD_CHANNEL_RECENT_SESSIONS
+        or recent_dates != sorted(set(recent_dates))
+        or (recent_dates[-1] - first).days < _YIELD_CHANNEL_MIN_HISTORY_DAYS
+        or (recent_dates[-1] - recent_dates[0]).days > _YIELD_CHANNEL_RECENT_MAX_DAYS
+    ):
+        return None
+
+    recent_yields = [
+        amount
+        for value in yields[-YIELD_CHANNEL_RECENT_SESSIONS:]
+        if (amount := _optional_float(value)) is not None and amount > 0
+    ]
+    if len(recent_yields) != YIELD_CHANNEL_RECENT_SESSIONS:
+        return None
+    return sum(amount >= upper_band for amount in recent_yields)
+
+
 def with_yield_channel(evidence: DividendRiskEvidence, channel: Any | None) -> DividendRiskEvidence:
     """Attach a preloaded Weiss yield-channel snapshot (no I/O)."""
     if channel is None:
         return evidence
-    from dataclasses import replace
-
     zone = getattr(channel, "zone", None)
-    current = getattr(channel, "current_yield", None)
+    current = _optional_float(getattr(channel, "current_yield", None))
+    upper_band = _optional_float(getattr(channel, "yield_90th", None))
+    dates = getattr(channel, "dates", ()) or ()
     return replace(
         evidence,
-        dividend_yield=(float(current) if current is not None else evidence.dividend_yield),
+        dividend_yield=evidence.dividend_yield if evidence.dividend_yield is not None else current,
         yield_channel_zone=str(zone) if zone else evidence.yield_channel_zone,
         yield_channel_percentile=_optional_float(getattr(channel, "percentile", None)),
-        yield_channel_current=_optional_float(current),
+        yield_channel_current=current,
         yield_channel_median=_optional_float(getattr(channel, "median_yield", None)),
         yield_channel_10th=_optional_float(getattr(channel, "yield_10th", None)),
-        yield_channel_90th=_optional_float(getattr(channel, "yield_90th", None)),
+        yield_channel_90th=upper_band,
+        yield_channel_as_of=_coerce_date(dates[-1]) if dates else None,
+        yield_channel_high_sessions=_channel_high_yield_sessions(channel, upper_band),
+        yield_channel_trailing_dividend=_optional_float(getattr(channel, "current_dividend", None)),
     )
 
 
@@ -540,9 +585,10 @@ def _looks_like_split_adjustment(prior: float, current: float) -> bool:
     return False
 
 
-def _dividend_alert_payments(
+def observed_regular_payments(
     payments: Sequence[DividendPaymentEvidence], today: date
 ) -> list[DividendPaymentEvidence]:
+    """Return past regular payments with duplicate and one-off rows removed."""
     by_date: dict[date, DividendPaymentEvidence] = {}
     for payment in _regular_payments(payments):
         if payment.ex_date > today or not isfinite(payment.amount):
@@ -568,13 +614,14 @@ def _dividend_payment_frequency(regular: Sequence[DividendPaymentEvidence]) -> i
     return min((12, 4, 2, 1), key=lambda count: abs(typical_gap * count / 365 - 1))
 
 
-def _annual_payouts_align(
+def comparable_annual_payments(
     earlier: Sequence[DividendPaymentEvidence],
     later: Sequence[DividendPaymentEvidence],
     *,
     day_tolerance: float = 40,
 ) -> bool:
-    return all(
+    """Match the number of payments and their place in the annual payout cycle."""
+    return len(earlier) == len(later) and all(
         abs((current.ex_date - prior.ex_date).days - 365) <= day_tolerance
         for prior, current in zip(earlier, later, strict=False)
     )
@@ -585,7 +632,7 @@ def _annual_raise_date(
     current: Sequence[DividendPaymentEvidence],
     cadence: float,
 ) -> date | None:
-    if not _annual_payouts_align(prior, current, day_tolerance=min(40, cadence / 2)):
+    if not comparable_annual_payments(prior, current, day_tolerance=min(40, cadence / 2)):
         return None
     payouts = [*prior, *current]
     if any(
@@ -612,7 +659,7 @@ def dividend_growth_streak(
 ) -> DividendGrowthStreak | None:
     """Verify an actual raise in each of at least two comparable payout years."""
     today = today or date.today()
-    regular = _dividend_alert_payments(evidence.dividend_payments, today)
+    regular = observed_regular_payments(evidence.dividend_payments, today)
     if len(regular) < MIN_DIVIDEND_GROWTH_YEARS + 1:
         return None
     frequency = _dividend_payment_frequency(regular)
@@ -658,7 +705,7 @@ def _annual_growth_alert(
     window = regular[-3 * frequency :]
     if len(window) < 3 * frequency:
         return None
-    if not _annual_payouts_align(window, window[frequency:]):
+    if not comparable_annual_payments(window[:-frequency], window[frequency:]):
         return None
     oldest, prior, current = (
         sum(payment.amount for payment in window[start : start + frequency])
@@ -686,7 +733,7 @@ def dividend_history_alerts(
 ) -> tuple[DividendRiskAlert, ...]:
     """Flag recent payout changes and overdue data for one ticker's regular dividends."""
     today = today or date.today()
-    regular = _dividend_alert_payments(evidence.dividend_payments, today)
+    regular = observed_regular_payments(evidence.dividend_payments, today)
     if len(regular) < 2:
         return ()
     cutoff = today - timedelta(days=365)
@@ -785,7 +832,7 @@ def _detect_dividend_cut_signals(
     *,
     today: date,
 ) -> list[RiskSignal]:
-    regular = _dividend_alert_payments(payments, today)
+    regular = observed_regular_payments(payments, today)
     if len(regular) < 2:
         return []
 
@@ -896,9 +943,7 @@ def _coverage_metric_count(evidence: DividendRiskEvidence) -> int:
         or evidence.raw_free_cash_flow is not None
     ):
         count += 1
-    if evidence.earnings_payout_ratio is not None:
-        count += 1
-    if evidence.dividend_coverage is not None:
+    if evidence.earnings_payout_ratio is not None or evidence.dividend_coverage is not None:
         count += 1
     if evidence.affo_payout_ratio is not None or evidence.ffo_payout_ratio is not None:
         count += 1
@@ -914,27 +959,26 @@ def _fcf_amount_signals(
 ) -> list[RiskSignal]:
     if not paying:
         return []
-    if evidence.fcf_zero_or_undefined:
-        return [
-            RiskSignal(
-                code=SIGNAL_ZERO_DENOMINATOR,
-                severity="high",
-                message=(
-                    "Free cash flow denominator is zero or undefined " "while dividends are paid."
-                ),
-                observed_value=0.0,
-                threshold_description="FCF denominator must be positive to assess payout",
-                source_names=sources,
-            )
-        ]
-    if evidence.fcf_periods and evidence.fcf_periods[0] <= 0:
+    cash_flow = evidence.fcf_periods[0] if evidence.fcf_periods else evidence.raw_free_cash_flow
+    if cash_flow is not None and cash_flow <= 0:
         return [
             RiskSignal(
                 code=SIGNAL_FCF_NEGATIVE,
-                severity="high",
-                message="Free cash flow is zero or negative while dividends are paid.",
-                observed_value=evidence.fcf_periods[0],
-                threshold_description="Free cash flow <= 0 while dividends are paid",
+                severity="monitor",
+                message="Free cash flow was zero or negative in the latest available period.",
+                observed_value=cash_flow,
+                threshold_description="Free cash flow at or below zero while dividends are paid",
+                source_names=sources,
+            )
+        ]
+    if cash_flow is None and evidence.fcf_zero_or_undefined:
+        return [
+            RiskSignal(
+                code=SIGNAL_ZERO_DENOMINATOR,
+                severity="monitor",
+                message="FCF payout requires a positive, reported free cash flow amount.",
+                observed_value=cash_flow,
+                threshold_description="A zero or unavailable denominator leaves payout unverified",
                 source_names=sources,
             )
         ]
@@ -942,32 +986,33 @@ def _fcf_amount_signals(
 
 
 def _fcf_payout_signals(
-    fcf: float | None, *, paying: bool, sources: tuple[str, ...]
+    fcf: float | None, *, paying: bool, sources: tuple[str, ...], metric: str = "FCF"
 ) -> list[RiskSignal]:
     if fcf is None:
         return []
+    severity = "monitor" if metric == "FCF" else "high"
     if fcf < 0 and paying:
         return [
             RiskSignal(
                 code=SIGNAL_FCF_NEGATIVE,
-                severity="high",
-                message=(
-                    "FCF payout is negative, indicating free cash flow "
-                    "does not cover the dividend."
-                ),
+                severity=severity,
+                message=f"Reported {metric} payout is negative while dividends are paid.",
                 observed_value=fcf,
-                threshold_description="Free cash flow <= 0 while dividends are paid",
+                threshold_description=f"Negative {metric} coverage while dividends are paid",
                 source_names=sources,
             )
         ]
     if fcf > FCF_PAYOUT_HIGH_MIN_PCT:
+        threshold = f"{metric} payout above {FCF_PAYOUT_HIGH_MIN_PCT:.0f}%"
+        if metric == "FCF":
+            threshold += ". High requires corroborating earnings or debt-service evidence."
         return [
             RiskSignal(
                 code=SIGNAL_FCF_PAYOUT_CRITICAL,
-                severity="high",
-                message=f"FCF payout is {fcf:.1f}%.",
+                severity=severity,
+                message=f"Reported {metric} payout is {fcf:.1f}%.",
                 observed_value=fcf,
-                threshold_description=f"FCF payout above {FCF_PAYOUT_HIGH_MIN_PCT:.0f}%",
+                threshold_description=threshold,
                 source_names=sources,
             )
         ]
@@ -976,10 +1021,10 @@ def _fcf_payout_signals(
             RiskSignal(
                 code=SIGNAL_FCF_PAYOUT_ELEVATED,
                 severity="monitor",
-                message=f"FCF payout is {fcf:.1f}%.",
+                message=f"Reported {metric} payout is {fcf:.1f}%.",
                 observed_value=fcf,
                 threshold_description=(
-                    f"FCF payout from {FCF_PAYOUT_MONITOR_MIN_PCT:.0f}% "
+                    f"{metric} payout from {FCF_PAYOUT_MONITOR_MIN_PCT:.0f}% "
                     f"to {FCF_PAYOUT_HIGH_MIN_PCT:.0f}%"
                 ),
                 source_names=sources,
@@ -996,8 +1041,25 @@ def _earnings_payout_signals(
     sources: tuple[str, ...],
 ) -> list[RiskSignal]:
     signals: list[RiskSignal] = []
+    if (
+        paying
+        and earn is not None
+        and coverage is not None
+        and (earn < 0 or earn > EARNINGS_PAYOUT_HIGH_MIN_PCT) != (coverage < 1.0)
+    ):
+        return [
+            RiskSignal(
+                code=SIGNAL_EARNINGS_MEASURE_CONFLICT,
+                severity="monitor",
+                message=(
+                    f"Reported earnings payout of {earn:.1f}% and EPS coverage of "
+                    f"{coverage:.2f}x disagree on whether earnings cover the dividend."
+                ),
+                source_names=sources,
+            )
+        ]
     if coverage is not None and coverage <= 0 and paying:
-        signals.append(
+        return [
             RiskSignal(
                 code=SIGNAL_EARNINGS_NEGATIVE,
                 severity="high",
@@ -1006,8 +1068,19 @@ def _earnings_payout_signals(
                 threshold_description="EPS <= 0 while dividends are paid",
                 source_names=sources,
             )
-        )
+        ]
     if earn is None:
+        if paying and coverage is not None and 0 < coverage < 1:
+            signals.append(
+                RiskSignal(
+                    code=SIGNAL_EARNINGS_PAYOUT_CRITICAL,
+                    severity="high",
+                    message=f"Earnings cover {coverage:.2f}x the dividend.",
+                    observed_value=coverage,
+                    threshold_description="Earnings coverage below 1x",
+                    source_names=sources,
+                )
+            )
         return signals
     if earn < 0 and paying:
         signals.append(
@@ -1058,9 +1131,9 @@ def _conflict_and_trend_signals(
 ) -> list[RiskSignal]:
     signals: list[RiskSignal] = []
     if fcf is not None and earn is not None:
-        fcf_ok = fcf < FCF_PAYOUT_MONITOR_MIN_PCT
+        fcf_ok = 0 <= fcf < FCF_PAYOUT_MONITOR_MIN_PCT
         earn_critical = earn > EARNINGS_PAYOUT_HIGH_MIN_PCT
-        earn_ok = earn < EARNINGS_PAYOUT_MONITOR_MIN_PCT
+        earn_ok = 0 <= earn < EARNINGS_PAYOUT_MONITOR_MIN_PCT
         fcf_critical = fcf > FCF_PAYOUT_HIGH_MIN_PCT
         if (fcf_ok and earn_critical) or (earn_ok and fcf_critical):
             signals.append(
@@ -1069,10 +1142,9 @@ def _conflict_and_trend_signals(
                     severity="info",
                     message=(
                         f"Coverage sources conflict (FCF payout {fcf:.1f}% vs "
-                        f"earnings payout {earn:.1f}%). FCF evidence takes priority."
+                        f"earnings payout {earn:.1f}%). Review both reporting periods."
                     ),
                     observed_value=None,
-                    threshold_description=("FCF evidence takes priority when both values exist"),
                     source_names=sources,
                 )
             )
@@ -1206,95 +1278,104 @@ def _leverage_and_yield_signals(evidence: DividendRiskEvidence) -> list[RiskSign
     return signals
 
 
-def _coverage_stress_codes(signals: Sequence[RiskSignal]) -> set[str]:
-    return {
-        s.code
-        for s in signals
-        if s.code
-        in {
-            SIGNAL_FCF_NEGATIVE,
-            SIGNAL_FCF_PAYOUT_CRITICAL,
-            SIGNAL_FCF_PAYOUT_ELEVATED,
-            SIGNAL_FCF_NEGATIVE_STREAK,
-            SIGNAL_ZERO_DENOMINATOR,
-            SIGNAL_EARNINGS_NEGATIVE,
-            SIGNAL_EARNINGS_PAYOUT_CRITICAL,
-            SIGNAL_EARNINGS_PAYOUT_ELEVATED,
-            SIGNAL_DIVIDEND_CUT_MAJOR,
-            SIGNAL_DIVIDEND_CUT_MINOR,
-        }
-    }
-
-
 def _yield_channel_signals(
     evidence: DividendRiskEvidence,
     *,
     prior_signals: Sequence[RiskSignal],
+    today: date,
 ) -> list[RiskSignal]:
-    """
-    Weiss yield-channel context + yield-trap confirmation.
-
-    High historical yield (Deep Value / Value) is an opportunity when coverage is
-    healthy, and a trap only when coverage/cut evidence already shows stress.
-    """
-    signals: list[RiskSignal] = []
+    """Use sustained high yield as corroboration for dated dividend funding pressure."""
     sources = evidence.source_names
     zone = (evidence.yield_channel_zone or "").strip()
     if not zone:
-        return signals
+        return []
 
     percentile = evidence.yield_channel_percentile
     current = evidence.yield_channel_current
     median = evidence.yield_channel_median
-    parts = [f"Yield channel zone: {zone}"]
+    upper_band = evidence.yield_channel_90th
+    as_of = evidence.yield_channel_as_of
+    high_sessions = evidence.yield_channel_high_sessions
+    parts = [f"Yield channel {zone}"]
     if current is not None and median is not None:
-        parts.append(f"current {current:.1f}% vs median {median:.1f}%")
+        parts.append(f"trailing yield {current:.2f}% vs median {median:.2f}%")
     elif current is not None:
-        parts.append(f"current yield {current:.1f}%")
-    if percentile is not None:
-        parts.append(f"percentile {percentile:.0f}")
-
-    if zone in YIELD_CHANNEL_TRAP_ZONES:
-        message = (
-            f"{'. '.join(parts)}. High yield vs history is a value signal unless "
-            "coverage is already stressed."
+        parts.append(f"trailing yield {current:.2f}%")
+    if high_sessions is not None and upper_band is not None:
+        parts.append(
+            f"{high_sessions} of the last {YIELD_CHANNEL_RECENT_SESSIONS} sessions "
+            f"at or above the historical upper band of {upper_band:.2f}%"
         )
-    elif zone in YIELD_CHANNEL_RICH_ZONES:
-        message = (
-            f"{'. '.join(parts)}. Low yield vs history suggests a rich price — "
-            "not by itself a dividend-cut signal."
-        )
-    else:
-        message = f"{'. '.join(parts)}."
-
-    signals.append(
+    if as_of is not None:
+        parts.append(f"through {as_of:%d %b %Y}")
+    indicated = evidence.annual_dividend
+    trailing = evidence.yield_channel_trailing_dividend
+    trailing_payout_inflated = (
+        trailing is not None
+        and indicated is not None
+        and indicated >= 0
+        and trailing > indicated * _YIELD_CHANNEL_MAX_TRAILING_PAYOUT_RATIO
+    )
+    if trailing_payout_inflated:
+        parts.append("Trailing payouts materially exceed the current indicated dividend rate")
+    signals = [
         RiskSignal(
             code=SIGNAL_YIELD_CHANNEL_ZONE,
             severity="info",
-            message=message,
+            message=" · ".join(parts),
             observed_value=percentile,
             threshold_description="Weiss percentile bands on historical dividend yield",
             source_names=sources,
         )
-    )
+    ]
 
-    stress = _coverage_stress_codes(prior_signals)
-    trap_candidate = zone in YIELD_CHANNEL_TRAP_ZONES or (
-        evidence.dividend_yield is not None
-        and evidence.dividend_yield >= DIVIDEND_YIELD_EXTREME_PCT
+    sustained = (
+        not trailing_payout_inflated
+        and as_of is not None
+        and 0 <= (today - as_of).days <= _YIELD_CHANNEL_MAX_AGE_DAYS
+        and high_sessions is not None
+        and high_sessions >= YIELD_CHANNEL_MIN_HIGH_SESSIONS
+        and current is not None
+        and upper_band is not None
+        and median is not None
+        and current >= upper_band > median > 0
     )
-    if trap_candidate and stress:
+    period_end = evidence.fundamentals_period_end
+    codes = {signal.code for signal in prior_signals}
+    both_payouts_stretched = (
+        period_end is not None
+        and 0 <= (today - period_end).days <= DATA_FRESHNESS_WARNING_DAYS
+        and SIGNAL_FCF_PAYOUT_ELEVATED in codes
+        and SIGNAL_EARNINGS_PAYOUT_ELEVATED in codes
+    )
+    as_of_financials = period_end or evidence.data_as_of
+    corroborated_shortfall = (
+        as_of_financials is not None
+        and 0 <= (today - as_of_financials).days <= DATA_FRESHNESS_WARNING_DAYS
+        and any(signal.severity == "high" for signal in prior_signals)
+        and SIGNAL_CONFLICTING_COVERAGE not in codes
+    )
+    if sustained and (both_payouts_stretched or corroborated_shortfall):
+        detail = (
+            f"FCF payout is {evidence.fcf_payout_ratio:.1f}% and earnings payout "
+            f"is {evidence.earnings_payout_ratio:.1f}%."
+            if both_payouts_stretched
+            else "The elevated yield coincides with reported dividend funding pressure."
+        )
         signals.append(
             RiskSignal(
                 code=SIGNAL_YIELD_TRAP,
                 severity="high",
                 message=(
-                    f"Possible yield trap: {zone or 'elevated absolute yield'} "
-                    "coincides with stressed dividend coverage or a recent cut."
+                    "Possible yield trap. Trailing yield reached the historical upper band "
+                    f"in {high_sessions} of the last {YIELD_CHANNEL_RECENT_SESSIONS} sessions. "
+                    f"{detail}"
                 ),
-                observed_value=percentile if percentile is not None else evidence.dividend_yield,
+                observed_value=percentile,
                 threshold_description=(
-                    "Deep Value/Value channel (or extreme absolute yield) + coverage stress"
+                    f"At least {YIELD_CHANNEL_MIN_HIGH_SESSIONS} sessions in the upper band out "
+                    f"of the last {YIELD_CHANNEL_RECENT_SESSIONS}, with both payouts elevated "
+                    "or high funding stress"
                 ),
                 source_names=sources,
             )
@@ -1302,19 +1383,74 @@ def _yield_channel_signals(
     return signals
 
 
-def _coverage_signals(evidence: DividendRiskEvidence) -> list[RiskSignal]:
+def _coverage_signals(evidence: DividendRiskEvidence, *, today: date) -> list[RiskSignal]:
     sources = evidence.source_names
     paying = _paying_dividend(evidence)
     fcf = evidence.fcf_payout_ratio
     earn = evidence.earnings_payout_ratio
+    eps_coverage = evidence.dividend_coverage
+    metric = "FCF"
+    if evidence.security_type is SecurityType.REIT:
+        metric = "AFFO" if evidence.affo_payout_ratio is not None else "FFO"
+        fcf = evidence.affo_payout_ratio if metric == "AFFO" else evidence.ffo_payout_ratio
+    cash_signals = _fcf_amount_signals(evidence, paying=paying, sources=sources)
+    if not cash_signals:
+        cash_signals = _fcf_payout_signals(fcf, paying=paying, sources=sources, metric=metric)
     base = [
-        *_fcf_amount_signals(evidence, paying=paying, sources=sources),
-        *_fcf_payout_signals(fcf, paying=paying, sources=sources),
-        *_earnings_payout_signals(earn, evidence.dividend_coverage, paying=paying, sources=sources),
+        *cash_signals,
+        *_earnings_payout_signals(earn, eps_coverage, paying=paying, sources=sources),
         *_conflict_and_trend_signals(evidence, fcf=fcf, earn=earn, sources=sources),
         *_leverage_and_yield_signals(evidence),
     ]
-    base.extend(_yield_channel_signals(evidence, prior_signals=base))
+    payout_stress = (
+        SIGNAL_FCF_PAYOUT_ELEVATED if fcf is not None else SIGNAL_EARNINGS_PAYOUT_ELEVATED
+    )
+    codes = {signal.code for signal in base}
+    financing_stress = (
+        evidence.security_type is SecurityType.STANDARD
+        and {
+            SIGNAL_DEBT_TO_EBITDA_HIGH,
+            SIGNAL_INTEREST_COVERAGE_CRITICAL,
+        }
+        <= codes
+    )
+    earnings_shortfall = bool(codes & _EARNINGS_SHORTFALL_CODES)
+    if payout_stress in codes and financing_stress:
+        base.append(
+            RiskSignal(
+                code=SIGNAL_DIVIDEND_BALANCE_SHEET_STRESS,
+                severity="high",
+                message=(
+                    f"{'Free-cash-flow' if fcf is not None else 'Earnings'} payout is "
+                    f"{fcf if fcf is not None else earn:.1f}%, with debt/EBITDA at "
+                    f"{evidence.debt_to_ebitda:.1f}x and interest coverage at "
+                    f"{evidence.interest_coverage:.1f}x."
+                ),
+                threshold_description=(
+                    f"Elevated payout, debt/EBITDA at least {DEBT_TO_EBITDA_HIGH_MIN:.0f}x, "
+                    f"and interest coverage below {INTEREST_COVERAGE_HIGH_MAX:.0f}x"
+                ),
+                source_names=sources,
+            )
+        )
+    if codes & _FCF_SHORTFALL_CODES and (earnings_shortfall or financing_stress):
+        base = [
+            replace(signal, severity="high") if signal.code in _FCF_SHORTFALL_CODES else signal
+            for signal in base
+        ]
+        if financing_stress and not earnings_shortfall and payout_stress not in codes:
+            base.append(
+                RiskSignal(
+                    code=SIGNAL_DIVIDEND_BALANCE_SHEET_STRESS,
+                    severity="high",
+                    message=(
+                        f"Debt/EBITDA at {evidence.debt_to_ebitda:.1f}x and interest coverage "
+                        f"at {evidence.interest_coverage:.1f}x add to the cash-flow pressure."
+                    ),
+                    source_names=sources,
+                )
+            )
+    base.extend(_yield_channel_signals(evidence, prior_signals=base, today=today))
     return base
 
 
@@ -1443,7 +1579,11 @@ def _threshold_descriptions() -> dict[str, str]:
         "dividend_yield_stretch_pct": f"{DIVIDEND_YIELD_STRETCH_PCT:.0f}%",
         "dividend_yield_extreme_pct": f"{DIVIDEND_YIELD_EXTREME_PCT:.0f}%",
         "multi_monitor_high_count": str(MULTI_MONITOR_HIGH_COUNT),
-        "yield_channel_trap_zones": ", ".join(sorted(YIELD_CHANNEL_TRAP_ZONES)),
+        "yield_channel_confirmation": (
+            f"At least {YIELD_CHANNEL_MIN_HIGH_SESSIONS} of the latest "
+            f"{YIELD_CHANNEL_RECENT_SESSIONS} sessions at or above the 90th-percentile yield, "
+            "with recent payout pressure"
+        ),
         "data_freshness_warning_days": str(DATA_FRESHNESS_WARNING_DAYS),
         "data_stale_low_confidence_days": str(DATA_STALE_LOW_CONFIDENCE_DAYS),
         "company_income_concentration_monitor_pct": (
@@ -1488,32 +1628,19 @@ def _finalize_status(
         return RiskLevel.INSUFFICIENT_DATA
 
     codes = {s.code for s in signals}
+    high_codes = {s.code for s in signals if s.severity == "high"}
     severities = {s.severity for s in signals}
 
     # Prefer FCF critical over earnings-only when both exist.
     fcf_priority = _has_fcf_evidence(evidence, signals)
-    critical_fcf = {
-        SIGNAL_FCF_NEGATIVE,
-        SIGNAL_FCF_PAYOUT_CRITICAL,
-        SIGNAL_FCF_NEGATIVE_STREAK,
-        SIGNAL_ZERO_DENOMINATOR,
-    }
-    critical_earnings = {
-        SIGNAL_EARNINGS_NEGATIVE,
-        SIGNAL_EARNINGS_PAYOUT_CRITICAL,
-    }
-    cut_codes = {
-        SIGNAL_DIVIDEND_CUT_MAJOR,
-    }
-
-    # 3–5. Cuts / critical coverage
-    if codes & cut_codes:
+    # Cash-flow shortfalls reach High only once corroborated.
+    if high_codes & (
+        _FCF_SHORTFALL_CODES | {SIGNAL_FCF_NEGATIVE_STREAK, SIGNAL_DIVIDEND_CUT_MAJOR}
+    ):
         return RiskLevel.HIGH_OBSERVED_RISK
-    if codes & critical_fcf:
+    if (high_codes & _EARNINGS_SHORTFALL_CODES) and not fcf_priority:
         return RiskLevel.HIGH_OBSERVED_RISK
-    if (codes & critical_earnings) and not fcf_priority:
-        return RiskLevel.HIGH_OBSERVED_RISK
-    if (codes & critical_earnings) and fcf_priority:
+    if (high_codes & _EARNINGS_SHORTFALL_CODES) and fcf_priority:
         # FCF present: earnings critical still counts as high-risk evidence unless
         # FCF is clearly healthy (no FCF high/monitor/critical).
         fcf_stress = {
@@ -1534,9 +1661,7 @@ def _finalize_status(
     # 6–7. High-severity sustainability / yield-trap signals
     if SIGNAL_YIELD_TRAP in codes:
         return RiskLevel.HIGH_OBSERVED_RISK
-    hard_high = {
-        s.code for s in signals if s.severity == "high" and s.code not in SOFT_MONITOR_CODES
-    }
+    hard_high = high_codes - SOFT_MONITOR_CODES
     if hard_high:
         return RiskLevel.HIGH_OBSERVED_RISK
 
@@ -1720,39 +1845,20 @@ def assess_holding_dividend_risk(
         )
 
     if security_type is SecurityType.REIT:
-        evidence = DividendRiskEvidence(
-            symbol=evidence.symbol,
-            security_type=SecurityType.REIT,
-            sector=evidence.sector,
-            industry=evidence.industry,
-            name=evidence.name,
-            annual_dividend=evidence.annual_dividend,
-            dividend_yield=evidence.dividend_yield,
+        evidence = replace(
+            evidence,
             earnings_payout_ratio=None,
-            fcf_payout_ratio=evidence.affo_payout_ratio or evidence.ffo_payout_ratio,
             dividend_coverage=None,
-            fcf_periods=evidence.fcf_periods,
-            raw_free_cash_flow=evidence.raw_free_cash_flow,
-            affo_payout_ratio=evidence.affo_payout_ratio,
-            ffo_payout_ratio=evidence.ffo_payout_ratio,
-            dividend_cagr_3y=evidence.dividend_cagr_3y,
-            debt_to_equity=evidence.debt_to_equity,
-            debt_to_ebitda=evidence.debt_to_ebitda,
-            interest_coverage=evidence.interest_coverage,
-            dividend_payments=evidence.dividend_payments,
-            yield_channel_zone=evidence.yield_channel_zone,
-            yield_channel_percentile=evidence.yield_channel_percentile,
-            yield_channel_current=evidence.yield_channel_current,
-            yield_channel_median=evidence.yield_channel_median,
-            yield_channel_10th=evidence.yield_channel_10th,
-            yield_channel_90th=evidence.yield_channel_90th,
-            fundamentals_period_end=evidence.fundamentals_period_end,
-            document_updated_at=evidence.document_updated_at,
-            dividend_history_through=evidence.dividend_history_through,
-            data_as_of=evidence.data_as_of,
-            source_names=sources,
-            fcf_zero_or_undefined=evidence.fcf_zero_or_undefined,
         )
+    if security_type in {SecurityType.REIT, SecurityType.BANK_INSURER}:
+        evidence = replace(
+            evidence,
+            fcf_payout_ratio=None,
+            fcf_periods=(),
+            raw_free_cash_flow=None,
+            fcf_zero_or_undefined=False,
+        )
+    evidence = replace(evidence, security_type=security_type)
 
     coverage_count = _coverage_metric_count(evidence)
     has_coverage = coverage_count >= 1
@@ -1772,7 +1878,7 @@ def assess_holding_dividend_risk(
         )
 
     has_dividend = _paying_dividend(evidence)
-    coverage_signals = _coverage_signals(evidence) if has_dividend else []
+    coverage_signals = _coverage_signals(evidence, today=reference) if has_dividend else []
     growth_signals = _growth_signals(evidence) if has_dividend and has_coverage else []
     freshness_signals, confidence = _freshness_signals(evidence, today=reference)
 
@@ -1788,10 +1894,9 @@ def assess_holding_dividend_risk(
             ConfidenceLevel.MEDIUM if confidence is ConfidenceLevel.HIGH else ConfidenceLevel.LOW
         )
 
-    if (
-        SIGNAL_CONFLICTING_COVERAGE in {s.code for s in signals}
-        and confidence is ConfidenceLevel.HIGH
-    ):
+    if {SIGNAL_CONFLICTING_COVERAGE, SIGNAL_EARNINGS_MEASURE_CONFLICT} & {
+        s.code for s in signals
+    } and confidence is ConfidenceLevel.HIGH:
         confidence = ConfidenceLevel.MEDIUM
 
     level = _finalize_status(
@@ -1862,10 +1967,16 @@ def assess_holding_dividend_risk(
         "yield_channel_percentile": evidence.yield_channel_percentile,
         "yield_channel_current": evidence.yield_channel_current,
         "yield_channel_median": evidence.yield_channel_median,
+        "yield_channel_90th": evidence.yield_channel_90th,
+        "yield_channel_as_of": evidence.yield_channel_as_of,
+        "yield_channel_high_sessions": evidence.yield_channel_high_sessions,
         "fundamentals_period_end": evidence.fundamentals_period_end,
         "document_updated_at": evidence.document_updated_at,
         "dividend_history_through": evidence.dividend_history_through,
     }
+
+    if level is RiskLevel.HIGH_OBSERVED_RISK:
+        signals.sort(key=lambda signal: signal.severity != "high")
 
     return _assessment_shell(
         evidence,
@@ -1876,21 +1987,31 @@ def assess_holding_dividend_risk(
     )
 
 
-def load_risk_evidence_batch(
+def load_risk_documents(
     symbols: Sequence[str],
     *,
     documents: Mapping[str, Any] | None = None,
-) -> dict[str, DividendRiskEvidence]:
-    """Batch-load market documents and map to risk evidence (no UI rows)."""
-    wanted = [str(symbol).upper() for symbol in symbols if symbol]
+) -> dict[str, Any]:
+    """Fill missing market documents from the shared library in one batch."""
+    wanted = list(dict.fromkeys(str(symbol).upper() for symbol in symbols if symbol))
     docs: dict[str, Any] = dict(documents or {})
     missing = [symbol for symbol in wanted if symbol not in docs]
     if missing:
         from services.shared_market_db import load_documents
 
         docs.update(load_documents(missing))
+    return {symbol: docs[symbol] for symbol in wanted if symbol in docs}
+
+
+def load_risk_evidence_batch(
+    symbols: Sequence[str],
+    *,
+    documents: Mapping[str, Any] | None = None,
+) -> dict[str, DividendRiskEvidence]:
+    """Load market documents and map them to dividend risk evidence."""
     return {
-        symbol: evidence_from_stock_document(docs[symbol]) for symbol in wanted if symbol in docs
+        symbol: evidence_from_stock_document(doc)
+        for symbol, doc in load_risk_documents(symbols, documents=documents).items()
     }
 
 
@@ -2014,14 +2135,17 @@ def _holding_income_share(
 
 def _symbols_with_signal(
     holdings: Sequence[PortfolioHoldingIncomeInput],
-    signal_code: str,
+    signal_codes: set[str],
 ) -> list[str]:
     symbols: list[str] = []
     for holding in holdings:
         assessment = holding.assessment
         if assessment is None:
             continue
-        if any(signal.code == signal_code for signal in assessment.risk_signals):
+        if any(
+            signal.code in signal_codes and signal.severity == "high"
+            for signal in assessment.risk_signals
+        ):
             symbols.append(holding.symbol.upper())
     return sorted(set(symbols))
 
@@ -2036,9 +2160,10 @@ def _signal_alert(
     observed_value: float | None = None,
     alternate_signal: str | None = None,
 ) -> DividendRiskAlert | None:
-    symbols = _symbols_with_signal(holdings, signal_code)
-    if not symbols and alternate_signal:
-        symbols = _symbols_with_signal(holdings, alternate_signal)
+    signal_codes = {signal_code}
+    if alternate_signal:
+        signal_codes.add(alternate_signal)
+    symbols = _symbols_with_signal(holdings, signal_codes)
     if not symbols:
         return None
     return DividendRiskAlert(
@@ -2247,9 +2372,9 @@ def build_high_value_dividend_risk_alerts(
                 holdings,
                 signal_code=SIGNAL_FCF_NEGATIVE,
                 alert_code=ALERT_FCF_NEGATIVE,
-                title="Negative free cash flow while paying dividends",
-                message_prefix="Free cash flow does not support the dividend for: ",
-                alternate_signal=SIGNAL_ZERO_DENOMINATOR,
+                title="Cash flow shortfall while paying dividends",
+                message_prefix="Reported dividend coverage falls short for: ",
+                alternate_signal=SIGNAL_FCF_NEGATIVE_STREAK,
             ),
             _concentration_alert(portfolio),
             _sector_concentration_alert(portfolio),

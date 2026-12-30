@@ -303,10 +303,6 @@ def render_portfolio_manage_sidebar() -> None:
                     step=0.01,
                     key="pm_edit_comm",
                 )
-                st.caption(
-                    f"Dividends received (auto): **${current.dividends_paid:,.2f}** — "
-                    "updated from market history when you reload portfolio data."
-                )
                 new_company = st.text_input(
                     "Company name",
                     value=st.session_state.get("pm_edit_company", current.company_name or ""),

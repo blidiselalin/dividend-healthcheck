@@ -5,6 +5,7 @@ Portfolio-wide holdings summary — total value, day change, unrealized gain/los
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -23,6 +24,17 @@ class HoldingsSummary:
     unrealized_gl_usd: float | None
     unrealized_gl_pct: float | None
     unpriced_symbols: tuple[str, ...] = ()
+    day_change_positions: int = 0
+
+
+def previous_close_for_day_change(row: PortfolioDetailRow) -> float | None:
+    """Return the comparison price when both USD quotes are usable."""
+    if row.price_stale or any(
+        price is None or not isfinite(price) or price <= 0
+        for price in (row.current_price, row.previous_close)
+    ):
+        return None
+    return row.previous_close
 
 
 def compute_holdings_summary(rows: list[PortfolioDetailRow]) -> HoldingsSummary:
@@ -40,18 +52,17 @@ def compute_holdings_summary(rows: list[PortfolioDetailRow]) -> HoldingsSummary:
 
     prior_value = 0.0
     day_change = 0.0
-    has_day_change = False
-    for row in rows:
-        if row.current_price is None or row.previous_close is None:
+    day_change_positions = 0
+    for row in priced:
+        previous_close = previous_close_for_day_change(row)
+        if previous_close is None or row.current_price is None:
             continue
-        prior_value += row.shares * row.previous_close
-        day_change += row.shares * (row.current_price - row.previous_close)
-        has_day_change = True
+        prior_value += row.shares * previous_close
+        day_change += row.shares * (row.current_price - previous_close)
+        day_change_positions += 1
 
-    day_change_usd = day_change if has_day_change else None
-    day_change_pct = (
-        (day_change / prior_value * 100) if has_day_change and prior_value > 0 else None
-    )
+    day_change_usd = day_change if day_change_positions else None
+    day_change_pct = day_change / prior_value * 100 if prior_value > 0 else None
 
     return HoldingsSummary(
         positions=len(rows),
@@ -62,6 +73,7 @@ def compute_holdings_summary(rows: list[PortfolioDetailRow]) -> HoldingsSummary:
         unrealized_gl_usd=round(unrealized, 2) if unrealized is not None else None,
         unrealized_gl_pct=round(unrealized_pct, 2) if unrealized_pct is not None else None,
         unpriced_symbols=tuple(sorted({row.ticker for row in rows if row.current_value is None})),
+        day_change_positions=day_change_positions,
     )
 
 

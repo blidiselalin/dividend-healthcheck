@@ -1,6 +1,7 @@
 """Shared Streamlit session state keys to avoid circular imports."""
 
 RESEARCH_SCREEN_RESULT_KEY = "research_screen_rows"
+PORTFOLIO_NEWS_SCAN_KEY = "portfolio_news_alert_scan"
 SP500_HISTORY_JOB_KEY = "_research_screen_sp500_history_job"
 
 # Admin console

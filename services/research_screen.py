@@ -15,13 +15,17 @@ import logging
 import math
 import os
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from db.parsing import parse_optional_date
+
+if TYPE_CHECKING:
+    from services.portfolio_details_service import PortfolioDetailRow
 
 logger = logging.getLogger(__name__)
 
@@ -318,6 +322,92 @@ def _num(value: Any) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def _library_growth_rates(document: Any) -> tuple[float | None, float | None, float | None]:
+    return (
+        _num(getattr(document, "revenue_growth", None)),
+        _num(getattr(document, "earnings_growth", None)),
+        _num(getattr(document, "fcf_growth", None)),
+    )
+
+
+def _operating_growth(
+    revenue: float | None, earnings: float | None, period: date | None, today: date
+) -> str:
+    if period is not None and not 0 <= (today - period).days <= 190:
+        return "Older report" if period < today else "Invalid report date"
+    if revenue is None or earnings is None:
+        return "Data incomplete"
+    if revenue > 0 and earnings > 0:
+        return "Both growing"
+    if revenue < 0 and earnings < 0:
+        return "Both declining"
+    return "Mixed or flat"
+
+
+def _library_date(value: Any) -> date | None:
+    with suppress(TypeError, ValueError):
+        return parse_optional_date(value)
+    return None
+
+
+def owned_company_growth(
+    holdings: Sequence[PortfolioDetailRow],
+    documents: Mapping[str, Any],
+    *,
+    today: date | None = None,
+) -> list[dict[str, Any]]:
+    """Compare stored business results for open positions without ranking investments."""
+    from services.clear_dividend_risk import SecurityType, infer_security_type
+
+    reference = today or date.today()
+    records = []
+    for holding in holdings:
+        doc = documents.get(holding.ticker)
+        sector = getattr(doc, "sector", None) or holding.sector
+        security = infer_security_type(
+            symbol=holding.ticker,
+            sector=sector,
+            industry=getattr(doc, "industry", None),
+            name=getattr(doc, "name", None) or holding.company,
+        )
+        revenue, earnings, cash_flow = _library_growth_rates(doc)
+        period = _library_date(
+            getattr(doc, "fundamentals_period_end", None)
+            or getattr(doc, "fundamentals_as_of", None)
+        )
+        if security is SecurityType.ETF_FUND:
+            trend = "Fund"
+            revenue = earnings = cash_flow = None
+        elif security is SecurityType.REIT:
+            trend = "REIT · review FFO"
+            cash_flow = None
+        else:
+            trend = _operating_growth(revenue, earnings, period, reference)
+            if security is SecurityType.BANK_INSURER:
+                cash_flow = None
+
+        forward_pe = (
+            None if security is SecurityType.ETF_FUND else _num(getattr(doc, "forward_pe", None))
+        )
+        records.append(
+            {
+                "Ticker": holding.ticker,
+                "Business trend": trend,
+                "Revenue YoY %": revenue,
+                "Earnings YoY %": earnings,
+                "FCF YoY %": cash_flow,
+                "Market value USD": _num(holding.current_value),
+                "Forward P/E": forward_pe if forward_pe is not None and forward_pe > 0 else None,
+                "1Y price %": holding.change_365d_pct,
+                "Company": holding.company or holding.ticker,
+                "Sector": sector,
+                "Report period": period,
+                "Library updated": _library_date(getattr(doc, "last_updated", None)),
+            }
+        )
+    return records
+
+
 def _dividend_yield(document: Any) -> float | None:
     stored = _num(getattr(document, "dividend_yield", None))
     if stored is not None and stored <= 0:
@@ -344,6 +434,7 @@ def candidate_packet(document: Any, *, as_of: date | None = None) -> dict[str, A
     distance = None
     if high and price and float(high) > 0:
         distance = round((float(price) / float(high) - 1) * 100, 2)
+    revenue, earnings, cash_flow = _library_growth_rates(document)
     packet = {
         "ticker": getattr(document, "symbol", None),
         "company_name": getattr(document, "name", None),
@@ -359,9 +450,9 @@ def candidate_packet(document: Any, *, as_of: date | None = None) -> dict[str, A
         "fcf_payout_ratio_pct": _num(getattr(document, "fcf_payout_ratio", None)),
         "dividend_growth_years": _num(getattr(document, "dividend_streak_years", None)),
         "dividend_cagr_5y_pct": _num(getattr(document, "dividend_cagr_5y", None)),
-        "revenue_growth_yoy_pct": _num(getattr(document, "revenue_growth", None)),
-        "eps_growth_yoy_pct": _num(getattr(document, "earnings_growth", None)),
-        "fcf_growth_yoy_pct": _num(getattr(document, "fcf_growth", None)),
+        "revenue_growth_yoy_pct": revenue,
+        "eps_growth_yoy_pct": earnings,
+        "fcf_growth_yoy_pct": cash_flow,
         "price_cagr_5y_pct": price_cagr,
         "total_return_5y_pct": _num(getattr(document, "total_return_5y", None)),
         "pe_ttm": _num(getattr(document, "pe_ratio", None)),

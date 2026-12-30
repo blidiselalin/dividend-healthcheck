@@ -288,6 +288,8 @@ def _render_overview_tab() -> None:
         kind="info",
     )
 
+    _render_cursor_alert_settings()
+
     summaries = [
         ("Last price refresh", st.session_state.get("last_price_refresh_summary")),
         ("Last library update", st.session_state.get("last_hourly_update_summary")),
@@ -307,6 +309,72 @@ def _render_overview_tab() -> None:
         st.dataframe(rows, width="stretch", hide_index=True)
     else:
         st.caption("Completed admin job summaries will appear here after the first run.")
+
+
+def _render_cursor_alert_settings() -> None:
+    from db.cursor_alert_credentials import (
+        DEFAULT_CURSOR_KEY_NAME,
+        MAX_CURSOR_KEY_NAME_LENGTH,
+        CursorCredentialError,
+        load_cursor_key_details,
+        rename_cursor_key,
+        set_cursor_key,
+    )
+    from services.portfolio_news_alerts import CURSOR_ALERT_MODEL
+
+    input_key = "cursor_alert_key_input"
+    name_key = "cursor_alert_key_name"
+
+    def _save_key(identifier: str | None) -> None:
+        key = st.session_state.pop(input_key, "")
+        name = st.session_state.pop(name_key, "")
+        try:
+            if identifier is not None and not key.strip():
+                rename_cursor_key(identifier, name)
+            else:
+                set_cursor_key(key, name=name)
+        except CursorCredentialError as exc:
+            st.error(str(exc))
+        else:
+            st.toast("Cursor API key saved.")
+
+    with st.expander("Portfolio news agent"):
+        st.caption(
+            f"Grok model {CURSOR_ALERT_MODEL}. Portfolio Home scans use this Cursor API key "
+            "and may incur usage charges."
+        )
+        try:
+            saved = load_cursor_key_details()
+        except CursorCredentialError as exc:
+            st.info(str(exc))
+            saved = None
+
+        if saved is not None:
+            st.success("A Cursor API key is saved.")
+            st.text(f"Key name: {saved.name}")
+            st.text(f"Key ID: {saved.identifier}")
+        with st.form("cursor_alert_settings", clear_on_submit=True):
+            st.text_input(
+                "Key name",
+                value=saved.name if saved is not None else DEFAULT_CURSOR_KEY_NAME,
+                key=name_key,
+                max_chars=MAX_CURSOR_KEY_NAME_LENGTH,
+            )
+            st.text_input(
+                "Cursor API key",
+                type="password",
+                key=input_key,
+                help="Leave blank to update the name." if saved is not None else None,
+            )
+            st.form_submit_button(
+                "Save Cursor key",
+                on_click=_save_key,
+                args=(saved.identifier if saved is not None else None,),
+            )
+        if saved is not None and st.button("Remove Cursor key", key="cursor_alert_key_remove"):
+            set_cursor_key(None)
+            st.toast("Cursor API key removed.")
+            st.rerun()
 
 
 def _format_job_summary(payload: dict[str, Any]) -> str:

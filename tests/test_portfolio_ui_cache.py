@@ -248,20 +248,28 @@ def test_hydrate_loads_fresh_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert len(session.get("portfolio_details_rows") or []) == 1
 
 
-@patch("utils.stock_document_history.history_is_thin", return_value=False)
+@pytest.mark.parametrize("allow_library_backfill", [True, False])
+@patch("services.stock_history_backfill.backfill_portfolio_holdings")
+@patch("utils.stock_document_history.history_is_thin")
 @patch("services.stock_analysis_service.load_yield_channel_data", return_value=MagicMock())
 @patch("services.portfolio_details_service.PortfolioDetailsService._load_documents")
 def test_compute_yield_preload_payload_loads_statuses_with_cached_docs(
     mock_load_documents: Any,
     mock_fetch: Any,
     mock_history_is_thin: Any,
+    mock_backfill: Any,
+    allow_library_backfill: bool,
 ) -> None:
     doc = MagicMock()
     status = MagicMock()
     mock_load_documents.return_value = ({"KO": doc}, {"KO": status})
+    mock_history_is_thin.return_value = not allow_library_backfill
 
-    payload = compute_yield_preload_payload(["KO"], {}, {"KO": doc})
+    payload = compute_yield_preload_payload(
+        ["KO"], {}, {"KO": doc}, allow_library_backfill=allow_library_backfill
+    )
 
+    mock_backfill.assert_not_called()
     mock_load_documents.assert_called_once_with(["KO"])
     assert payload["dividend_statuses"] == {"KO": status}
     assert payload["vector_docs"] == {"KO": doc}

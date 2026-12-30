@@ -92,6 +92,7 @@ class BrokerDividendSchedule:
     period_start: date
     period_end: date
     payments: list[DividendReceipt]
+    broker_account: str | None = None
 
 
 class DividendReceiptStore:
@@ -1350,6 +1351,7 @@ class DividendReceiptStore:
         return BrokerDividendSchedule(
             period_start=parse_date(row["period_start"]),
             period_end=parse_date(row["period_end"]),
+            broker_account=account or None,
             payments=[
                 DividendReceipt(
                     symbol=symbol,

@@ -4,6 +4,7 @@ Per-holding purchase and dividend cash history for the Holdings drill-down panel
 
 from __future__ import annotations
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import date
 from typing import TYPE_CHECKING, Any
@@ -57,6 +58,7 @@ class HoldingDividendRow:
     shares_held: float
     cash_usd: float
     source: str = "stored total — original source unknown"
+    net_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -128,21 +130,13 @@ class PortfolioHoldingDetailService:
         return rows
 
     def stored_dividend_history(self, symbol: str) -> list[HoldingDividendRow]:
-        receipts = [
-            receipt
-            for receipt in self._receipt_store().list_for_symbol(symbol)
-            if not receipt.is_excluded
-            and receipt.transaction_status == "posted"
-            and receipt.pay_date <= date.today()
-        ]
-        posted = [
-            receipt
-            for receipt in receipts
-            if receipt.dividend_type in ("actual", "payment_in_lieu")
-        ]
-        receipts = posted or [
-            receipt for receipt in receipts if receipt.dividend_type == "computed"
-        ]
+        store = self._receipt_store()
+        symbols = {symbol.strip().upper()}
+        today = date.today()
+        posted = store.list_posted_between(date.min, today, symbols=symbols)
+        receipts = posted or store.list_posted_between(
+            date.min, today, symbols=symbols, computed_only=True
+        )
         return [
             HoldingDividendRow(
                 ex_date=receipt.ex_date,
@@ -151,9 +145,22 @@ class PortfolioHoldingDetailService:
                 shares_held=receipt.shares_held,
                 cash_usd=receipt.gross_usd,
                 source="posted receipt" if posted else "market-history estimate",
+                net_usd=receipt.net_usd if posted else None,
             )
             for receipt in receipts
         ]
+
+    def posted_gross_by_symbol(self, symbols: set[str]) -> dict[str, float]:
+        """Return gross posted cash through today, with keys only for symbols with receipts."""
+        normalized = {symbol.strip().upper() for symbol in symbols if symbol.strip()}
+        if not normalized:
+            return {}
+        totals: dict[str, float] = defaultdict(float)
+        for receipt in self._receipt_store().list_posted_between(
+            date.min, date.today(), symbols=normalized
+        ):
+            totals[receipt.symbol] += receipt.gross_usd
+        return {symbol: round(gross, 2) for symbol, gross in totals.items()}
 
     def dividend_history(
         self,
@@ -165,17 +172,21 @@ class PortfolioHoldingDetailService:
         prefer_stored: bool = True,
     ) -> list[HoldingDividendRow]:
         """
-        Paid dividend rows for one holding.
+        Posted dividend receipts or market-history estimates for one holding.
 
         When ``prefer_stored`` is True (default for UI), broker-imported and synced
         ``dividend_receipts`` are authoritative. Market-library history is used only
-        when no stored receipts exist (estimates / pre-import gaps).
+        when no stored receipts exist. Tracking start applies only to estimates.
         """
         if prefer_stored:
             stored = self.stored_dividend_history(symbol)
             if stored:
                 if tracking_since is not None:
-                    stored = [row for row in stored if row.pay_date >= tracking_since]
+                    stored = [
+                        row
+                        for row in stored
+                        if row.source == "posted receipt" or row.pay_date >= tracking_since
+                    ]
                 if stored:
                     return stored
 
@@ -287,27 +298,29 @@ class PortfolioHoldingDetailService:
             tracking_since=tracking_since,
             prefer_stored=True,
         )
-        if not rows:
-            return pd.DataFrame(
-                columns=[
-                    "Ex-date",
-                    "Pay date",
-                    "$/share",
-                    "Shares held",
-                    "Cash $",
-                    "Source",
-                ]
-            )
+        today = date.today()
+        columns = [
+            "Ex-date",
+            "Pay date",
+            "Gross / share (USD)",
+            "Shares",
+            "Gross USD",
+            "Net USD",
+            "Source",
+        ]
         return pd.DataFrame(
             [
-                {
-                    "Ex-date": row.ex_date,
-                    "Pay date": row.pay_date,
-                    "$/share": row.per_share_usd,
-                    "Shares held": row.shares_held,
-                    "Cash $": row.cash_usd,
-                    "Source": row.source,
-                }
+                (
+                    row.ex_date,
+                    row.pay_date,
+                    row.per_share_usd,
+                    row.shares_held,
+                    row.cash_usd,
+                    row.net_usd,
+                    row.source,
+                )
                 for row in rows
-            ]
+                if row.pay_date <= today
+            ],
+            columns=columns,
         )

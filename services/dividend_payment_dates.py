@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import csv
 import logging
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 import requests
 
 from data_ingestion.models import DividendRecord, StockDocument
+from data_ingestion.providers.dividend_calendars import DividendAnnouncement, dividend_calendars
 from utils.dividend_amounts import normalize_payment_amount
 from utils.yfinance_compat import yahoo_network_errors
 
@@ -91,10 +92,6 @@ def payment_date_for_record(
     if record.payment_date:
         return record.payment_date
     return record.ex_date + timedelta(days=estimated_lag_days)
-
-
-def pay_date_is_estimated(record: DividendRecord) -> bool:
-    return record.payment_date is None
 
 
 def _round_amount(amount: float) -> float:
@@ -351,6 +348,36 @@ def clear_payment_date_cache() -> None:
     _PAYMENT_DATE_CACHE.clear()
 
 
+def _add_corroborated_announcements(
+    records: list[DividendRecord],
+    feeds: dict[str, tuple[DividendAnnouncement, ...]],
+    today: date,
+) -> set[str]:
+    existing = {record.ex_date for record in records}
+    by_ex: dict[date, list[tuple[str, DividendAnnouncement]]] = {}
+    for source, announcements in feeds.items():
+        for announced in announcements:
+            if announced.ex_date not in existing and announced.payment_date >= today:
+                by_ex.setdefault(announced.ex_date, []).append((source, announced))
+
+    used: set[str] = set()
+    for ex_date, candidates in by_ex.items():
+        sources = {source for source, _ in candidates}
+        payouts = {(item.payment_date, _round_amount(item.amount)) for _, item in candidates}
+        if len(sources) < 2 or len(payouts) != 1:
+            continue
+        declared = [item.declaration_date for _, item in candidates if item.declaration_date]
+        if not declared or max(declared) > today:
+            continue
+        announcement = candidates[0][1]
+        frequency = next((item.frequency for _, item in candidates if item.frequency), "quarterly")
+        records.append(
+            DividendRecord(ex_date, announcement.payment_date, announcement.amount, frequency)
+        )
+        used.update(sources)
+    return used
+
+
 def enrich_document_payment_dates(
     symbol: str,
     document: StockDocument,
@@ -358,45 +385,57 @@ def enrich_document_payment_dates(
     fetch_remote: bool = True,
     reference_date: date | None = None,
 ) -> set[str]:
-    """Fill missing payment dates in place and return the sources for the lookup."""
-    if not document.dividend_history:
-        return set()
-
+    """Fill payment dates and add independently corroborated upcoming announcements."""
     today = reference_date or date.today()
-    cutoff = date(today.year - 3, today.month, today.day)
-    records = list(document.dividend_history)
-    payment_lookup = _build_payment_date_lookup(
-        symbol,
-        document_records=records,
-        fetch_remote=fetch_remote,
+    records = list(document.dividend_history or [])
+    feeds = dividend_calendars(symbol, fetch_remote=fetch_remote)
+    used_sources: set[str] = set()
+    cutoff_day = 28 if (today.month, today.day) == (2, 29) else today.day
+    cutoff = date(today.year - 3, today.month, cutoff_day)
+    payment_lookup = (
+        _build_payment_date_lookup(symbol, document_records=records, fetch_remote=fetch_remote)
+        if records
+        else PaymentDateLookup()
     )
     median_lag = payment_lookup.median_lag_days()
-    stock = None
+    reported: dict[date, dict[float, dict[str, set[date]]]] = {}
+    for source, announcements in feeds.items():
+        for item in announcements:
+            for rate in (item.amount, item.adjusted_amount):
+                if rate is not None:
+                    by_rate = reported.setdefault(item.ex_date, {})
+                    by_rate.setdefault(_round_amount(rate), {}).setdefault(source, set()).add(
+                        item.payment_date
+                    )
 
-    for record in records:
-        if record.ex_date < cutoff:
+    for index, record in enumerate(records):
+        reports = reported.get(record.ex_date, {})
+        if record.ex_date < cutoff or (record.payment_date is not None and not reports):
             continue
-        if record.payment_date and not pay_date_is_estimated(record):
-            continue
-
-        per_share = normalize_payment_amount(
-            float(record.amount),
-            records,
-            document,
-            stock,
-        )
-        resolved = payment_lookup.resolve(record.ex_date, per_share)
+        per_share = normalize_payment_amount(float(record.amount), records, document, None)
+        key = (record.ex_date, _round_amount(per_share))
+        by_source = reports.get(key[1], {})
+        dates = {day for days in by_source.values() for day in days}
+        resolved = record.payment_date or payment_lookup.by_ex_amount.get(key)
+        if resolved is None:
+            if len(dates) > 1:
+                # Conflicting exact payout matches should stay unconfirmed.
+                continue
+            resolved = next(iter(dates), None) or payment_lookup.resolve(record.ex_date, per_share)
         if resolved is not None:
-            record.payment_date = resolved
+            used_sources.update(source for source, days in by_source.items() if days == {resolved})
+            if record.payment_date is None:
+                records[index] = replace(record, payment_date=resolved)
             continue
 
         if median_lag is not None:
             inferred_date = record.ex_date + timedelta(days=median_lag)
             if inferred_date <= today:
-                record.payment_date = inferred_date
+                records[index] = replace(record, payment_date=inferred_date)
 
+    used_sources.update(_add_corroborated_announcements(records, feeds, today))
     document.dividend_history = sorted(records, key=lambda item: item.ex_date)
-    return set(payment_lookup.sources)
+    return used_sources | payment_lookup.sources
 
 
 def _fuzzy_match_row(
@@ -456,11 +495,11 @@ def reconcile_receipt_dates(
         )
 
         by_key = {(row.ex_date, round(row.per_share_usd, 6)): row for row in expected_paid}
-        stored = ctx.receipts.list_for_symbol(symbol)
+        stored = ctx.receipts.list_posted_between(
+            date.min, date.max, symbols={symbol}, computed_only=True
+        )
 
         for receipt in stored:
-            if receipt.source == "ibkr":
-                continue
             key = (receipt.ex_date, round(receipt.per_share_usd, 6))
             expected = by_key.get(key) or _fuzzy_match_row(
                 receipt.ex_date,

@@ -87,7 +87,7 @@ def test_primary_signals_and_evidence_rows() -> None:
             symbol="X",
             security_type=SecurityType.STANDARD,
             annual_dividend=1.0,
-            fcf_payout_ratio=88.0,
+            fcf_payout_ratio=120.0,
             earnings_payout_ratio=55.0,
             dividend_coverage=1.5,
             data_as_of=date(2026, 6, 30),
@@ -97,12 +97,12 @@ def test_primary_signals_and_evidence_rows() -> None:
     )
     messages = primary_signal_messages(assessment)
     assert messages
-    assert "88" in messages[0]
+    assert "120" in messages[0]
     rows = evidence_table_rows(assessment)
     labels = [label for label, _ in rows]
     assert "Dividend sustainability" in labels
     assert "Methodology" in labels
-    assert any(label.startswith("Signal ·") for label in labels)
+    assert any(label == "Signal · Monitor" and "120.0%" in detail for label, detail in rows)
     assert DISCLAIMER
     assert "not financial advice" in DISCLAIMER.lower()
     assert "does not recommend buying, selling, or holding" in DISCLAIMER.lower()
@@ -175,6 +175,9 @@ def test_render_dividend_alerts_checks_live_holdings_even_with_stale_rows(
         """
 from datetime import date, timedelta
 from types import SimpleNamespace
+
+import streamlit as st
+
 from ui.clear_dividend_risk_panel import render_portfolio_clear_dividend_risk
 
 history = [
@@ -199,7 +202,10 @@ docs = {
     symbol: SimpleNamespace(symbol=symbol, dividend_history=payments)
     for symbol, payments in histories.items()
 }
-render_portfolio_clear_dividend_risk(rows, vector_docs=docs, stock_by_symbol={}, yield_channels={})
+render_portfolio_clear_dividend_risk(
+    rows, vector_docs=docs, stock_by_symbol={}, yield_channels={},
+    compact=st.session_state.get("compact", False),
+)
 """
     ).run()
     assert not app.exception
@@ -208,13 +214,20 @@ render_portfolio_clear_dividend_risk(rows, vector_docs=docs, stock_by_symbol={},
     assert '<td>1</td><th scope="row">OPEN</th>' in markup
     assert "SOLD" not in markup
     assert "<strong>Dividend cut</strong>" in markup
-    assert "<strong>No dividend increase in 12 months</strong>" in markup
+    assert "No dividend increase in 12 months" not in markup
 
     growers = next(item for item in app.expander if item.label == "Dividend growers")
     assert growers.proto.expanded
     records = next(frame.value for frame in app.dataframe if "Years of raises" in frame.value)
     assert records["Ticker"].tolist() == ["GROWFAST", "GROW"]
     assert records["Years of raises"].tolist() == [2, 2]
+
+    app.session_state["compact"] = True
+    app.run()
+    assert not app.exception
+    assert [item.label for item in app.expander if item.label.startswith("High · ")] == [
+        "High · OPEN · Dividend cut"
+    ]
 
 
 def test_build_portfolio_clear_dividend_risk_summary() -> None:
@@ -265,9 +278,9 @@ def test_build_portfolio_clear_dividend_risk_summary() -> None:
             industry="Oil",
             annual_dividend=2.0,
             dividend_yield=7.5,
-            payout_ratio=55.0,
+            payout_ratio=125.0,
             fcf_payout_ratio=130.0,
-            dividend_coverage=1.2,
+            dividend_coverage=0.8,
             dividend_cagr_5y=1.0,
             dividend_history=[],
             last_updated=date(2026, 6, 30),
@@ -298,8 +311,8 @@ def test_build_portfolio_clear_dividend_risk_summary() -> None:
 
     metrics = portfolio_income_metric_items(portfolio)
     labels = [item[0] for item in metrics]
-    assert "Estimated annual income" in labels
-    assert "Income to watch" in labels
+    assert "Est. annual dividends" in labels
+    assert "Est. annual dividends to review" in labels
     assert "Holdings to watch" in labels
     assert "risk-adjusted" not in " ".join(labels).lower()
     watch = elevated_holdings_for_display(view.table_rows)
@@ -366,7 +379,7 @@ def test_build_portfolio_applies_yield_channel_zone() -> None:
 def test_format_helpers_and_income_resolution() -> None:
     assert format_as_of(date(2026, 6, 30)) == "June 30, 2026"
     assert format_as_of(None) == "Not available"
-    assert format_income(240.0) == "$240"
+    assert format_income(240.0) == "$240.00"
     assert format_income(None) == "Not available"
     assert confidence_label(ConfidenceLevel.MEDIUM) == "Medium"
 

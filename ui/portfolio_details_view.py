@@ -6,33 +6,28 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pandas as pd
 import streamlit as st
 
 from data_ingestion.deposits_store import MonthlyDeposit
+from data_ingestion.providers.dividend_calendars import MARKET_DIVIDEND_SOURCES
 from models.stock import StockData
 from services.dividend_timing import classify_dividend_timing
 from services.portfolio_allocation_service import PortfolioAllocationService, unpriced_tickers
 from services.portfolio_analysis_preload import PortfolioAnalysisPreload
-from services.portfolio_attention_service import (
-    PortfolioAttentionService,
-    normalize_attention_summary,
-)
 from services.portfolio_benchmark_service import BENCHMARKS, PortfolioBenchmarkService
 from services.portfolio_dashboard_service import PortfolioDashboardService
 from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_dividend_calendar import (
+    HoldingMonthDividend,
+    PortfolioDividendCalendar,
     build_portfolio_dividend_calendar,
     create_month_comparison_chart,
     create_month_payers_chart,
-    month_comparison_change_pct,
 )
-from services.portfolio_dividend_growth_service import (
-    SINCE_YEAR,
-    PortfolioDividendGrowthService,
-)
+from services.portfolio_dividend_growth_service import PortfolioDividendGrowthService
 from services.portfolio_dividend_income_service import PortfolioDividendIncomeService
 from services.portfolio_purchase_journal_service import PortfolioPurchaseJournalService
 from services.portfolio_zone_overview import (
@@ -50,11 +45,6 @@ from ui.components import UIComponents
 from ui.dividend_timing_display import dividend_timing_legend, render_dividend_timing_dataframe
 from ui.portfolio_home import PORTFOLIO_VIEW_HOLDING, PORTFOLIO_VIEW_OVERVIEW
 from ui.portfolio_manage_panel import render_tab_refresh_button
-from ui.portfolio_risk_panel import (
-    SESSION_SUMMARY_KEY,
-    get_cached_attention_summary,
-    refresh_portfolio_risks,
-)
 from ui.theme import (
     PORTFOLIO_TAB_SCOPES,
     current_portfolio_section_key,
@@ -64,6 +54,12 @@ from ui.theme import (
 )
 from ui.views import SingleStockView
 from utils.formatting import format_currency, format_large_number
+
+if TYPE_CHECKING:
+    from data_ingestion.dividend_income_store import MonthlyNetDividend
+    from data_ingestion.models import StockDocument
+    from services.portfolio_context import PortfolioContext
+    from services.portfolio_dividend_cash import PostedDividendPayer
 
 
 def _render_fx_progress_rows() -> None:
@@ -277,8 +273,10 @@ class PortfolioDetailsView:
     """Render the full portfolio details table."""
 
     @staticmethod
-    def _render_tab_header(tab_key: str, *, show_refresh: bool = False) -> None:
-        title, _scope = PORTFOLIO_TAB_SCOPES[tab_key]
+    def _render_tab_header(
+        tab_key: str, *, show_refresh: bool = False, title: str | None = None
+    ) -> None:
+        title = title or PORTFOLIO_TAB_SCOPES[tab_key][0]
         if show_refresh:
             col_title, col_refresh = st.columns([6, 1])
             with col_title:
@@ -290,7 +288,9 @@ class PortfolioDetailsView:
 
     @staticmethod
     def _rows_to_dataframe(
-        rows: list[PortfolioDetailRow], preload: PortfolioAnalysisPreload | None = None
+        rows: list[PortfolioDetailRow],
+        preload: PortfolioAnalysisPreload,
+        posted_gross: dict[str, float],
     ) -> pd.DataFrame:
         yield_channels = preload.yield_channels if preload else {}
 
@@ -321,6 +321,14 @@ class PortfolioDetailsView:
                     "Acquisition Value": row.acquisition_value,
                     "Profit": row.profit,
                     "Profit %": row.profit_pct,
+                    "Est. annual gross USD": row.annual_income,
+                    "Posted gross USD": posted_gross.get(row.ticker),
+                    "Est. yield on cost %": 100 * row.annual_income / row.acquisition_value
+                    if row.annual_income is not None and row.acquisition_value > 0
+                    else None,
+                    "Est. annual dividend / share (USD)": row.dividend_per_share,
+                    "Dividend yield %": row.dividend_yield_pct,
+                    "Share of est. income %": row.income_weight_pct,
                     "Est. Avg Price": row.estimated_avg_price,
                     "Medium Price Last 365 Days": row.medium_price_365d,
                     "180 Day Price": row.price_180d,
@@ -328,21 +336,15 @@ class PortfolioDetailsView:
                     "180": row.change_180d_pct,
                     "365 Day %": row.change_365d_pct,
                     "Weight %": row.weight_pct,
-                    "Div Yield %": row.dividend_yield_pct,
-                    "Div/Share": row.dividend_per_share,
-                    "Income/Year": row.annual_income,
-                    "Div Weight %": row.dividend_weight_pct,
-                    "Income Weight %": row.income_weight_pct,
-                    "Div Paid": row.dividends_paid,
                     "Growth Years": row.growth_years,
                     "Commission": row.commission,
                     "Sector": holding_allocation_label(row),
                     "% of Total Acquisitions": row.acquisition_share_pct,
                     "Evaluare Analisti": row.analyst_rating,
                     "P/FCF": row.price_to_fcf,
-                    "Compute Dividend": holding_dividend_note(row) or row.computed_dividend,
-                    "Ex Dividend Date": row.ex_dividend_date,
-                    "Dividend Pay Date": row.dividend_pay_date,
+                    "Dividend note": holding_dividend_note(row),
+                    "Market ex-date": row.ex_dividend_date,
+                    "Market pay date": row.dividend_pay_date,
                     "Data Source": row.data_source,
                     # Status badges: ⏳ = price being refreshed, 📉 = thin history
                     "Status": _row_status_badge(row),
@@ -379,6 +381,183 @@ class PortfolioDetailsView:
                 return f"{row.ticker} — {row.company}"
         return symbol
 
+    @staticmethod
+    def _dividend_calendar_frame(payments: list[HoldingMonthDividend], today: date) -> pd.DataFrame:
+        return pd.DataFrame(
+            [
+                {
+                    "Ticker": item.symbol,
+                    "Pay Date": item.payment_date,
+                    "Source": item.source_label,
+                    "Gross USD": item.expected_cash,
+                    "Net USD": item.net_cash,
+                    "Timing": classify_dividend_timing(
+                        today=today,
+                        ex_date=item.ex_date,
+                        pay_date=item.payment_date,
+                        status=item.status,
+                    ),
+                    "Ex-Date": item.ex_date,
+                    "Per Share": item.per_share,
+                    "Shares": item.shares,
+                    "Company": item.company,
+                }
+                for item in sorted(
+                    payments, key=lambda item: (item.payment_date or date.max, item.symbol)
+                )
+            ]
+        )
+
+    @staticmethod
+    def _render_upcoming_dividend_events(
+        calendar: PortfolioDividendCalendar, rows: list[PortfolioDetailRow]
+    ) -> None:
+        today = calendar.reference_date
+        active = [
+            item
+            for month in calendar.months[1:]
+            for item in month.holdings
+            if item.status != "received"
+        ]
+        next_payment = min(
+            (
+                item
+                for item in active
+                if item.payment_date is not None and item.payment_date >= today
+            ),
+            key=lambda item: (
+                item.payment_date or date.max,
+                item.status != "accrued",
+                item.status != "scheduled",
+                item.symbol,
+            ),
+            default=None,
+        )
+        ex_dates = [
+            (row.ex_dividend_date, row.ticker)
+            for row in rows
+            if row.ex_dividend_date is not None and row.ex_dividend_date >= today
+        ]
+        ex_dates.extend(
+            (item.ex_date, item.symbol)
+            for item in active
+            if item.ex_date is not None and item.ex_date >= today
+        )
+        next_ex = min(ex_dates, default=None)
+        tickers = sorted({row.ticker for row in rows})
+        if next_payment is None and next_ex is None:
+            return
+        payment_col, ex_col = st.columns(2)
+        with payment_col:
+            if next_payment is not None and next_payment.status in {"estimated", "projected"}:
+                st.caption("Next estimated payment")
+            else:
+                st.caption("Next cash date")
+            if next_payment and next_payment.payment_date is not None:
+                if st.button(
+                    f"{next_payment.payment_date:%d %b %Y} · {next_payment.symbol} · "
+                    f"${next_payment.expected_cash:,.2f} gross",
+                    key="dividend_next_payment",
+                    width="stretch",
+                ):
+                    _set_holding_selection(next_payment.symbol, nav_tickers=tickers)
+                st.caption(
+                    {
+                        "accrued": "Pending IBKR accrual",
+                        "scheduled": "Market pay date · amount estimated",
+                    }.get(next_payment.status, "Market estimate")
+                )
+            else:
+                st.caption("No dated payments in the outlook")
+        with ex_col:
+            st.caption("Next recorded ex-dividend date")
+            if next_ex:
+                ex_date, ticker = next_ex
+                if st.button(
+                    f"{ex_date:%d %b %Y} · {ticker}",
+                    key="dividend_next_ex_date",
+                    width="stretch",
+                ):
+                    _set_holding_selection(ticker, nav_tickers=tickers)
+            else:
+                st.caption("No upcoming ex-dividend date on file")
+
+    @classmethod
+    @st.fragment
+    def _render_dividend_schedule(
+        cls, calendar: PortfolioDividendCalendar, rows: list[PortfolioDetailRow]
+    ) -> None:
+        st.markdown("#### Payment schedule")
+        tickers = sorted({row.ticker for row in rows})
+        month_col, holding_col, source_col = st.columns(3)
+        months = {month.month_start: month for month in calendar.months}
+        month_dates = list(months)
+        ticker_options = ["All holdings", *tickers]
+        source_options = ["All sources", "Posted cash", "IBKR accrual", "Market estimate"]
+        month_key = "dividend_payment_month"
+        ticker_key = "dividend_payment_holding"
+        source_key = "dividend_payment_source"
+        saved_filters = st.session_state.get("_dividend_schedule_filters", {})
+        filter_options: dict[str, tuple[list[date] | list[str], date | str]] = {
+            month_key: (month_dates, calendar.current_month.month_start),
+            ticker_key: (ticker_options, ticker_options[0]),
+            source_key: (source_options, source_options[0]),
+        }
+        for key, (options, default) in filter_options.items():
+            selected = st.session_state.get(key, saved_filters.get(key, default))
+            value = selected if selected in options else default
+            if st.session_state.get(key) != value:
+                st.session_state[key] = value
+
+        month_date = (
+            month_col.selectbox(
+                "Payment month",
+                month_dates,
+                index=None,
+                format_func=lambda month: f"{month:%B %Y}",
+                key=month_key,
+            )
+            or calendar.current_month.month_start
+        )
+        ticker_filter = (
+            holding_col.selectbox("Holding", ticker_options, index=None, key=ticker_key)
+            or ticker_options[0]
+        )
+        source_filter = (
+            source_col.selectbox("Source", source_options, index=None, key=source_key)
+            or source_options[0]
+        )
+        st.session_state["_dividend_schedule_filters"] = {
+            month_key: month_date,
+            ticker_key: ticker_filter,
+            source_key: source_filter,
+        }
+        month = months[month_date]
+        payments = [
+            item
+            for item in month.holdings
+            if (ticker_filter == "All holdings" or item.symbol == ticker_filter)
+            and (source_filter == "All sources" or item.source_label == source_filter)
+        ]
+        if not payments:
+            st.caption("No dividend entries match this selection.")
+            return
+
+        frame = cls._dividend_calendar_frame(payments, calendar.reference_date)
+        dividend_timing_legend(selectable=True)
+        selection = render_dividend_timing_dataframe(
+            frame,
+            table_key=f"portfolio_monthly_payer_table_{month.month_start}_{ticker_filter}_{source_filter}",
+        )
+        selected = getattr(getattr(selection, "selection", None), "rows", None)
+        if selected:
+            _set_holding_selection(frame.iloc[selected[0]]["Ticker"], nav_tickers=tickers)
+
+        with st.expander("Chart of matching payments"):
+            payers_chart = create_month_payers_chart(payments, month.label)
+            if payers_chart:
+                show_chart(payers_chart, width="stretch", key="portfolio_monthly_payers")
+
     @classmethod
     def _render_monthly_dividend_exposure(
         cls,
@@ -406,208 +585,110 @@ class PortfolioDetailsView:
             stock_data=preload.stock_data,
             row_dates=row_dates,
             receipt_store=ctx.receipts,
+            months_ahead=12,
         )
 
         render_dividend_data_warnings_streamlit(
             collect_dividend_data_warnings(holdings, vector_docs, statuses, rows=rows)
         )
         current = calendar.current_month
-        last = calendar.last_month
-        next_month = calendar.next_month
 
-        st.caption(
-            "Amounts are in USD before withholding. Last month can combine IBKR payments "
-            "with estimates for missing payments. Next month includes scheduled payments and projections."
+        period = f"{current.month_start:%B %Y} · Open holdings · USD"
+        if calendar.statement_through is not None:
+            period += f" · Latest IBKR statement through {calendar.statement_through:%d %b %Y}"
+        st.caption(period)
+        market_sources = sorted(
+            {
+                source
+                for status in statuses.values()
+                for source in status.payment_date_sources
+                if source in MARKET_DIVIDEND_SOURCES
+            }
+        )
+        if market_sources:
+            st.caption(f"Market dates supported by {', '.join(market_sources)}")
+
+        month_totals: dict[date, dict[str, float | None]] = {}
+        for month in calendar.months:
+            payment_statuses = {item.status for item in month.holdings}
+            month_totals[month.month_start] = {
+                "Posted gross USD": month.received_cash if "received" in payment_statuses else None,
+                "Posted net USD": month.posted_net_cash,
+                "Pending IBKR gross USD": month.accrued_cash
+                if "accrued" in payment_statuses
+                else None,
+                "Market estimate gross USD": month.market_estimate_cash
+                if payment_statuses & {"estimated", "scheduled", "projected"}
+                else None,
+            }
+        totals = month_totals[current.month_start]
+        posted, pending, market = st.columns(3)
+        gross, net = totals["Posted gross USD"], totals["Posted net USD"]
+        posted.metric("Posted cash · gross", f"${gross:,.2f}" if gross is not None else "—")
+        posted.caption(
+            f"${net:,.2f} net after withholding" if net is not None else "No posted receipts"
         )
 
-        this_month_estimate = current.total_cash
-        last_month_cash = last.total_cash
-        last_month_posted = last.posted_net_cash is not None
-        last_month_estimated = last.estimated_paid_cash > 0
-        next_month_estimate = next_month.total_cash
-        delta_paid_vs_last = None
-        if last_month_cash > 0:
-            delta_paid_vs_last = month_comparison_change_pct(
-                current.received_cash,
-                last_month_cash,
+        accrued = totals["Pending IBKR gross USD"]
+        pending.metric("Pending IBKR · gross", f"${accrued:,.2f}" if accrued is not None else "—")
+        if accrued is not None:
+            due = sum(
+                item.expected_cash
+                for item in current.holdings
+                if item.status == "accrued"
+                and item.payment_date is not None
+                and item.payment_date <= calendar.reference_date
             )
-        delta_vs_next = next_month_estimate - this_month_estimate
-
-        col1, col2, col3 = st.columns(3)
-        col4, col5 = st.columns(2)
-        with col1:
-            st.metric(
-                "This month (est.)",
-                f"${this_month_estimate:,.2f}",
-                f"{current.payer_count} payers · {current.label}",
-                help=(
-                    f"Estimated total for {current.label}. "
-                    f"Scheduled ${current.scheduled_cash:,.2f}"
-                    + (
-                        f" · projected ${current.projected_cash:,.2f}"
-                        if current.projected_cash
-                        else ""
-                    )
-                    + f" · paid so far ${current.received_cash:,.2f}"
-                ),
-            )
-        with col2:
-            st.metric(
-                "Paid so far",
-                f"${current.received_cash:,.2f}",
-                f"{delta_paid_vs_last:+.1f}% vs last month"
-                if delta_paid_vs_last is not None
-                else f"{current.received_payer_count} received",
-                delta_color="normal" if (delta_paid_vs_last or 0) >= 0 else "inverse",
-                help="Cash already received this month (imported broker receipts)",
-            )
-        with col3:
-            st.metric(
-                "Last month (est.)"
-                if last_month_estimated or not last_month_posted
-                else "Last month (gross paid)",
-                f"${last_month_cash:,.2f}",
-                f"${last.posted_net_cash:,.2f} confirmed net"
-                if last.posted_net_cash is not None
-                else f"{last.payer_count} payers · {last.label}",
-                delta_color="off",
-                help=(
-                    f"${last.received_cash:,.2f} confirmed gross from IBKR. "
-                    f"${last.estimated_paid_cash:,.2f} estimated from payment history."
-                ),
-            )
-        with col4:
-            st.metric(
-                "Next month (est.)",
-                f"${next_month_estimate:,.2f}",
-                f"${next_month.scheduled_cash:,.2f} scheduled · "
-                f"${next_month.projected_cash:,.2f} projected",
-                delta_color="off",
-                help=f"Estimated gross dividends for {next_month.label}",
-            )
-        with col5:
-            monthly_income = sum(row.annual_income or 0.0 for row in rows) / 12.0
-            run_rate = monthly_income if monthly_income > 0 else (this_month_estimate * 12)
-            st.metric(
-                "Monthly income",
-                f"${run_rate:,.2f}",
-                f"${delta_vs_next:+,.0f} vs this month est.",
-                delta_color="normal" if delta_vs_next >= 0 else "inverse",
-                help="Portfolio annual dividend income ÷ 12 (same basis as holdings table)",
-            )
-
-        comparison = create_month_comparison_chart(calendar)
-        if comparison:
-            show_chart(comparison, width="stretch", key="portfolio_monthly_comparison")
-
-        payers_chart = create_month_payers_chart(current)
-        if payers_chart:
-            show_chart(payers_chart, width="stretch", key="portfolio_monthly_payers")
-        elif current.payer_count == 0:
-            st.info("No dividend payments expected this month based on available history.")
-
-        st.markdown(f"#### Paying this month ({current.label})")
-        dividend_timing_legend()
-        if not current.holdings:
-            st.caption("No holdings matched the current-month dividend schedule.")
+            later = round(accrued - due, 2)
+            note = f"${due:,.2f} due by {calendar.reference_date:%d %b}"
+            if later:
+                note += f" · ${later:,.2f} scheduled later this month"
+            pending.caption(note)
         else:
-            today = calendar.reference_date
-            payer_rows = []
-            for item in current.holdings:
-                payer_rows.append(
-                    {
-                        "Ticker": item.symbol,
-                        "Company": item.company,
-                        "Timing": classify_dividend_timing(
-                            today=today,
-                            ex_date=item.ex_date,
-                            pay_date=item.payment_date,
-                            status=item.status,
-                        ),
-                        "Ex-Date": item.ex_date,
-                        "Pay Date": item.payment_date,
-                        "Per Share": item.per_share,
-                        "Shares": item.shares,
-                        "Expected Cash": item.expected_cash,
-                    }
-                )
-            payer_df = pd.DataFrame(payer_rows)
-            payer_selection = render_dividend_timing_dataframe(
-                payer_df,
-                table_key="portfolio_monthly_payer_table",
+            pending.caption("No pending broker accruals")
+
+        estimate = totals["Market estimate gross USD"]
+        market.metric(
+            "Market estimates · gross", f"${estimate:,.2f}" if estimate is not None else "—"
+        )
+        market.caption(
+            "Unconfirmed by broker" if estimate is not None else "No unmatched estimates"
+        )
+
+        cls._render_upcoming_dividend_events(calendar, rows)
+        cls._render_dividend_schedule(calendar, rows)
+        with st.expander("Monthly outlook · 12 months ahead"):
+            future = calendar.months[2:]
+            st.caption(
+                f"{future[0].month_start:%b %Y} – {future[-1].month_start:%b %Y} · Gross USD"
             )
-            selected = getattr(getattr(payer_selection, "selection", None), "rows", None)
-            if selected:
-                _set_holding_selection(
-                    payer_df.iloc[selected[0]]["Ticker"],
-                    nav_tickers=[item.symbol for item in current.holdings],
-                )
-
-        last_month_basis = "IBKR payments" if last_month_posted else "estimated"
-        if last_month_posted and last_month_estimated:
-            last_month_basis = "IBKR payments and estimates"
-        with st.expander(f"Last month detail — {last.label} ({last_month_basis})"):
-            if not last.holdings:
-                st.write("No dividend payments estimated for this month.")
-            else:
-                detail = pd.DataFrame(
-                    [
-                        {
-                            "Ticker": item.symbol,
-                            "Company": item.company,
-                            "Timing": classify_dividend_timing(
-                                today=calendar.reference_date,
-                                ex_date=item.ex_date,
-                                pay_date=item.payment_date,
-                                status=item.status,
-                            ),
-                            "Pay Date": item.payment_date,
-                            "Per Share": item.per_share,
-                            "Shares": item.shares,
-                            (
-                                "Received" if last_month_posted else "Expected Cash"
-                            ): item.expected_cash,
-                        }
-                        for item in last.holdings
-                    ]
-                )
-                render_dividend_timing_dataframe(
-                    detail,
-                    table_key="portfolio_last_month_dividends",
-                    on_select=False,
-                )
-
-        with st.expander(f"Next month detail — {next_month.label} (expected)"):
-            if not next_month.holdings:
-                st.write("No expected payers.")
-            else:
-                detail = pd.DataFrame(
-                    [
-                        {
-                            "Ticker": item.symbol,
-                            "Company": item.company,
-                            "Timing": "Projected (estimated)"
-                            if item.status == "projected"
-                            else classify_dividend_timing(
-                                today=calendar.reference_date,
-                                ex_date=item.ex_date,
-                                pay_date=item.payment_date,
-                                status=item.status,
-                            ),
-                            "Per Share": item.per_share,
-                            "Shares": item.shares,
-                            "Expected Cash": item.expected_cash,
-                            "Ex-Date": item.ex_date,
-                            "Pay Date": item.payment_date,
-                        }
-                        for item in next_month.holdings
-                    ]
-                )
-                render_dividend_timing_dataframe(
-                    detail,
-                    table_key="portfolio_next_month_dividends",
-                    on_select=False,
-                )
+            ibkr, market = st.columns(2)
+            for column, label, field in (
+                (ibkr, "Pending IBKR accruals", "Pending IBKR gross USD"),
+                (market, "Market dividend estimates", "Market estimate gross USD"),
+            ):
+                amounts = [
+                    amount
+                    for month in future
+                    if (amount := month_totals[month.month_start][field]) is not None
+                ]
+                column.metric(label, f"${sum(amounts):,.2f}" if amounts else "—")
+            st.caption(
+                "Future amounts use open holdings and available payout history. Projected dates can change."
+            )
+            comparison = create_month_comparison_chart(calendar)
+            if comparison:
+                show_chart(comparison, width="stretch", key="portfolio_monthly_comparison")
+            st.dataframe(
+                pd.DataFrame(
+                    [{"Month": f"{month:%b %Y}", **sums} for month, sums in month_totals.items()]
+                ),
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    column: st.column_config.NumberColumn(format="$%.2f") for column in totals
+                },
+            )
 
     @classmethod
     def _render_zone_overview(
@@ -798,12 +879,19 @@ class PortfolioDetailsView:
         if st.session_state.get("portfolio_holding_nav_symbol") not in nav_tickers:
             st.session_state.pop("portfolio_holding_nav_symbol", None)
 
-        nav_bar = st.columns([1, 5, 2])
+        section = current_portfolio_section_key()
+        back_section = section if section in {"dividends", "dividend_growth"} else "dashboard"
+        back_label = (
+            "Portfolio growth"
+            if back_section == "dividend_growth"
+            else PORTFOLIO_TAB_SCOPES[back_section][0]
+        )
+        nav_bar = st.columns([2, 5, 2])
         with nav_bar[0]:
-            if st.button("← Home", type="primary", use_container_width=True):
-                from ui.portfolio_home import navigate_to_portfolio_home
+            if st.button(f"← {back_label}", type="primary", width="stretch", key="holding_back"):
+                from ui.portfolio_home import navigate_to_portfolio_section
 
-                navigate_to_portfolio_home()
+                navigate_to_portfolio_section(back_section)
         with nav_bar[2]:
             nav_label = "Switch S&P ticker" if research_mode else "Switch holding"
             selected_symbol = st.selectbox(
@@ -847,6 +935,13 @@ class PortfolioDetailsView:
             selected_symbol,
             preload,
         )
+        focus_row = next((row for row in rows if row.ticker == selected_symbol), None)
+        if focus_row is not None:
+            from services.portfolio_context import create_portfolio_context
+
+            with st.expander("Dividend cash for this holding", expanded=True):
+                cls._render_holding_dividend_cash(focus_row, vector_doc, create_portfolio_context())
+
         if stock_data is None:
             st.error(
                 f"Could not load analysis for **{selected_symbol}**. "
@@ -863,9 +958,6 @@ class PortfolioDetailsView:
             vector_doc=vector_doc,
         )
 
-        focus_row = next((row for row in rows if row.ticker == selected_symbol), None)
-        if focus_row is None and rows:
-            focus_row = rows[0]
         if focus_row is not None:
             cls._render_portfolio_holding_comparison(
                 selected_symbol,
@@ -1033,162 +1125,6 @@ class PortfolioDetailsView:
                     _set_holding_selection(peer_symbol, nav_tickers=nav_tickers)
 
     @classmethod
-    def _render_dividend_timing_table(
-        cls, rows: list[PortfolioDetailRow], timing_df: pd.DataFrame, *, table_key: str
-    ) -> None:
-        if timing_df.empty:
-            return
-        selection = render_dividend_timing_dataframe(
-            timing_df,
-            table_key=table_key,
-        )
-        selected_rows = getattr(getattr(selection, "selection", None), "rows", None)
-        if selected_rows:
-            ticker = timing_df.iloc[selected_rows[0]]["Ticker"]
-            nav = [row.ticker for row in rows]
-            _set_holding_selection(ticker, nav_tickers=nav)
-
-    @classmethod
-    def _render_attention_table(
-        cls, rows: list[PortfolioDetailRow], watch_df: pd.DataFrame, *, table_key: str
-    ) -> None:
-        if watch_df.empty:
-            return
-        selection = st.dataframe(
-            watch_df,
-            width="stretch",
-            hide_index=True,
-            on_select="rerun",
-            selection_mode="single-row",
-            key=table_key,
-            column_config={
-                "Weight %": st.column_config.NumberColumn(format="%.2f%%"),
-                "Profit %": st.column_config.NumberColumn(format="%+.2f%%"),
-            },
-        )
-        selected_rows = getattr(getattr(selection, "selection", None), "rows", None)
-        if selected_rows:
-            ticker = watch_df.iloc[selected_rows[0]]["Ticker"]
-            nav = [row.ticker for row in rows]
-            _set_holding_selection(ticker, nav_tickers=nav)
-
-    @classmethod
-    def _render_attention_watchlist(
-        cls, rows: list[PortfolioDetailRow], preload: PortfolioAnalysisPreload
-    ) -> None:
-        """Dividend timing list + risk watchlist (negative signals only)."""
-        service = PortfolioAttentionService()
-        include_news = st.checkbox(
-            "Scan recent news for risk-flagged tickers (slower)",
-            value=False,
-            key="portfolio_attention_include_news",
-            help="Fetches headlines for up to 15 tickers on the risk watchlist.",
-        )
-
-        summary = get_cached_attention_summary()
-        if include_news:
-            with st.spinner("Fetching news for risk-flagged tickers…"):
-                summary = refresh_portfolio_risks(
-                    force=True,
-                    include_news=True,
-                    rows=rows,
-                    preload=preload,
-                )
-        elif summary is None:
-            summary = service.build_summary(rows, preload)
-            from services.portfolio_risk_monitor_service import PortfolioRiskMonitorService
-
-            st.session_state[SESSION_SUMMARY_KEY] = PortfolioRiskMonitorService.summary_to_store(
-                summary
-            )
-        else:
-            summary = summary or service.build_summary(rows, preload)
-
-        summary = normalize_attention_summary(summary)
-        if summary is None:
-            st.warning("Attention data is not available yet. Refresh the risk scan in the sidebar.")
-            return
-
-        from ui.user_guidance import mark_upcoming_dividends_viewed, render_actionable_empty_state
-
-        mark_upcoming_dividends_viewed()
-        st.markdown("##### Dividend calendar (upcoming)")
-        st.caption(
-            "Ex-dividend and payment dates coming up — informational only, not a risk score."
-        )
-        dividend_df = service.to_dataframe(summary, list_kind="dividend")
-        if summary.dividend_total == 0:
-            render_actionable_empty_state(
-                title="No upcoming dividends available",
-                description=(
-                    "Upcoming payments appear after dividend declarations or estimates "
-                    "are available for your current holdings."
-                ),
-                icon="📅",
-                primary_action_label="Review holdings",
-                primary_action_route="holdings",
-                secondary_action_label="Dividend terms",
-                secondary_action_route="help:dividends",
-                key_prefix="empty_upcoming_divs",
-            )
-        else:
-            d1, d2 = st.columns(2)
-            d1.metric("Upcoming events", summary.dividend_total)
-            d2.metric("Ex-date within 3 weeks", summary.dividend_upcoming_ex_count)
-            dividend_timing_legend()
-            cls._render_dividend_timing_table(
-                rows, dividend_df, table_key="portfolio_dividend_attention_table"
-            )
-
-        st.divider()
-        st.markdown("##### Buy opportunities")
-        st.caption(
-            "Holdings in green / deep-value yield zones with supportive signals — "
-            "high priority means a strong fit to research for a buy."
-        )
-        opp_df = service.to_dataframe(summary, list_kind="opportunity")
-        if summary.opportunity_total == 0:
-            st.info("No buy-zone opportunities flagged with the current rules.")
-        else:
-            o1, o2 = st.columns(2)
-            o1.metric("Opportunities", summary.opportunity_total)
-            o2.metric("High priority", summary.high_count)
-            cls._render_attention_table(rows, opp_df, table_key="portfolio_opportunity_table")
-
-        st.divider()
-        st.markdown("##### High-risk watchlist")
-        st.caption(
-            "Only material, compounded issues — deep losses, sell ratings, "
-            "expensive yield zones while underwater, and optional bearish news."
-        )
-        risk_df = service.to_dataframe(summary, list_kind="risk")
-
-        if summary.total == 0:
-            st.success("No high-risk holdings right now.")
-        else:
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("High risk", summary.total)
-            by_cat = summary.by_category
-            c2.metric("Exposure", by_cat.get("Exposure", 0))
-            c3.metric("Estimates", by_cat.get("Estimates", 0))
-            c4.metric("News", by_cat.get("News", 0))
-            cls._render_attention_table(rows, risk_df, table_key="portfolio_attention_table")
-
-        with st.expander("What triggers each list?"):
-            st.markdown(
-                """
-                **Dividend calendar** — upcoming ex-dates and payment dates (row colors,
-                not severity). Paid events are omitted from this list.
-
-                **Buy opportunities** — deep value / value yield zones, price below
-                fair-yield level, buy-rated analysts, dividend safety, and growth streak.
-
-                **High-risk watchlist** — only high-severity compounded problems
-                (not single minor signals). News scan applies to names already at risk.
-                """
-            )
-
-    @classmethod
     def _render_allocations(
         cls,
         rows: list[PortfolioDetailRow],
@@ -1279,88 +1215,8 @@ class PortfolioDetailsView:
             )
 
     @classmethod
-    def _render_dashboard_page(
-        cls,
-        rows: list[PortfolioDetailRow] | None = None,
-        preload: PortfolioAnalysisPreload | None = None,
-        *,
-        compact: bool = False,
-    ) -> None:
-        """High-level portfolio dashboard with monthly evolution since inception."""
-        _ensure_yield_preload_if_needed()
-        if preload is None or st.session_state.get("portfolio_fast_loaded"):
-            preload = _preload_from_session()
-
-        from services.dividend_terminology import term_help
-        from services.portfolio_month_dividends import cached_current_month_paid_dividends
-
-        month_paid = cached_current_month_paid_dividends(rows=rows, preload=preload)
-        # Home already shows this month's receipts above the dashboard charts.
-        if month_paid is not None and not compact:
-            st.markdown("##### Dividends received this month")
-            st.caption(
-                "Open holdings only. Receipts for sold positions stay in dividend history "
-                "and are not included in this month card."
-            )
-            paid_row1_a, paid_row1_b, paid_row1_c = st.columns(3)
-            no_payments = month_paid.payer_count == 0 and month_paid.gross_usd <= 0
-            gross_value = "—" if no_payments else f"${month_paid.gross_usd:,.2f}"
-            net_label = "Net (est.)" if month_paid.net_is_estimate else "Net received"
-            tax_label = "Withholding (est.)" if month_paid.net_is_estimate else "Withholding"
-            with paid_row1_a:
-                st.metric(
-                    "Gross received",
-                    gross_value,
-                    "No payments recorded" if no_payments else month_paid.through_label,
-                    help=(
-                        f"{term_help('gross_dividend')} "
-                        f"{term_help('received_dividend')} "
-                        f"Pay date in {month_paid.month_label}, "
-                        f"on or before {month_paid.through_date.strftime('%d %b %Y')}. "
-                        "Limited to symbols you currently hold."
-                    ),
-                )
-            with paid_row1_b:
-                st.metric(
-                    net_label,
-                    f"${month_paid.net_usd:,.2f}" if month_paid.net_usd is not None else "—",
-                    f"{month_paid.payer_count} payment{'s' if month_paid.payer_count != 1 else ''}"
-                    if month_paid.payer_count
-                    else "None yet",
-                    help=(
-                        f"{term_help('net_dividend')} "
-                        + (
-                            "Estimated as gross minus 10% when the broker receipt has no withholding."
-                            if month_paid.net_is_estimate
-                            else "Taken from broker receipt net and withholding."
-                        )
-                    ),
-                )
-            with paid_row1_c:
-                if month_paid.net_usd is not None and month_paid.gross_usd > 0:
-                    tax = round(month_paid.gross_usd - month_paid.net_usd, 2)
-                    tax_delta = "10%" if month_paid.net_is_estimate else None
-                    st.metric(
-                        tax_label,
-                        f"${tax:,.2f}",
-                        tax_delta,
-                        help=(
-                            f"{term_help('withholding_tax')} "
-                            + (
-                                f"Estimate for {month_paid.through_label}."
-                                if month_paid.net_is_estimate
-                                else f"Broker withholding for {month_paid.through_label}."
-                            )
-                        ),
-                    )
-                else:
-                    st.metric(
-                        "Tax (est.)",
-                        "—",
-                        help="Reload live data after dividend sync",
-                    )
-            st.divider()
-
+    def _render_dashboard_history(cls, rows: list[PortfolioDetailRow] | None) -> None:
+        """Show monthly performance in Home's History tab."""
         _, fx_loading = _prepare_fx_history()
         service = PortfolioDashboardService()
         deposits = service.list_deposits()
@@ -1409,38 +1265,6 @@ class PortfolioDetailsView:
                 else "—",
                 help="Last month portfolio change vs prior month",
             )
-
-        if not compact:
-            if holdings_snapshot:
-                st.markdown("##### Current positions (USD)")
-                h1, h2 = st.columns(2)
-                h3, h4 = st.columns(2)
-                with h1:
-                    st.metric("Value", f"${holdings_snapshot.current_value_usd:,.0f}")
-                with h2:
-                    st.metric(
-                        "Profit",
-                        f"${holdings_snapshot.profit_usd:+,.0f}",
-                        f"{holdings_snapshot.profit_pct:+.1f}%"
-                        if holdings_snapshot.profit_pct is not None
-                        else None,
-                    )
-                with h3:
-                    st.metric(
-                        "Annual income",
-                        f"${holdings_snapshot.annual_dividend_income_usd:,.0f}",
-                    )
-                with h4:
-                    st.metric(
-                        "Dividends received",
-                        f"${holdings_snapshot.lifetime_dividends_usd:,.0f}",
-                    )
-            elif rows:
-                st.caption("Run **Refresh lists** in the sidebar for watchlists below.")
-
-        if rows and preload and st.session_state.get("portfolio_analysis_ready"):
-            st.divider()
-            cls._render_attention_watchlist(rows, preload)
 
         st.markdown("##### Portfolio evolution (USD)")
         st.caption(
@@ -1892,14 +1716,181 @@ class PortfolioDetailsView:
                 if price_chart:
                     show_chart(price_chart, width="stretch", key="purchase_journal_prices")
 
+    @staticmethod
+    def _render_linked_growth_table(
+        frame: pd.DataFrame, *, table_key: str, column_config: dict[str, Any]
+    ) -> None:
+        from ui.portfolio_home import set_holding_selection
+
+        tickers = frame["Ticker"].tolist()
+
+        def open_selected_holding() -> None:
+            rows_selected = st.session_state[table_key]["selection"]["rows"]
+            if rows_selected and 0 <= rows_selected[0] < len(tickers):
+                selected = tickers[rows_selected[0]]
+                st.session_state.pop(table_key, None)
+                set_holding_selection(selected, nav_tickers=tickers, rerun=False)
+
+        st.dataframe(
+            frame,
+            width="stretch",
+            hide_index=True,
+            key=table_key,
+            selection_mode="single-row",
+            on_select=open_selected_holding,
+            column_config={"Ticker": st.column_config.TextColumn(pinned=True), **column_config},
+        )
+
+    @classmethod
+    def _render_business_growth(
+        cls, rows: list[PortfolioDetailRow], preload: PortfolioAnalysisPreload
+    ) -> None:
+        from services.clear_dividend_risk import load_risk_documents
+        from services.portfolio_open_holdings import filter_open_portfolio_rows
+        from services.portfolio_session import is_demo_session
+        from services.research_screen import owned_company_growth
+        from ui.design_system import render_metric_grid
+
+        active = (
+            [row for row in rows if row.shares > 0]
+            if is_demo_session()
+            else filter_open_portfolio_rows(rows)
+        )
+        if not active:
+            st.info("Add holdings to compare business growth across your portfolio.")
+            return
+        documents = load_risk_documents(
+            [row.ticker for row in active], documents=preload.vector_docs
+        )
+        frame = pd.DataFrame(owned_company_growth(active, documents))
+        growing = frame["Business trend"].eq("Both growing")
+        declining = frame["Business trend"].eq("Both declining")
+        comparable = frame["Business trend"].isin(
+            ["Both growing", "Both declining", "Mixed or flat"]
+        )
+        priced = frame["Market value USD"].sum()
+        declining_share = (
+            f"{frame.loc[declining, 'Market value USD'].sum() / priced:.1%}"
+            if priced > 0
+            and (not declining.any() or frame.loc[declining, "Market value USD"].notna().all())
+            else "—"
+        )
+        render_metric_grid(
+            [
+                (
+                    "Growth data coverage",
+                    f"{comparable.sum()} of {len(frame)} holdings",
+                    "Sales and earnings growth available",
+                    False,
+                ),
+                (
+                    "Sales and earnings both up",
+                    f"{growing.sum()} holdings",
+                    "Year-over-year changes from the market library",
+                    True,
+                ),
+                (
+                    "Exposure to declining businesses",
+                    declining_share,
+                    f"{declining.sum()} holdings with sales and earnings down · share of priced value",
+                    False,
+                ),
+            ]
+        )
+        st.caption(
+            "Growth figures are year over year. Library update dates and available reporting "
+            "periods are shown separately. Funds and REITs have their own labels."
+        )
+
+        search_col, filter_col, sort_col = st.columns([1.4, 1, 1], gap="small")
+        query = search_col.text_input(
+            "Find a holding", placeholder="Ticker or company", key="owned_growth_search"
+        ).strip()
+        view = filter_col.selectbox(
+            "Show",
+            ["All holdings", "Both growing", "Both declining", "Mixed or flat", "Data gaps"],
+            key="owned_growth_filter",
+        )
+        sorts = {
+            "Market value": ("Market value USD", False),
+            "Revenue growth": ("Revenue YoY %", False),
+            "Earnings growth": ("Earnings YoY %", False),
+            "Lowest earnings growth": ("Earnings YoY %", True),
+            "Free cash flow growth": ("FCF YoY %", False),
+        }
+        order = sort_col.selectbox("Sort by", sorts, key="owned_growth_sort")
+        if query:
+            frame = frame[
+                frame["Ticker"].str.contains(query, case=False, regex=False)
+                | frame["Company"].str.contains(query, case=False, regex=False)
+            ]
+        if view == "Data gaps":
+            frame = frame[
+                frame["Business trend"].isin(
+                    ["Data incomplete", "Older report", "Invalid report date"]
+                )
+            ]
+        elif view != "All holdings":
+            frame = frame[frame["Business trend"].eq(view)]
+        if frame.empty:
+            st.info("No holdings match this search and filter.")
+            return
+
+        sort_column, ascending = sorts[order]
+        frame = frame.sort_values([sort_column, "Ticker"], ascending=[ascending, True])
+        st.caption(f"{len(frame)} of {len(active)} holdings · Select a row to open its analysis")
+        cls._render_linked_growth_table(
+            frame,
+            table_key="owned_growth_positions",
+            column_config={
+                **{
+                    column: st.column_config.NumberColumn(format="%+.1f%%")
+                    for column in ("Revenue YoY %", "Earnings YoY %", "FCF YoY %", "1Y price %")
+                },
+                "Business trend": st.column_config.TextColumn(width="medium"),
+                "Market value USD": st.column_config.NumberColumn("Market value", format="dollar"),
+                "Forward P/E": st.column_config.NumberColumn(
+                    format="%.1fx", help="Price divided by estimated future earnings."
+                ),
+                "Report period": st.column_config.DateColumn(format="DD MMM YYYY"),
+                "Library updated": st.column_config.DateColumn(format="DD MMM YYYY"),
+            },
+        )
+
+        if st.toggle("Show revenue and earnings comparison", key="owned_growth_chart"):
+            import plotly.express as px
+
+            from utils.chart_theme import style_figure
+
+            chart_rows = frame[comparable.reindex(frame.index)]
+            if chart_rows.empty:
+                st.caption("No matching holdings have comparable sales and earnings figures.")
+                return
+            figure = px.scatter(
+                chart_rows,
+                x="Revenue YoY %",
+                y="Earnings YoY %",
+                color="Business trend",
+                color_discrete_map={
+                    "Both growing": "#34d399",
+                    "Both declining": "#f87171",
+                    "Mixed or flat": "#fbbf24",
+                },
+                hover_name="Ticker",
+                hover_data=["Company", "Market value USD"],
+                height=360,
+            )
+            figure.add_hline(y=0, line_dash="dot", line_color="#64748b")
+            figure.add_vline(x=0, line_dash="dot", line_color="#64748b")
+            show_chart(style_figure(figure), width="stretch", key="owned_growth_scatter")
+
     @classmethod
     def _render_dividend_growth_page(cls) -> None:
-        """Annual dividend per share and growth since 2021 for all holdings."""
+        """Compare regular annual dividends per share across holdings."""
         from auth.user_context import current_user_id, resolve_portfolio_db_path
-        from ui.user_guidance import mark_upcoming_dividends_viewed
+        from ui.design_system import render_metric_grid
         from utils.portfolio_db import compute_portfolio_db_fingerprint
 
-        mark_upcoming_dividends_viewed()
         try:
             db_path = resolve_portfolio_db_path()
             fingerprint = compute_portfolio_db_fingerprint(db_path)
@@ -1908,118 +1899,136 @@ class PortfolioDetailsView:
             st.warning(f"Could not load dividend history: {exc}")
             return
 
-        service = PortfolioDividendGrowthService()
-
-        st.markdown(f"##### Overview (since {SINCE_YEAR})")
-        st.caption(
-            "Annual dividend per share from analysed stocks. "
-            "Green heatmap cells = higher DPS vs prior years. "
-            "Current year is projected (est.) for fair comparison with complete years."
-        )
-
         if not growth_data:
-            st.info(
-                "No dividend history in the database for current positions. "
-                "Run `python ingest_data.py --backfill-history` or **Backfill thin history** in the admin console."
-            )
+            st.info("No regular dividend history is available for the open holdings.")
             return
 
-        with_growth = sum(1 for item in growth_data if item.growth_years > 0)
-        avg_cagr = [
-            item.cagr_since_start for item in growth_data if item.cagr_since_start is not None
-        ]
-        m1, m2, m3, m4 = st.columns(4)
-        with m1:
-            st.metric("Symbols with history", len(growth_data))
-        with m2:
-            st.metric("With recent growth", with_growth)
-        with m3:
-            st.metric(
-                "Avg CAGR %",
-                f"{sum(avg_cagr) / len(avg_cagr):.1f}%" if avg_cagr else "—",
-            )
-        with m4:
-            cash_latest = service.portfolio_cash_by_year(growth_data)
-            latest_cash = (
-                float(cash_latest.iloc[-1]["Est. dividends $"]) if not cash_latest.empty else 0
-            )
-            st.metric(
-                f"Cash {cash_latest.iloc[-1]['Year'] if not cash_latest.empty else '—'}",
-                f"${latest_cash:,.0f}",
-            )
-
-        portfolio_cash = service.create_portfolio_cash_chart(growth_data)
-        if portfolio_cash:
-            show_chart(
-                portfolio_cash,
-                width="stretch",
-                key="dividend_growth_portfolio_cash",
-            )
-
-        heatmap = service.create_annual_heatmap(growth_data)
-        if heatmap:
-            show_chart(
-                heatmap,
-                width="stretch",
-                key="dividend_growth_heatmap",
-            )
-
-        yoy_heat = service.create_yoy_heatmap(growth_data)
-        if yoy_heat:
-            show_chart(
-                yoy_heat,
-                width="stretch",
-                key="dividend_growth_yoy",
-            )
-
-        tickers = sorted(item.symbol for item in growth_data)
-        selected = st.multiselect(
-            "Select tickers for line chart",
-            tickers,
-            default=tickers[:12],
-            key="dividend_growth_ticker_filter",
+        year = date.today().year - 1
+        annual_changes = {item.symbol: item.annual_growth_pct.get(year) for item in growth_data}
+        raised = {
+            symbol for symbol, value in annual_changes.items() if value is not None and value > 0
+        }
+        lower = {
+            symbol for symbol, value in annual_changes.items() if value is not None and value < 0
+        }
+        comparable = sum(value is not None for value in annual_changes.values())
+        render_metric_grid(
+            [
+                (
+                    "Comparable payout history",
+                    f"{comparable} of {len(growth_data)} payers",
+                    f"{year - 1} to {year}",
+                    False,
+                ),
+                (
+                    "Higher regular payouts",
+                    f"{len(raised)} holdings",
+                    f"{year} vs {year - 1} per share",
+                    True,
+                ),
+                (
+                    "Lower regular payouts",
+                    f"{len(lower)} holdings",
+                    f"{year} vs {year - 1} per share",
+                    False,
+                ),
+            ]
         )
-        filtered = [item for item in growth_data if item.symbol in selected]
-        if filtered:
-            lines = service.create_growth_lines_chart(filtered, max_lines=len(filtered))
-            if lines:
-                show_chart(
-                    lines,
-                    width="stretch",
-                    key="dividend_growth_lines",
-                )
+        st.caption(
+            "Regular payouts are grouped by ex-date. Growth compares completed years with similar "
+            "payment schedules. YTD shows regular dividends observed so far."
+        )
 
-        st.markdown("##### Annual dividend / share (table)")
-        matrix = service.annual_matrix_dataframe(growth_data)
-        year_cols = [
-            column
-            for column in matrix.columns
-            if column not in {"Ticker", "Company", "Growth years", "CAGR %"}
+        search_col, filter_col = st.columns(2, gap="small")
+        query = (
+            search_col.text_input(
+                "Find a payer", placeholder="Ticker or company", key="payout_growth_search"
+            )
+            .strip()
+            .casefold()
+        )
+        view = filter_col.selectbox(
+            "Show",
+            ["All payers", "Higher payouts", "Lower payouts", "Missing comparison"],
+            key="payout_growth_filter",
+        )
+        permitted = {
+            "All payers": set(annual_changes),
+            "Higher payouts": raised,
+            "Lower payouts": lower,
+            "Missing comparison": {
+                symbol for symbol, value in annual_changes.items() if value is None
+            },
+        }[view]
+        filtered = [
+            item
+            for item in growth_data
+            if item.symbol in permitted
+            and (query in item.symbol.casefold() or query in item.company.casefold())
         ]
-        st.dataframe(
+        if not filtered:
+            st.info("No payers match this search and filter.")
+            return
+
+        service = PortfolioDividendGrowthService()
+        matrix = service.annual_matrix_dataframe(filtered)
+        yoy_column = f"{year} growth %"
+        matrix.insert(2, yoy_column, [annual_changes[item.symbol] for item in filtered])
+        matrix = matrix.sort_values(yoy_column, ascending=False, ignore_index=True)
+        st.caption(
+            f"{len(filtered)} of {len(growth_data)} payers · Select a row to open its analysis"
+        )
+        cls._render_linked_growth_table(
             matrix,
-            use_container_width=True,
-            hide_index=True,
+            table_key="payout_growth_positions",
             column_config={
-                **{year: st.column_config.NumberColumn(format="$%.4f") for year in year_cols},
+                **{
+                    column: st.column_config.NumberColumn(format="$%.4f")
+                    for column in matrix.columns
+                    if column.split(" ", 1)[0].isdigit() and column != yoy_column
+                },
+                yoy_column: st.column_config.NumberColumn(format="%+.2f%%"),
                 "CAGR %": st.column_config.NumberColumn(format="%+.2f%%"),
+                "Growth years": st.column_config.NumberColumn("Consecutive increases", format="%d"),
             },
         )
-
-        with st.expander("YoY growth (%) — by ticker"):
-            st.dataframe(
-                service.yoy_growth_matrix(growth_data),
-                use_container_width=True,
-                hide_index=True,
-            )
-
         st.download_button(
-            "Download dividend growth CSV",
+            "Download payout growth CSV",
             matrix.to_csv(index=False),
             "portfolio_dividend_growth.csv",
             "text/csv",
             key="dividend_growth_csv",
         )
+
+        chart_view = st.segmented_control(
+            "Payout chart",
+            ["Per-share history", "Year-over-year heatmap", "Income illustration"],
+            key="portfolio_payout_chart",
+        )
+        if chart_view == "Per-share history":
+            tickers = [item.symbol for item in filtered]
+            selected = st.multiselect(
+                "Holdings to compare",
+                tickers,
+                default=tickers[:5],
+                key="dividend_growth_ticker_filter",
+            )
+            items = [item for item in filtered if item.symbol in selected]
+            chart = service.create_growth_lines_chart(items, max_lines=len(items))
+        elif chart_view == "Year-over-year heatmap":
+            chart = service.create_yoy_heatmap(filtered)
+        elif chart_view == "Income illustration":
+            st.caption(
+                "Illustration using today's shares and historical regular dividends per share."
+            )
+            chart = service.create_portfolio_cash_chart(filtered)
+        else:
+            return
+
+        if chart is not None:
+            show_chart(chart, width="stretch", key="dividend_growth_selected_chart")
+        else:
+            st.caption("No chart data for this selection.")
 
     @classmethod
     def _render_dividends_tab(
@@ -2028,66 +2037,51 @@ class PortfolioDetailsView:
         preload: PortfolioAnalysisPreload | None = None,
     ) -> None:
         """Monthly dividend calendar plus net cash received (after tax)."""
-        from services.dividend_terminology import term_help
         from services.portfolio_dividend_cash import ensure_dividend_cash_materialized
+        from services.portfolio_open_holdings import filter_open_portfolio_rows
+        from services.portfolio_session import is_demo_session
         from ui.beta_disclaimer import render_research_disclaimer
         from ui.beta_feedback import render_beta_feedback
         from ui.user_guidance import (
             mark_dividend_dashboard_viewed,
-            portfolio_has_dividend_transactions,
-            render_actionable_empty_state,
             render_dividend_terms_help,
         )
 
         mark_dividend_dashboard_viewed()
 
         if ensure_dividend_cash_materialized():
-            st.info(
-                "Syncing dividend receipts from your holdings in the background. "
-                "Refresh in a few seconds if totals still show $0.",
-                icon="⏳",
-            )
+            st.info("Updating dividend estimates from your holdings in the background.", icon="⏳")
 
-        if rows:
-            from services.portfolio_month_dividends import cached_current_month_paid_dividends
+        active = rows or []
+        if active and not is_demo_session():
+            active = filter_open_portfolio_rows(active)
+        view = "Posted cash"
+        if active and preload is not None:
+            modes = ["Calendar & forecast", "Posted cash"]
+            view = (
+                st.segmented_control(
+                    "Dividend income view",
+                    modes,
+                    default=st.session_state.get("_dividend_income_mode", modes[0]),
+                    label_visibility="collapsed",
+                    key="dividend_income_mode",
+                )
+                or modes[0]
+            )
+            st.session_state["_dividend_income_mode"] = view
+
+        if view == "Calendar & forecast" and active and preload is not None:
+            st.markdown("##### Monthly dividend calendar")
+            cls._render_monthly_dividend_exposure(active, preload)
+            st.divider()
             from ui.portfolio_summary import render_dividend_focus_block
 
-            month_paid = cached_current_month_paid_dividends(rows=rows, preload=preload)
-            render_dividend_focus_block(rows, month_paid=month_paid)
-            st.caption(
-                f"**Received** — {term_help('received_dividend')} "
-                f"**Estimated** — {term_help('estimated_dividend')} "
-                "These stay separate and are never combined into one unlabeled total."
-            )
-            render_dividend_terms_help(expanded=False)
-            st.divider()
-
-        if not portfolio_has_dividend_transactions():
-            render_actionable_empty_state(
-                title="No received dividends found",
-                description=(
-                    "Dividend history is calculated from broker cash transactions, "
-                    "not from current holdings alone."
-                ),
-                icon="💸",
-                primary_action_label="Import dividend transactions",
-                primary_action_route="manage:import",
-                secondary_action_label="How dividends are calculated",
-                secondary_action_route="help:dividends",
-                key_prefix="empty_div_history",
-            )
-
-        if rows and preload:
-            st.markdown("##### Monthly dividend calendar")
-            st.caption(
-                "Highlights **upcoming** ex-dates and payments vs **paid** cash — "
-                "notifications only, not risk severity."
-            )
-            cls._render_monthly_dividend_exposure(rows, preload)
-            st.divider()
-        st.markdown("##### Dividend income history")
-        cls._render_dividend_income_page(rows=rows, preload=preload)
+            render_dividend_focus_block(active)
+        else:
+            st.markdown("##### Posted dividend history")
+            cls._render_dividend_income_page(preload=preload)
         st.divider()
+        render_dividend_terms_help(expanded=False)
         render_research_disclaimer(compact=True)
         render_beta_feedback(page="Dividend income", key_suffix="dividend_income")
 
@@ -2095,7 +2089,6 @@ class PortfolioDetailsView:
     def _render_dividend_income_page(
         cls,
         *,
-        rows: list[PortfolioDetailRow] | None = None,
         preload: PortfolioAnalysisPreload | None = None,
     ) -> None:
         """Net dividend cash received (after withholding tax)."""
@@ -2103,147 +2096,196 @@ class PortfolioDetailsView:
 
         ctx = create_portfolio_context()
         service = PortfolioDividendIncomeService(store=ctx.dividends)
-        holdings = ctx.portfolio.list_open_holdings()
-        records = service.list_dividends_for_display(holdings=holdings, preload=preload)
-        summary = service.summarize(records, rows=rows)
+        history = service.income_history(
+            holdings=ctx.portfolio.list_open_holdings(), preload=preload
+        )
+        records = history.received
+        if records:
+            cls._render_posted_dividend_history(service, records, history.posted_payers_ytd)
+        else:
+            from ui.user_guidance import render_actionable_empty_state
+
+            render_actionable_empty_state(
+                title="No posted dividend receipts",
+                description="Import broker cash transactions to see gross and net dividends received.",
+                icon="💸",
+                primary_action_label="Import dividend transactions",
+                primary_action_route="manage:import",
+                secondary_action_label="How dividends are calculated",
+                secondary_action_route="help:dividends",
+                key_prefix="empty_div_history",
+            )
+        for label, entries, qualifier in (
+            ("Historical market estimates", history.estimated, "Est. "),
+            (
+                f"Pending IBKR accruals due through {date.today():%d %b %Y}",
+                history.accrued,
+                "Est. ",
+            ),
+            ("Saved monthly totals · source unavailable", history.stored, ""),
+        ):
+            if entries:
+                with st.expander(label):
+                    st.dataframe(
+                        service.detail_dataframe(entries),
+                        width="stretch",
+                        hide_index=True,
+                        column_config={
+                            "Gross $": st.column_config.NumberColumn("Gross USD", format="$%.2f"),
+                            "Net $": st.column_config.NumberColumn(
+                                f"{qualifier}Net USD", format="$%.2f"
+                            ),
+                            "Tax withheld $": st.column_config.NumberColumn(
+                                f"{qualifier}Withholding USD", format="$%.2f"
+                            ),
+                            "Tax %": st.column_config.NumberColumn(
+                                f"{qualifier}Withholding %", format="%.2f%%"
+                            ),
+                        },
+                    )
+
+    @staticmethod
+    def _render_posted_dividend_history(
+        service: PortfolioDividendIncomeService,
+        records: list[MonthlyNetDividend],
+        payers: tuple[PostedDividendPayer, ...],
+    ) -> None:
+        summary = service.summarize(records, ytd_year=date.today().year)
 
         pivot = service.pivot_net_dataframe(records)
         yearly = service.yearly_summary(records)
         detail = service.detail_dataframe(records)
 
-        st.caption(
-            "The Source column identifies broker receipts, scheduled IBKR accruals, "
-            "and market-history estimates. Market-history estimates use the default withholding rate."
-        )
+        first = min(date(item.year, item.month, 1) for item in records)
+        last = max(date(item.year, item.month, 1) for item in records)
+        period = f"{first:%b %Y} – {last:%b %Y}" if first != last else f"{first:%b %Y}"
+        st.caption(f"{period} · All imported holdings, including sold positions · USD")
 
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
+        c1, c2, c3, c4 = st.columns(4)
         with c1:
-            st.metric("Total gross", f"${summary.total_gross_usd:,.2f}")
+            st.metric("Posted gross", f"${summary.total_gross_usd:,.2f}")
         with c2:
-            st.metric("Total net", f"${summary.total_net_usd:,.2f}")
+            st.metric("Tax withheld", f"${summary.total_tax_usd:,.2f}")
         with c3:
-            st.metric("Total tax", f"${summary.total_tax_usd:,.2f}")
+            st.metric("Posted net", f"${summary.total_net_usd:,.2f}")
         with c4:
-            st.metric(f"YTD {summary.ytd_year} net", f"${summary.ytd_net_usd:,.2f}")
-        with c5:
+            ytd_posted = any(item.year == summary.ytd_year for item in records)
             st.metric(
-                "Best year",
-                f"${summary.best_year_net:,.0f}",
-                str(summary.best_year),
-            )
-        with c6:
-            st.metric(
-                "Est. avg / month" if rows else "Avg / month",
-                f"${summary.avg_monthly_net:,.2f}",
-                help="Forward estimate from current holdings."
-                if rows
-                else "Average across recorded months.",
+                f"{summary.ytd_year} net to date",
+                f"${summary.ytd_net_usd:,.2f}" if ytd_posted else "—",
             )
 
-        chart_left, chart_right = st.columns(2)
-        with chart_left:
-            yearly_chart = service.create_yearly_bar_chart(records)
-            if yearly_chart:
-                show_chart(
-                    yearly_chart,
-                    width="stretch",
-                    key="dividend_income_yearly",
-                )
-        with chart_right:
-            cumulative = service.create_cumulative_chart(records)
-            if cumulative:
-                show_chart(
-                    cumulative,
-                    width="stretch",
-                    key="dividend_income_cumulative",
-                )
-
-        monthly_chart = service.create_monthly_by_year_chart(records)
-        if monthly_chart:
-            show_chart(
-                monthly_chart,
+        if payers:
+            st.markdown(f"#### {summary.ytd_year} posted cash by holding")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Ticker": payer.symbol,
+                            "Posted gross": payer.gross_usd,
+                            "Posted net": payer.net_usd,
+                            "Entries": payer.entries,
+                            "Latest payment": payer.last_payment,
+                        }
+                        for payer in payers
+                    ]
+                ),
                 width="stretch",
-                key="dividend_income_monthly_years",
+                hide_index=True,
+                column_config={
+                    "Ticker": st.column_config.TextColumn(pinned=True),
+                    "Posted gross": st.column_config.NumberColumn(format="dollar"),
+                    "Posted net": st.column_config.NumberColumn(format="dollar"),
+                    "Latest payment": st.column_config.DateColumn(format="DD MMM YYYY"),
+                },
             )
 
-        heatmap = service.create_heatmap_chart(records)
-        if heatmap:
-            show_chart(
-                heatmap,
-                width="stretch",
-                key="motion_dividend_heatmap",
-                title="Net dividend heatmap",
-                subtitle="Month × year net cash after withholding — darker tiles mean higher income.",
-            )
-
-        st.markdown("#### Gross dividends — quarterly pivot")
+        st.markdown("#### Posted gross by quarter · USD")
         from services.portfolio_dividend_quarters import (
             pivot_quarterly_gross_dataframe,
             quarterly_gross_from_monthly_records,
-            quarterly_gross_from_receipt_store,
         )
 
-        receipt_quarters = quarterly_gross_from_receipt_store(ctx.receipts)
-        monthly_quarters = quarterly_gross_from_monthly_records(records)
-        quarter_pivot = pivot_quarterly_gross_dataframe(receipt_quarters or monthly_quarters)
+        quarter_pivot = pivot_quarterly_gross_dataframe(
+            quarterly_gross_from_monthly_records(records)
+        )
         if not quarter_pivot.empty:
             q_year_cols = [column for column in quarter_pivot.columns if column != "Quarter"]
             st.dataframe(
                 quarter_pivot,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
                 column_config={
                     col: st.column_config.NumberColumn(format="$%.2f") for col in q_year_cols
                 },
             )
-            st.caption(
-                "Quarter totals are the imported receipts. A 2022–2026 owner checklist "
-                "exists for offline validation only. It is not a statement shipped with the app, "
-                "and an empty quarter is left blank rather than shown as a reported zero."
-            )
 
-        st.markdown("#### Net dividends — annual pivot")
+        st.markdown("#### Posted net by month · USD")
         year_cols = [column for column in pivot.columns if column != "Month"]
         st.dataframe(
             pivot,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             column_config={col: st.column_config.NumberColumn(format="$%.2f") for col in year_cols},
         )
 
-        st.markdown("#### Yearly summary")
+        st.markdown("#### Posted dividends by year · USD")
+        st.caption(
+            f"Highest posted net · {summary.best_year} · ${summary.best_year_net:,.2f}"
+            f" · Average net per month with receipts · ${summary.avg_monthly_net:,.2f}"
+        )
+        posted_columns = {
+            "Gross $": st.column_config.NumberColumn("Gross USD", format="$%.2f"),
+            "Tax withheld $": st.column_config.NumberColumn("Tax withheld USD", format="$%.2f"),
+            "Net $": st.column_config.NumberColumn("Net USD", format="$%.2f"),
+            "Tax %": st.column_config.NumberColumn("Withholding %", format="%.2f%%"),
+        }
         st.dataframe(
             yearly,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
-            column_config={
-                "Net $": st.column_config.NumberColumn(format="$%.2f"),
-                "Gross $": st.column_config.NumberColumn(format="$%.2f"),
-                "Tax withheld $": st.column_config.NumberColumn(format="$%.2f"),
-                "Tax %": st.column_config.NumberColumn(format="%.0f%%"),
-            },
+            column_config=posted_columns,
         )
 
-        with st.expander("Monthly detail (net, gross, tax)"):
+        with st.expander("Posted cash and withholding by month"):
             st.dataframe(
                 detail,
-                use_container_width=True,
+                width="stretch",
                 hide_index=True,
-                column_config={
-                    "Net $": st.column_config.NumberColumn(format="$%.2f"),
-                    "Gross $": st.column_config.NumberColumn(format="$%.2f"),
-                    "Tax withheld $": st.column_config.NumberColumn(format="$%.2f"),
-                    "Tax %": st.column_config.NumberColumn(format="%.0f%%"),
-                },
+                column_config=posted_columns,
             )
 
         st.download_button(
-            "Download dividend income CSV",
+            "Download posted dividends CSV",
             detail.to_csv(index=False),
             "dividend_income_monthly.csv",
             "text/csv",
             key="dividend_income_csv",
         )
+
+        with st.expander("Charts of posted net dividends"):
+            chart_left, chart_right = st.columns(2)
+            with chart_left:
+                yearly_chart = service.create_yearly_bar_chart(records)
+                if yearly_chart:
+                    show_chart(yearly_chart, width="stretch", key="dividend_income_yearly")
+            with chart_right:
+                cumulative = service.create_cumulative_chart(records)
+                if cumulative:
+                    show_chart(cumulative, width="stretch", key="dividend_income_cumulative")
+
+            monthly_chart = service.create_monthly_by_year_chart(records)
+            if monthly_chart:
+                show_chart(monthly_chart, width="stretch", key="dividend_income_monthly_years")
+            heatmap = service.create_heatmap_chart(records)
+            if heatmap:
+                show_chart(
+                    heatmap,
+                    width="stretch",
+                    key="motion_dividend_heatmap",
+                    title="Posted net dividend heatmap",
+                    subtitle="Darker tiles show higher net cash for that month and year.",
+                )
 
     @classmethod
     def _render_deposits_page(cls) -> None:
@@ -2420,6 +2462,51 @@ class PortfolioDetailsView:
         st.divider()
         cls._render_benchmark_comparison(deposits, evolution)
 
+    @staticmethod
+    def _render_holding_dividend_cash(
+        row: PortfolioDetailRow, document: StockDocument | None, ctx: PortfolioContext
+    ) -> None:
+        holding = ctx.portfolio.get_holding(row.ticker)
+        dividends = ctx.detail.dividends_dataframe(
+            row.ticker,
+            document,
+            current_shares=row.shares,
+            tracking_since=holding.dividend_tracking_since if holding is not None else None,
+        )
+        if dividends.empty:
+            st.caption("No posted receipts or historical estimates for this holding.")
+            return
+
+        first, last = dividends["Pay date"].min(), dividends["Pay date"].max()
+        period = f"{first:%d %b %Y} – {last:%d %b %Y}" if first != last else f"{first:%d %b %Y}"
+        gross = dividends["Gross USD"].sum()
+        posted = dividends["Source"].eq("posted receipt").all()
+        st.caption(f"{period} · Payment dates · USD")
+        if posted:
+            gross_col, net_col = st.columns(2)
+            gross_col.metric("Posted gross", f"${gross:,.2f}")
+            net_col.metric("Posted net", f"${dividends['Net USD'].sum():,.2f}")
+        else:
+            st.metric("Historical market estimate · gross", f"${gross:,.2f}")
+            st.caption(
+                "Market dividend per share × estimated shares on each ex-date. "
+                "Without a purchase history, the estimate uses current shares."
+            )
+
+        st.dataframe(
+            dividends if posted else dividends.drop(columns="Net USD"),
+            width="stretch",
+            hide_index=True,
+            column_config={
+                "Gross / share (USD)": st.column_config.NumberColumn(format="$%.4f"),
+                "Shares": st.column_config.NumberColumn(format="%.4f"),
+                "Gross USD": st.column_config.NumberColumn(format="$%.2f"),
+                "Net USD": st.column_config.NumberColumn(format="$%.2f"),
+                "Ex-date": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                "Pay date": st.column_config.DateColumn(format="YYYY-MM-DD"),
+            },
+        )
+
     @classmethod
     def _render_holding_drilldown(
         cls,
@@ -2434,22 +2521,13 @@ class PortfolioDetailsView:
         from services.portfolio_dividend_resolve import load_resolved_portfolio_documents
 
         ctx = create_portfolio_context()
-        detail_svc = ctx.detail
         sym = symbol.upper()
-        resolved, dividend_statuses = load_resolved_portfolio_documents(
+        resolved, _ = load_resolved_portfolio_documents(
             [sym],
             documents=preload.vector_docs or None,
             stock_data=preload.stock_data,
         )
         document = resolved.get(sym)
-        holding = ctx.portfolio.get_holding(symbol)
-        tracking_since = holding.dividend_tracking_since if holding is not None else None
-        summary = detail_svc.summarize(
-            symbol,
-            document,
-            current_shares=row.shares,
-            tracking_since=tracking_since,
-        )
 
         st.caption(f"**{symbol}** — {row.company}")
 
@@ -2464,88 +2542,28 @@ class PortfolioDetailsView:
             expanded=False,
         )
 
-        m1, m2, m3, m4 = st.columns(4)
-        m1.metric("Journal trades", summary.purchase_count)
-        m2.metric("Est. cost (journal)", f"${summary.total_estimated_cost_usd:,.2f}")
-        m3.metric("Dividend payments", summary.dividend_payment_count)
-        m4.metric("Est. dividends received", f"${summary.total_dividend_cash_usd:,.2f}")
+        st.markdown("**Dividend cash for this holding**")
+        cls._render_holding_dividend_cash(row, document, ctx)
 
-        if summary.uses_journal_shares:
-            st.caption(
-                "Buy and sell lots from the purchase journal drive share counts over time. "
-                "Dividend cash = $/share × shares held on each ex-date."
-            )
-        else:
-            st.caption(
-                "No purchase journal for this ticker — dividend cash uses current "
-                f"share count ({row.shares:.0f}) for all historical payments."
-            )
-
-        buy_col, div_col = st.columns(2)
-        purchases_df = detail_svc.purchases_dataframe(symbol)
-        dividends_df = detail_svc.dividends_dataframe(
-            symbol,
-            document,
-            current_shares=row.shares,
-            tracking_since=tracking_since,
-        )
-
-        with buy_col:
-            st.markdown("**Buy / sell history (journal)**")
+        purchases_df = ctx.detail.purchases_dataframe(symbol)
+        with st.expander(f"Buy / sell history · {len(purchases_df)} journal trades"):
             if purchases_df.empty:
                 st.info("No journal entries for this ticker.")
             else:
+                st.metric(
+                    "Est. net cost of journal trades",
+                    f"${purchases_df['Cost $'].sum():,.2f}",
+                    help="USD. Sales reduce the total.",
+                )
                 st.dataframe(
                     purchases_df,
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                     column_config={
                         "Price $": st.column_config.NumberColumn(format="$%.2f"),
                         "Shares": st.column_config.NumberColumn(format="%+.4f"),
                         "Cost $": st.column_config.NumberColumn(format="$%.2f"),
                         "Cumulative shares": st.column_config.NumberColumn(format="%.4f"),
-                    },
-                )
-
-        with div_col:
-            st.markdown("**Dividends received (import / sync)**")
-            if dividends_df.empty:
-                stored_count = len(detail_svc.stored_dividend_history(symbol))
-                status_msg = row.dividend_data_warning
-                if not status_msg and row.has_dividend_income:
-                    status = dividend_statuses.get(sym)
-                    status_msg = status.missing_message if status else None
-                if stored_count == 0 and not status_msg:
-                    st.info(
-                        "No dividend payments imported for this ticker yet. "
-                        "Paid cash from IBKR/broker import appears here; "
-                        "market-library history is used for upcoming payments only.",
-                        icon="ℹ️",
-                    )
-                elif status_msg and "annual dividend estimate" in status_msg.lower():
-                    st.info(status_msg, icon="ℹ️")
-                elif status_msg:
-                    st.warning(
-                        f"{status_msg} Imported broker payments are shown when available.",
-                        icon="⚠️",
-                    )
-                else:
-                    st.info(
-                        "No imported dividend payments for this ticker. "
-                        "Use **Import IBKR** or **Sync dividends** to load paid cash.",
-                        icon="ℹ️",
-                    )
-            else:
-                st.dataframe(
-                    dividends_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    column_config={
-                        "$/share": st.column_config.NumberColumn(format="$%.4f"),
-                        "Shares held": st.column_config.NumberColumn(format="%.4f"),
-                        "Cash $": st.column_config.NumberColumn(format="$%.2f"),
-                        "Ex-date": st.column_config.DateColumn(format="YYYY-MM-DD"),
-                        "Pay date": st.column_config.DateColumn(format="YYYY-MM-DD"),
                     },
                 )
 
@@ -2587,9 +2605,13 @@ class PortfolioDetailsView:
             expanded=False,
         )
 
-        df = cls._rows_to_dataframe(rows, preload)
+        from services.portfolio_context import create_portfolio_context
         from services.portfolio_holdings_summary import sort_positions_worst_first
 
+        posted_gross = create_portfolio_context().detail.posted_gross_by_symbol(
+            {row.ticker for row in rows}
+        )
+        df = cls._rows_to_dataframe(rows, preload, posted_gross)
         order = {row.ticker: index for index, row in enumerate(sort_positions_worst_first(rows))}
         df["_sort"] = df["Ticker"].map(lambda ticker: order.get(ticker, 999))
         df = df.sort_values("_sort").drop(columns=["_sort"])
@@ -2642,16 +2664,15 @@ class PortfolioDetailsView:
 
         st.markdown("##### Positions table")
         st.caption(
-            "Worst performers first · select a row to load holding detail below, "
-            "or use **Holding detail** for full dividend analysis. "
-            "Red = loss · green = gain."
+            "Select a row for holding details. Annual estimates use current shares. "
+            "Posted gross is cash before withholding across all imported dates for each ticker."
         )
         from services.portfolio_position_table import style_holdings_detail_dataframe
 
         display_df = style_holdings_detail_dataframe(filtered)
         table_selection = st.dataframe(
             display_df,
-            use_container_width=True,
+            width="stretch",
             hide_index=True,
             on_select="rerun",
             selection_mode="single-row",
@@ -2661,10 +2682,10 @@ class PortfolioDetailsView:
                     help="Select a row to update the holding detail panel below."
                 ),
                 "Ticker": st.column_config.TextColumn(
-                    help="Select a row to update the holding detail panel below."
+                    help="Select a row to update the holding detail panel below.", pinned=True
                 ),
                 "P/E Ratio": st.column_config.NumberColumn(format="%.2f"),
-                "Shares": st.column_config.NumberColumn(format="%.0f"),
+                "Shares": st.column_config.NumberColumn(format="%.4f"),
                 "Current Price": st.column_config.NumberColumn(format="$%.2f"),
                 "Current Value": st.column_config.NumberColumn(format="$%.2f"),
                 "Avg Cost/Share": st.column_config.NumberColumn(format="$%.2f"),
@@ -2678,18 +2699,21 @@ class PortfolioDetailsView:
                 "180": st.column_config.NumberColumn(format="%+.1f%%"),
                 "365 Day %": st.column_config.NumberColumn(format="%+.1f%%"),
                 "Weight %": st.column_config.NumberColumn(format="%.2f%%"),
-                "Div Yield %": st.column_config.NumberColumn(format="%.2f%%"),
-                "Div/Share": st.column_config.NumberColumn(format="$%.3f"),
-                "Income/Year": st.column_config.NumberColumn(format="$%.2f"),
-                "Div Weight %": st.column_config.NumberColumn(format="%.2f%%"),
-                "Income Weight %": st.column_config.NumberColumn(format="%.2f%%"),
-                "Div Paid": st.column_config.NumberColumn(format="$%.2f"),
+                "Dividend yield %": st.column_config.NumberColumn(format="%.2f%%"),
+                "Est. annual dividend / share (USD)": st.column_config.NumberColumn(format="$%.4f"),
+                "Est. annual gross USD": st.column_config.NumberColumn(format="$%.2f"),
+                "Share of est. income %": st.column_config.NumberColumn(format="%.2f%%"),
+                "Posted gross USD": st.column_config.NumberColumn(format="$%.2f"),
+                "Est. yield on cost %": st.column_config.NumberColumn(
+                    format="%.2f%%",
+                    help="Annual gross estimate divided by the holding's acquisition cost.",
+                ),
                 "Growth Years": st.column_config.NumberColumn(format="%d"),
                 "Commission": st.column_config.NumberColumn(format="$%.2f"),
                 "% of Total Acquisitions": st.column_config.NumberColumn(format="%.2f%%"),
                 "P/FCF": st.column_config.NumberColumn(format="%.2f"),
-                "Ex Dividend Date": st.column_config.DateColumn(format="YYYY-MM-DD"),
-                "Dividend Pay Date": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                "Market ex-date": st.column_config.DateColumn(format="YYYY-MM-DD"),
+                "Market pay date": st.column_config.DateColumn(format="YYYY-MM-DD"),
                 "Status": st.column_config.TextColumn(
                     help="⏳ = price refresh pending · 📉 = thin history · ✓ = all good",
                 ),
@@ -2711,7 +2735,7 @@ class PortfolioDetailsView:
                 filtered_tickers,
                 format_func=lambda symbol: cls._label_for_symbol(rows, symbol),
                 key="portfolio_holdings_drill_ticker",
-                help="All journal purchases and estimated dividend cash for this position.",
+                help="Posted dividends, historical estimates, and journal trades for this position.",
             )
             drill_row = next(row for row in rows if row.ticker == drill_ticker)
             st.divider()
@@ -2740,13 +2764,7 @@ class PortfolioDetailsView:
         rows_loaded = st.session_state.get("portfolio_details_rows")
         portfolio_preload = _preload_from_session() if rows_loaded else None
 
-        if section == "dashboard":
-            cls._render_dashboard_page(
-                rows_loaded,
-                preload=portfolio_preload,
-                compact=True,
-            )
-        elif section == "holdings":
+        if section == "holdings":
             if not rows_loaded:
                 from services.portfolio_session import user_has_holdings_in_db
 
@@ -2767,8 +2785,23 @@ class PortfolioDetailsView:
         elif section == "dividends":
             cls._render_dividends_tab(rows_loaded, preload=portfolio_preload)
         elif section == "dividend_growth":
-            cls._render_tab_header("dividend_growth", show_refresh=True)
-            cls._render_dividend_growth_page()
+            cls._render_tab_header("dividend_growth", show_refresh=True, title="Portfolio growth")
+            choices = ("Payout growth", "Business growth")
+            view = (
+                st.segmented_control(
+                    "Portfolio growth view",
+                    choices,
+                    default=st.session_state.get("_portfolio_growth_mode", choices[0]),
+                    label_visibility="collapsed",
+                    key="portfolio_growth_mode",
+                )
+                or choices[0]
+            )
+            st.session_state["_portfolio_growth_mode"] = view
+            if view == "Business growth" and portfolio_preload:
+                cls._render_business_growth(rows_loaded, portfolio_preload)
+            else:
+                cls._render_dividend_growth_page()
         elif section == "journal":
             cls._render_tab_header("journal", show_refresh=True)
             cls._render_purchase_journal_page()
@@ -2786,6 +2819,7 @@ class PortfolioDetailsView:
             render_empty_home,
             render_portfolio_home_header,
             render_portfolio_workspace_nav,
+            set_portfolio_section,
         )
 
         if st.session_state.get("portfolio_view_mode") == PORTFOLIO_VIEW_HOLDING:
@@ -2810,25 +2844,38 @@ class PortfolioDetailsView:
         rows_loaded = st.session_state.get("portfolio_details_rows")
         section_key = current_portfolio_section_key()
         if section_key == "dashboard":
-            if not render_portfolio_home_header(rows_loaded):
-                return
+            _ensure_yield_preload_if_needed()
+            render_portfolio_home_header(
+                rows_loaded, render_history=lambda: cls._render_dashboard_history(rows_loaded)
+            )
+            return
+
+        section_ready = portfolio_section_ready(section_key) or (
+            portfolio_data_ready() and rows_loaded
+        )
+        analysis_first = section_key in {"dividends", "dividend_growth"} and section_ready
+        if analysis_first:
+            st.button(
+                "← Home",
+                key="analysis_back_home",
+                on_click=set_portfolio_section,
+                args=("dashboard",),
+            )
         else:
             render_portfolio_workspace_nav()
-            rows_loaded = st.session_state.get("portfolio_details_rows")
-            section_ready = portfolio_section_ready(section_key) or (
-                portfolio_data_ready() and rows_loaded
-            )
-            if not section_ready:
-                from services.portfolio_session import user_has_holdings_in_db
+        if not section_ready:
+            from services.portfolio_session import user_has_holdings_in_db
 
-                st.divider()
-                if user_has_holdings_in_db():
-                    from ui.portfolio_load_prompt import render_portfolio_load_prompt
+            st.divider()
+            if user_has_holdings_in_db():
+                from ui.portfolio_load_prompt import render_portfolio_load_prompt
 
-                    render_portfolio_load_prompt(key_prefix=f"section_{section_key}")
-                else:
-                    render_empty_home()
-                return
+                render_portfolio_load_prompt(key_prefix=f"section_{section_key}")
+            else:
+                render_empty_home()
+            return
 
         render_portfolio_status_line()
         cls._render_portfolio_section(section_key)
+        if analysis_first:
+            render_portfolio_workspace_nav()

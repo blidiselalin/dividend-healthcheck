@@ -16,6 +16,10 @@ yfinance>=0.2.36
 psycopg[binary]>=3.1.18
 psycopg-pool>=3.2.0
 
+# Portfolio news review and encrypted admin credentials
+cursor-sdk>=1.7.0,<2
+cryptography>=43.0.0
+
 # Visualization
 plotly>=5.18.0
 

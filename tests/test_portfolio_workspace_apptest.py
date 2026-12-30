@@ -54,6 +54,8 @@ def workspace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> PortfolioConte
                 current_price=price,
                 annual_dividend=4.0,
                 dividend_yield=4.0 / price * 100,
+                revenue_growth=7.0 if symbol == "KO" else -3.0,
+                earnings_growth=9.0 if symbol == "KO" else -5.0,
                 last_updated=datetime.now(),
                 price_history=[
                     PriceHistory(
@@ -166,6 +168,9 @@ def test_home_section_buttons_open_every_workspace_destination(
 
     at = funded_workspace.run()
     assert not at.exception, at.exception
+    history = next(tab for tab in at.tabs if tab.label == "History")
+    assert any("Capital & performance" in item.value for item in history.markdown)
+    assert not history.checkbox
     for label, key, _ in PORTFOLIO_NAV[1:]:
         _open_section(at, f"portfolio_nav_{key}")
         assert at.session_state["portfolio_section_label"] == label
@@ -184,6 +189,10 @@ def test_holdings_filter_and_return_home(funded_workspace: AppTest) -> None:
     _open_section(at, "sidebar_nav_holdings")
     positions = next(table.value for table in at.dataframe if "Ticker" in table.value)
     assert set(positions["Ticker"]) == {"KO", "MSFT"}
+    posted = positions.set_index("Ticker")["Posted gross USD"]
+    assert posted["KO"] == pytest.approx(20.0)
+    assert pd.isna(posted["MSFT"])
+    assert "Est. annual gross USD" in positions
 
     search = next(field for field in at.text_input if field.label == "Search company or ticker")
     search.set_value("KO").run()
@@ -204,7 +213,20 @@ def test_dividend_income_and_purchase_journal(funded_workspace: AppTest) -> None
     at = funded_workspace.run()
     assert not at.exception, at.exception
     _open_section(at, "sidebar_nav_dividends")
-    assert "$20.00" in _metric_values(at, "Paid so far")
+    assert _metric_values(at, "Posted cash · gross") == ["$20.00"]
+    assert _metric_values(at, "Pending IBKR · gross") == ["—"]
+    payments = next(table.value for table in at.dataframe if "Timing" in table.value)
+    ko_cash = payments.loc[payments["Source"] == "Posted cash"].iloc[0]
+    assert ko_cash["Ticker"] == "KO"
+    assert ko_cash["Gross USD"] == pytest.approx(20.0)
+    assert ko_cash["Net USD"] == pytest.approx(16.0)
+
+    at.button_group(key="dividend_income_mode").set_value("Posted cash").run()
+    assert not at.exception, at.exception
+    assert _metric_values(at, "Posted net") == ["$16.00"]
+    assert _metric_values(at, "Posted cash · gross") == []
+    payers = next(table.value for table in at.dataframe if "Latest payment" in table.value)
+    assert payers[["Ticker", "Posted gross", "Posted net"]].values.tolist() == [["KO", 20.0, 16.0]]
     cash = next(
         table.value
         for table in at.dataframe
@@ -212,13 +234,46 @@ def test_dividend_income_and_purchase_journal(funded_workspace: AppTest) -> None
     )
     assert cash["Net $"].sum() == pytest.approx(16.0)
     assert cash["Tax withheld $"].sum() == pytest.approx(4.0)
-    assert any("Estimated" in item.value and "Received" in item.value for item in at.caption)
+    assert any("including sold positions" in item.value for item in at.caption)
     assert any("Quarter" in table.value for table in at.dataframe)
+
+    at.button_group(key="dividend_income_mode").set_value("Calendar & forecast").run()
+    at.selectbox(key="dividend_payment_source").select("Posted cash").run()
+    at.selectbox(key="dividend_payment_holding").select("KO").run()
+    filtered = next(table.value for table in at.dataframe if "Timing" in table.value)
+    assert filtered[["Ticker", "Source"]].values.tolist() == [["KO", "Posted cash"]]
+    payment_months = at.selectbox(key="dividend_payment_month")
+    assert len(payment_months.options) == 14
+    payment_months.select_index(13).run()
+    assert not at.exception, at.exception
+    assert any("No dividend entries match" in item.value for item in at.caption)
+    assert _metric_values(at, "Posted cash · gross") == ["$20.00"]
 
     _open_section(at, "sidebar_nav_journal")
     assert _metric_values(at, "Recorded transactions") == ["2"]
     trades = next(table.value for table in at.dataframe if "Price $" in table.value)
     assert set(trades["Price $"]) == {50.0, 420.0}
+
+    _open_section(at, "sidebar_nav_dividends")
+    assert at.selectbox(key="dividend_payment_month").index == 13
+    assert at.selectbox(key="dividend_payment_holding").value == "KO"
+    assert at.selectbox(key="dividend_payment_source").value == "Posted cash"
+
+
+def test_portfolio_growth_compares_business_results_of_open_holdings(funded_workspace) -> None:
+    at = funded_workspace.run()
+    _open_section(at, "sidebar_nav_growth")
+    at.button_group(key="portfolio_growth_mode").set_value("Business growth").run()
+    assert not at.exception, at.exception
+    frame = next(table.value for table in at.dataframe if "Business trend" in table.value)
+    assert frame.set_index("Ticker")["Business trend"].to_dict() == {
+        "KO": "Both growing",
+        "MSFT": "Both declining",
+    }
+    assert frame["Report period"].isna().all()
+    at.selectbox(key="owned_growth_filter").select("Both declining").run()
+    filtered = next(table.value for table in at.dataframe if "Business trend" in table.value)
+    assert filtered["Ticker"].tolist() == ["MSFT"]
 
 
 def test_sold_stock_stays_out_of_portfolio_lists_after_cached_refresh(
@@ -260,8 +315,8 @@ def test_history_is_accessible_after_the_last_position_is_sold(
     at = funded_workspace.run()
     assert not at.exception, at.exception
     _open_section(at, "sidebar_nav_dividends")
-    assert _metric_values(at, "Total net") == ["$16.00"]
-    assert _metric_values(at, "This month (est.)") == []
+    assert _metric_values(at, "Posted net") == ["$16.00"]
+    assert _metric_values(at, "Posted cash · gross") == []
 
     _open_section(at, "sidebar_nav_journal")
     history = next(table.value for table in at.dataframe if "Side" in table.value)
@@ -411,6 +466,8 @@ def test_home_income_shortcut_opens_the_holding_when_news_is_unavailable(
     _open_section(at, "home_income_chip_KO")
     assert at.session_state["portfolio_selected_symbol"] == "KO"
     assert any(item.value == "KO — Coca-Cola" for item in at.subheader)
+    assert _metric_values(at, "Posted gross") == ["$20.00"]
+    assert _metric_values(at, "Posted net") == ["$16.00"]
     assert any("No recent news found for KO" in item.value for item in at.caption)
     assert not at.error
 
@@ -418,5 +475,6 @@ def test_home_income_shortcut_opens_the_holding_when_news_is_unavailable(
     assert not at.exception, at.exception
     assert at.session_state["portfolio_selected_symbol"] == "MSFT"
     assert any(item.value == "MSFT — Microsoft" for item in at.subheader)
+    assert _metric_values(at, "Posted gross") == []
     assert any("No recent news found for MSFT" in item.value for item in at.caption)
     assert not at.error

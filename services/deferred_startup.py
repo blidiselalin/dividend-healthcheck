@@ -28,6 +28,7 @@ from utils.logging_config import get_logger
 logger = get_logger("dividendscope.deferred")
 
 JOB_RESEARCH_SCREEN = "research_screen"
+JOB_PORTFOLIO_NEWS_ALERTS = "portfolio_news_alerts"
 JOB_IBKR_IMPORT = "ibkr_import"
 JOB_DIVIDEND_SYNC = "dividend_sync"
 JOB_YIELD_PRELOAD = "yield_preload"
@@ -59,6 +60,7 @@ def apply_background_results() -> list[str]:
 
     handlers: dict[str, Callable[[Any], None]] = {
         JOB_RESEARCH_SCREEN: _apply_research_screen,
+        JOB_PORTFOLIO_NEWS_ALERTS: _apply_portfolio_news_alerts,
         JOB_IBKR_IMPORT: _apply_ibkr_import,
         JOB_DIVIDEND_SYNC: _apply_dividend_sync,
         JOB_YIELD_PRELOAD: _apply_yield_preload,
@@ -419,7 +421,7 @@ def trigger_portfolio_load() -> str | None:
     return schedule_portfolio_refresh(live_prices=False)
 
 
-def trigger_yield_preload() -> None:
+def trigger_yield_preload(*, allow_library_backfill: bool = True) -> None:
     """Manual: preload yield charts regardless of automatic-task preference."""
     import streamlit as st
 
@@ -441,6 +443,7 @@ def trigger_yield_preload() -> None:
             stock_cache,
             vector_docs,
             progress_callback=progress,
+            allow_library_backfill=allow_library_backfill,
         )
 
     start_job(JOB_YIELD_PRELOAD, "Loading yield charts", _worker)
@@ -510,6 +513,41 @@ def schedule_portfolio_warm_if_needed() -> None:
         return payload
 
     start_job(JOB_WARM_PORTFOLIO, "Loading portfolio", _worker)
+
+
+def schedule_portfolio_news_alerts() -> str | None:
+    """Run a user-requested news scan in the current portfolio's scope."""
+    import streamlit as st
+
+    from auth.user_context import current_user_id
+    from services.portfolio_session import is_demo_session
+
+    if not current_user_id() or is_demo_session() or _job_running(JOB_IBKR_IMPORT):
+        return None
+
+    yield_channels = dict(st.session_state.get("portfolio_yield_cache") or {})
+
+    def _worker(progress: ProgressCallback) -> Any:
+        from db.cursor_alert_credentials import CursorCredentialError, load_cursor_key
+        from services.portfolio_news_alerts import scan_portfolio_news
+
+        try:
+            key = load_cursor_key()
+        except CursorCredentialError:
+            key = None
+        if not key:
+            raise RuntimeError("Ask an administrator to configure the Cursor API key.")
+        return scan_portfolio_news(key, progress, yield_channels=yield_channels)
+
+    return start_job(JOB_PORTFOLIO_NEWS_ALERTS, "Reviewing portfolio news", _worker)
+
+
+def _apply_portfolio_news_alerts(result: Any) -> None:
+    import streamlit as st
+
+    from ui.session_keys import PORTFOLIO_NEWS_SCAN_KEY
+
+    st.session_state[PORTFOLIO_NEWS_SCAN_KEY] = result
 
 
 def schedule_research_screen(

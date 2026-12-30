@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+from types import SimpleNamespace
+
+import pytest
 
 from services.clear_dividend_risk import (
     ALERT_COMPANY_INCOME_CONCENTRATION,
@@ -46,6 +49,7 @@ from services.clear_dividend_risk import (
     dividend_growth_streak,
     dividend_history_alerts,
     infer_security_type,
+    with_yield_channel,
 )
 
 TODAY = date(2026, 8, 6)
@@ -108,10 +112,51 @@ def test_fcf_payout_80_to_100_monitor() -> None:
     assert result.observed_values["fcf_payout_ratio"] == 88.0
 
 
-def test_fcf_payout_above_100_high() -> None:
+def test_single_fcf_payout_above_100_stays_on_monitor() -> None:
     result = assess_holding_dividend_risk(_healthy(fcf_payout_ratio=120.0), today=TODAY)
+    assert result.risk_level is RiskLevel.MONITOR
+    assert (
+        next(
+            signal.severity
+            for signal in result.risk_signals
+            if signal.code == SIGNAL_FCF_PAYOUT_CRITICAL
+        )
+        == "monitor"
+    )
+
+
+def test_fcf_payout_high_when_earnings_coverage_confirms_shortfall() -> None:
+    result = assess_holding_dividend_risk(
+        _healthy(fcf_payout_ratio=120.0, earnings_payout_ratio=None, dividend_coverage=0.8),
+        today=TODAY,
+    )
     assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
-    assert SIGNAL_FCF_PAYOUT_CRITICAL in _codes(result)
+    high = {signal.code for signal in result.risk_signals if signal.severity == "high"}
+    assert {SIGNAL_FCF_PAYOUT_CRITICAL, SIGNAL_EARNINGS_PAYOUT_CRITICAL} <= high
+
+
+def test_fcf_payout_high_with_debt_and_interest_pressure() -> None:
+    result = assess_holding_dividend_risk(
+        _healthy(fcf_payout_ratio=125.0, debt_to_ebitda=9.0, interest_coverage=0.8),
+        today=TODAY,
+    )
+    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert any(
+        "Debt/EBITDA at 9.0x and interest coverage at 0.8x" in signal.message
+        for signal in result.risk_signals
+        if signal.severity == "high"
+    )
+
+
+def test_conflicting_earnings_metrics_cannot_confirm_the_fcf_shortfall() -> None:
+    result = assess_holding_dividend_risk(
+        _healthy(fcf_payout_ratio=120.0, earnings_payout_ratio=125.0, dividend_coverage=1.2),
+        today=TODAY,
+    )
+    assert result.risk_level is RiskLevel.MONITOR
+    assert any(
+        "disagree on whether earnings cover the dividend" in s.message for s in result.risk_signals
+    )
 
 
 def test_soft_leverage_and_yield_do_not_auto_high() -> None:
@@ -146,45 +191,109 @@ def test_hard_multi_monitor_escalates_to_high() -> None:
     assert SIGNAL_MULTI_MONITOR in _codes(result)
 
 
-def test_yield_channel_deep_value_healthy_is_not_high() -> None:
-    result = assess_holding_dividend_risk(
-        _healthy(
-            yield_channel_zone="Deep Value",
-            yield_channel_percentile=95.0,
-            yield_channel_current=5.5,
-            yield_channel_median=3.2,
-            dividend_yield=5.5,
-        ),
-        today=TODAY,
+def _yield_channel(
+    *,
+    days_old: int = 1,
+    high_sessions: int = 12,
+    sample_count: int = 272,
+    trailing_dividend: float = 1.84,
+) -> SimpleNamespace:
+    dates = [
+        day
+        for offset in range(days_old + 400, days_old - 1, -1)
+        if (day := TODAY - timedelta(days=offset)).weekday() < 5
+    ][-sample_count:]
+    return SimpleNamespace(
+        zone="Deep Value",
+        percentile=95.0,
+        current_yield=6.2,
+        current_dividend=trailing_dividend,
+        median_yield=3.2,
+        yield_90th=5.2,
+        dates=dates,
+        yields=[3.2] * (len(dates) - high_sessions) + [6.2] * high_sessions,
     )
+
+
+def test_yield_channel_deep_value_healthy_is_not_high() -> None:
+    evidence = with_yield_channel(_healthy(dividend_yield=5.5), _yield_channel())
+    result = assess_holding_dividend_risk(evidence, today=TODAY)
     assert result.risk_level is RiskLevel.LOWER_OBSERVED_RISK
     assert SIGNAL_YIELD_CHANNEL_ZONE in _codes(result)
     assert SIGNAL_YIELD_TRAP not in _codes(result)
+    assert result.observed_values["dividend_yield"] == 5.5
+    assert result.observed_values["yield_channel_high_sessions"] == 12
 
 
-def test_yield_trap_deep_value_plus_coverage_stress() -> None:
-    result = assess_holding_dividend_risk(
+def test_high_yield_does_not_promote_a_single_fcf_payout_estimate() -> None:
+    evidence = with_yield_channel(
         _healthy(
             fcf_payout_ratio=110.0,
-            yield_channel_zone="Deep Value",
-            yield_channel_percentile=96.0,
-            yield_channel_current=8.0,
-            yield_channel_median=3.5,
-            dividend_yield=8.0,
+            fundamentals_period_end=date(2026, 6, 30),
         ),
-        today=TODAY,
+        _yield_channel(),
     )
+    result = assess_holding_dividend_risk(evidence, today=TODAY)
+    assert result.risk_level is RiskLevel.MONITOR
+    assert SIGNAL_YIELD_TRAP not in _codes(result)
+
+
+def test_yield_trap_deep_value_plus_confirmed_coverage_stress() -> None:
+    evidence = with_yield_channel(
+        _healthy(
+            fcf_payout_ratio=110.0,
+            earnings_payout_ratio=125.0,
+            dividend_coverage=0.8,
+        ),
+        _yield_channel(),
+    )
+    result = assess_holding_dividend_risk(evidence, today=TODAY)
     assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
     assert SIGNAL_YIELD_TRAP in _codes(result)
 
 
-def test_negative_fcf_while_paying_high() -> None:
+@pytest.mark.parametrize(
+    ("channel_changes", "report_date", "level"),
+    [
+        ({}, date(2026, 6, 30), RiskLevel.HIGH_OBSERVED_RISK),
+        ({"days_old": 8}, date(2026, 6, 30), RiskLevel.MONITOR),
+        ({"high_sessions": 1}, date(2026, 6, 30), RiskLevel.MONITOR),
+        ({"sample_count": 100}, date(2026, 6, 30), RiskLevel.MONITOR),
+        ({"trailing_dividend": 2.65}, date(2026, 6, 30), RiskLevel.MONITOR),
+        ({}, date(2026, 3, 31), RiskLevel.MONITOR),
+        ({}, None, RiskLevel.MONITOR),
+    ],
+)
+def test_yield_trap_requires_sustained_recent_history_and_dated_payout_pressure(
+    channel_changes, report_date, level
+) -> None:
+    evidence = with_yield_channel(
+        _healthy(
+            fcf_payout_ratio=92.0,
+            earnings_payout_ratio=86.0,
+            dividend_coverage=1.16,
+            fundamentals_period_end=report_date,
+        ),
+        _yield_channel(**channel_changes),
+    )
+    result = assess_holding_dividend_risk(evidence, today=TODAY)
+    assert result.risk_level is level
+    assert (SIGNAL_YIELD_TRAP in _codes(result)) == (level is RiskLevel.HIGH_OBSERVED_RISK)
+
+
+def test_negative_fcf_while_paying_requires_corroboration() -> None:
     result = assess_holding_dividend_risk(
         _healthy(fcf_payout_ratio=-10.0, fcf_periods=(-5.0, 2.0)),
         today=TODAY,
     )
-    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert result.risk_level is RiskLevel.MONITOR
     assert SIGNAL_FCF_NEGATIVE in _codes(result)
+    repeated = assess_holding_dividend_risk(
+        _healthy(fcf_payout_ratio=-10.0, fcf_periods=(-5.0, -2.0)),
+        today=TODAY,
+    )
+    assert repeated.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert "two consecutive comparable periods" in repeated.summary
 
 
 def test_negative_eps_while_paying() -> None:
@@ -447,6 +556,16 @@ def test_reit_without_affo_special_analysis() -> None:
     assert SIGNAL_EARNINGS_PAYOUT_CRITICAL not in _codes(result)
 
 
+def test_reit_with_affo_uses_the_sector_payout_measure() -> None:
+    result = assess_holding_dividend_risk(
+        _healthy(security_type=SecurityType.REIT, affo_payout_ratio=115.0, fcf_payout_ratio=170.0),
+        today=TODAY,
+    )
+    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert "AFFO payout is 115.0%" in result.summary
+    assert result.observed_values["fcf_payout_ratio"] is None
+
+
 def test_etf_special_analysis() -> None:
     result = assess_holding_dividend_risk(
         DividendRiskEvidence(
@@ -484,13 +603,14 @@ def test_zero_denominator_coverage() -> None:
         _healthy(fcf_payout_ratio=None, fcf_zero_or_undefined=True),
         today=TODAY,
     )
-    assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
-    assert SIGNAL_ZERO_DENOMINATOR in _codes(result)
+    assert result.risk_level is RiskLevel.MONITOR
+    unknown = next(s for s in result.risk_signals if s.code == SIGNAL_ZERO_DENOMINATOR)
+    assert unknown.observed_value is None
 
 
 def test_conflicting_sources_fcf_priority() -> None:
     result = assess_holding_dividend_risk(
-        _healthy(fcf_payout_ratio=50.0, earnings_payout_ratio=140.0),
+        _healthy(fcf_payout_ratio=50.0, earnings_payout_ratio=140.0, dividend_coverage=0.7),
         today=TODAY,
     )
     assert SIGNAL_CONFLICTING_COVERAGE in _codes(result)
@@ -501,7 +621,12 @@ def test_conflicting_sources_fcf_priority() -> None:
 
 
 def test_signal_order_independence() -> None:
-    evidence = _healthy(fcf_payout_ratio=120.0, dividend_cagr_3y=-1.0)
+    evidence = _healthy(
+        fcf_payout_ratio=120.0,
+        earnings_payout_ratio=125.0,
+        dividend_coverage=0.8,
+        dividend_cagr_3y=-1.0,
+    )
     a = assess_holding_dividend_risk(evidence, today=TODAY)
     b = assess_holding_dividend_risk(evidence, today=TODAY)
     assert a.risk_level is b.risk_level is RiskLevel.HIGH_OBSERVED_RISK
@@ -514,13 +639,15 @@ def test_batch_assess_holdings() -> None:
         today=TODAY,
     )
     assert out["KO"].risk_level is RiskLevel.LOWER_OBSERVED_RISK
-    assert out["RISKY"].risk_level is RiskLevel.HIGH_OBSERVED_RISK
+    assert out["RISKY"].risk_level is RiskLevel.MONITOR
 
 
 def test_portfolio_income_exposure_by_risk_level() -> None:
     ko = assess_holding_dividend_risk(_healthy(), today=TODAY)
     hi = assess_holding_dividend_risk(
-        _healthy(symbol="HI", fcf_payout_ratio=130.0),
+        _healthy(
+            symbol="HI", fcf_payout_ratio=130.0, earnings_payout_ratio=125.0, dividend_coverage=0.8
+        ),
         today=TODAY,
     )
     miss = assess_holding_dividend_risk(
@@ -598,7 +725,7 @@ def test_infer_security_type_heuristics() -> None:
 
 def test_earnings_payout_critical_without_fcf() -> None:
     result = assess_holding_dividend_risk(
-        _healthy(fcf_payout_ratio=None, earnings_payout_ratio=150.0),
+        _healthy(fcf_payout_ratio=None, earnings_payout_ratio=150.0, dividend_coverage=0.67),
         today=TODAY,
     )
     assert result.risk_level is RiskLevel.HIGH_OBSERVED_RISK
@@ -635,7 +762,11 @@ def test_high_value_alerts_cut_fcf_concentration_insufficient_stale() -> None:
         today=TODAY,
     )
     fcf = assess_holding_dividend_risk(
-        _healthy(symbol="FCF", fcf_payout_ratio=-5.0),
+        _healthy(symbol="FCF", fcf_payout_ratio=-5.0, fcf_periods=(-5.0, -2.0)),
+        today=TODAY,
+    )
+    single_period = assess_holding_dividend_risk(
+        _healthy(symbol="WATCH", fcf_payout_ratio=-5.0, fcf_periods=(-5.0, 2.0)),
         today=TODAY,
     )
     miss = assess_holding_dividend_risk(
@@ -655,6 +786,7 @@ def test_high_value_alerts_cut_fcf_concentration_insufficient_stale() -> None:
         [
             PortfolioHoldingIncomeInput("CUT", 100.0, sector="Tech", assessment=cut),
             PortfolioHoldingIncomeInput("FCF", 100.0, sector="Energy", assessment=fcf),
+            PortfolioHoldingIncomeInput("WATCH", 0.0, sector="Energy", assessment=single_period),
             PortfolioHoldingIncomeInput("MISS", 200.0, sector="Health", assessment=miss),
             PortfolioHoldingIncomeInput("OLD", 600.0, sector="Staples", assessment=stale),
         ]
@@ -662,7 +794,7 @@ def test_high_value_alerts_cut_fcf_concentration_insufficient_stale() -> None:
     alerts = build_high_value_dividend_risk_alerts(portfolio)
     codes = _alert_codes(alerts)
     assert ALERT_DIVIDEND_CUT_MAJOR in codes
-    assert ALERT_FCF_NEGATIVE in codes
+    assert next(alert.symbols for alert in alerts if alert.code == ALERT_FCF_NEGATIVE) == ("FCF",)
     assert ALERT_COMPANY_INCOME_CONCENTRATION in codes  # OLD 60% + yield 7.5% > 6%
     assert ALERT_MATERIAL_INSUFFICIENT_DATA in codes
     assert ALERT_MATERIAL_STALE_EVIDENCE in codes

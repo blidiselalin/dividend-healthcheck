@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-from datetime import date
-
 from services.portfolio_details_service import PortfolioDetailRow
 from services.portfolio_position_table import (
     build_home_positions_dataframe,
-    concerns_summary,
-    position_concerns,
     style_holdings_detail_dataframe,
     style_home_positions_dataframe,
 )
@@ -47,7 +43,7 @@ def _row(**overrides) -> PortfolioDetailRow:
         "analyst_rating": "Sell",
         "price_to_fcf": None,
         "computed_dividend": "Yes",
-        "ex_dividend_date": date(2026, 6, 25),
+        "ex_dividend_date": None,
         "dividend_pay_date": None,
         "data_source": "test",
         "previous_close": 102.0,
@@ -58,30 +54,19 @@ def _row(**overrides) -> PortfolioDetailRow:
     return PortfolioDetailRow(**base)
 
 
-def test_position_concerns_collects_flags() -> None:
-    concerns = position_concerns(
-        _row(),
-        risk_hint="Cut risk",
-        today=date(2026, 6, 10),
+def test_home_positions_keep_priority_alerts_data_gaps_and_financial_values_distinct() -> None:
+    df = build_home_positions_dataframe(
+        [
+            _row(ticker="KO", profit_pct=-5.0),
+            _row(ticker="TST", price_stale=False, history_thin=False),
+        ],
+        priority_by_symbol={"KO": "High"},
     )
-    assert "Stale price" in concerns
-    assert "1Y price down" in concerns
-    assert "High yield" in concerns
-    assert len(concerns) >= 4
-
-
-def test_build_home_positions_dataframe_columns() -> None:
-    df = build_home_positions_dataframe([_row(ticker="KO", profit_pct=-5.0)])
-    assert "Ticker" in df.columns
-    assert "Concerns" in df.columns
-    assert "P/L" in df.columns
-    assert df.iloc[0]["Ticker"] == "KO"
-    assert df.iloc[0]["P/L %"] == -5.0
-    assert df.iloc[0]["P/L"] == 45.0
-
-
-def test_concerns_summary_empty() -> None:
-    assert concerns_summary([]) == "—"
+    assert list(df["Ticker"]) == ["KO", "TST"]
+    assert list(df["Priority alert"]) == ["High", ""]
+    assert list(df["Est. dividends $"]) == [10.0, 10.0]
+    assert list(df["Data gaps"]) == ["Stale price · Thin dividend history", ""]
+    assert df["Day %"].isna().to_list() == [True, False]
 
 
 def test_style_home_positions_marks_loss_and_gain() -> None:
@@ -93,8 +78,6 @@ def test_style_home_positions_marks_loss_and_gain() -> None:
     )
     styled = style_home_positions_dataframe(df)
     computed = styled.to_html()
-    assert "ds-pl-loss" in computed
-    assert "ds-pl-gain" in computed
     assert "ds-pct-loss" in computed
     assert "ds-pct-gain" in computed
 

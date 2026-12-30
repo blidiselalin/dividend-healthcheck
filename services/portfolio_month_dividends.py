@@ -1,11 +1,9 @@
-"""
-Current-month dividend cash already paid (gross from receipts, net after tax when synced).
-"""
+"""Month-to-date posted dividend cash and market estimates for open holdings."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from data_ingestion.dividend_income_store import MONTH_LABELS
@@ -21,7 +19,7 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class CurrentMonthPaidDividends:
-    """Dividend cash received in the current calendar month (paid through today)."""
+    """A month-to-date figure with one source for its gross and net amounts."""
 
     month_label: str
     through_date: date
@@ -30,10 +28,19 @@ class CurrentMonthPaidDividends:
     payer_count: int
     net_is_estimate: bool = True
     scope: str = "open_holdings"
+    statement_through: date | None = None
+    pending_broker_gross_usd: float | None = None
+    next_broker_payment_date: date | None = None
 
     @property
     def through_label(self) -> str:
         return f"through {self.through_date.day} {MONTH_LABELS[self.through_date.month - 1]}"
+
+    @property
+    def statement_label(self) -> str:
+        if self.statement_through is None:
+            return ""
+        return f"Latest IBKR statement through {self.statement_through:%d %b %Y}"
 
 
 def net_received_through(gross_usd: float, *, year: int) -> float | None:
@@ -57,58 +64,34 @@ def compute_month_received_from_holdings(
     reference_date: date,
 ) -> tuple[float, int]:
     """
-    Gross cash received this month through `reference_date`.
-
-    Per holding: imported ``dividend_receipts`` for the month win; otherwise library
-    history with journal share counts.
+    Estimate this month's payments from market history and journal share counts.
     """
     from services.portfolio_holding_detail_service import PortfolioHoldingDetailService
 
     detail = PortfolioHoldingDetailService()
     total = 0.0
-    seen: set[tuple[str, str, float]] = set()
+    seen: set[tuple[str, date]] = set()
 
     for holding in holdings:
-        document = vector_docs.get(holding.symbol.upper()) or vector_docs.get(holding.symbol)
-        stored = detail.stored_dividend_history(holding.symbol)
-        month_stored = [
-            row
-            for row in stored
-            if row.pay_date.year == reference_date.year
-            and row.pay_date.month == reference_date.month
-            and row.pay_date <= reference_date
-            and (
-                holding.dividend_tracking_since is None
-                or row.pay_date >= holding.dividend_tracking_since
-            )
-        ]
-        if month_stored:
-            rows = month_stored
-        elif document and document.dividend_history:
-            rows = detail.dividend_history(
-                holding.symbol,
-                document,
-                current_shares=holding.shares,
-                tracking_since=holding.dividend_tracking_since,
-                prefer_stored=False,
-            )
-            rows = [
-                row
-                for row in rows
-                if row.pay_date.year == reference_date.year
-                and row.pay_date.month == reference_date.month
-                and row.pay_date <= reference_date
-            ]
-        else:
+        symbol = holding.symbol.strip().upper()
+        document = vector_docs.get(symbol) or vector_docs.get(holding.symbol)
+        if holding.shares <= 0 or not document or not document.dividend_history:
             continue
-
+        rows = detail.dividend_history(
+            holding.symbol,
+            document,
+            current_shares=holding.shares,
+            tracking_since=holding.dividend_tracking_since,
+            prefer_stored=False,
+        )
         for row in rows:
-            key = (
-                holding.symbol.upper(),
-                row.ex_date.isoformat(),
-                round(row.per_share_usd, 6),
-            )
-            if key in seen:
+            key = (symbol, row.ex_date)
+            if (
+                key in seen
+                or row.cash_usd <= 0
+                or row.pay_date.replace(day=1) != reference_date.replace(day=1)
+                or row.pay_date > reference_date
+            ):
                 continue
             seen.add(key)
             total += row.cash_usd
@@ -148,15 +131,16 @@ def current_month_paid_dividends(
     """
     Paid dividend cash for open holdings through `reference_date` (default today).
 
-    Uses synced receipts when available, otherwise live compute from resolved library
-    history (Yahoo-aligned pay dates). Falls back to the dividend calendar when docs
-    are unavailable.
+    Uses synced receipts when available, otherwise market-history estimates.
+    Statement coverage is reported separately from the valuation date.
     """
     from services.portfolio_dividend_cash import (
         collect_dividend_data_warnings,
+        latest_broker_statement_through,
         render_dividend_data_warnings_streamlit,
         resolve_dividend_documents,
         resolve_month_dividend_cash,
+        unposted_broker_accruals,
     )
 
     today = reference_date or date.today()
@@ -194,14 +178,35 @@ def current_month_paid_dividends(
     except ImportError:
         pass
 
+    receipt_store = getattr(ctx, "receipts", None)
     month_cash = resolve_month_dividend_cash(
         year=today.year,
         month=today.month,
         through=today,
         holdings=holdings,
         vector_docs=vector_docs,
-        receipt_store=getattr(ctx, "receipts", None),
+        receipt_store=receipt_store,
     )
+    schedules = receipt_store.list_broker_dividend_schedules() if receipt_store is not None else []
+    month_start = today.replace(day=1)
+    open_symbols = {holding.symbol.strip().upper() for holding in holdings if holding.shares > 0}
+    accruals = [
+        payment
+        for schedule in schedules
+        if schedule.period_start <= today
+        for payment in schedule.payments
+        if payment.symbol in open_symbols and payment.pay_date >= month_start
+    ]
+    pending = []
+    if accruals and receipt_store is not None:
+        since = min(
+            min(payment.ex_date, payment.pay_date - timedelta(days=7)) for payment in accruals
+        )
+        posted = receipt_store.list_posted_between(since, today, symbols=open_symbols)
+        pending = unposted_broker_accruals(accruals, posted)
+    pending_this_month = [
+        payment.gross_usd for payment in pending if payment.pay_date.replace(day=1) == month_start
+    ]
     return CurrentMonthPaidDividends(
         month_label=month_label_for(today),
         through_date=today,
@@ -210,6 +215,11 @@ def current_month_paid_dividends(
         payer_count=month_cash.payer_count,
         net_is_estimate=month_cash.net_is_estimate,
         scope="open_holdings",
+        statement_through=latest_broker_statement_through(schedules, as_of=today),
+        pending_broker_gross_usd=round(sum(pending_this_month), 2) if pending_this_month else None,
+        next_broker_payment_date=min(
+            (payment.pay_date for payment in pending if payment.pay_date >= today), default=None
+        ),
     )
 
 

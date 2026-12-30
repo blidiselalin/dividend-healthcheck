@@ -3,33 +3,27 @@ description: DividendScope production architecture and storage boundaries
 alwaysApply: true
 ---
 
-# Architecture (do not break)
+# Architecture
 
 Production uses **PostgreSQL** when `DATABASE_URL` is set (Docker Compose default).
 
-- **Deployment** — Compose runs the Streamlit app and PostgreSQL 16. The entrypoint applies schema migrations before Streamlit starts. Compose exposes the app on host loopback port 8501, and Caddy terminates hosted HTTPS. Google sign-in gates hosted portfolio access. Local sign-in bypass uses the same stack.
-- **Portfolio ownership** — holdings, trades, deposits, dividend records, sector targets in `users.settings`, and saved Growth lists are scoped by user. Use `create_portfolio_context()` when a flow spans portfolio stores. Keep posted cash in `dividend_receipts` and broker schedules in `ibkr_dividend_accruals`.
-- **IBKR and income** — `portfolio_broker_import_service` validates and applies statements in a portfolio transaction. The completion handler queues a library-only reload. Preserve journal and receipts when closing a broker holding with `drop_holding()`. `portfolio_dividend_cash` reconciles completed months using posted receipts, unmatched accruals, then estimates for uncovered periods.
-- **Shared market data** — read documents via `services.shared_market_db`. PostgreSQL stores the shared JSONB documents, normalized price and dividend history, benchmark prices, and dated S&P 500 membership. Use the existing ingestion and backfill services to populate them.
-- **Refresh flow** — render saved data while workers run. `portfolio_session` checks fingerprints, and `deferred_startup` applies completed jobs on the Streamlit thread. Session enrichment is opt-in. The process-level price and thin-history scheduler defaults to on with PostgreSQL. Loaded portfolio views pick up scheduled quotes from the shared library.
-- **Growth screen** — `research_screen` pre-screens S&P 500 membership using the shared library. Optional server-side reviews use public company data. Complete live or recent cached membership captures go to the shared snapshot store. Named model-reviewed lists are saved by the user. An administrator with automatic tasks enabled can trigger snapshot history backfill. `sector_exposure` uses existing review results for allocation cards.
-- **Legacy migration** — `scripts/migrate_to_cloud_sql.py` can read archived SQLite and Chroma data under `/data`.
+- **Storage.** `create_portfolio_context()` provides user-scoped portfolio stores. `services.shared_market_db` reads the shared company documents and time series. Ingestion and backfill own writes to the market library.
+- **Imports and cash.** The IBKR service validates and writes an Activity Statement in one transaction. `drop_holding()` preserves journal trades and receipts for sold positions. `portfolio_dividend_cash` reconciles overlapping cash sources. Posted receipts, pending accruals, and market estimates retain their own basis.
+- **Views.** Position metrics, dividend projections, and Portfolio growth use open holdings. Posted cash history includes all imported holdings. Growth Screen researches S&P 500 candidates and can save reviewed lists per user.
+- **Jobs.** Use the existing refresh and cache services. Render the saved snapshot while jobs run, and apply completed results on the Streamlit thread via `deferred_startup`. Session enrichment is opt-in. Shared price and history scheduling has separate deployment controls.
+- **Paid news.** The Streamlit confirmation starts a user-scoped Cursor/Grok job. It sends holding tickers and public evidence. PostgreSQL stores the encrypted server credential and session state holds the reviewed articles.
 
-## Forbidden without explicit user request
+## Implementation boundaries
 
-- Re-introducing Chroma or per-user SQLite as production storage
-- Direct `VectorStore(persist_directory=...)` in services/UI (use `shared_market_db`)
-- `date.fromisoformat(row[...])` on Postgres query results
-- Separate `PortfolioStore()` + `PurchaseJournalStore()` without shared `db_path`
-- Skipping migration SQL when adding tables/columns
-- Setting global `DATABASE_URL` in unit tests (use `PYTEST_USE_SQLITE` in `tests/conftest.py`)
-- New parallel services/stores that duplicate an existing canonical module (see `AGENTS.md`)
-- Leaving obsolete code paths active alongside replacements — remove or stop calling the old path
+- SQLite supports development and unit tests. Chroma is an archived migration input.
+- Read market data through `shared_market_db`, and bind portfolio stores through `create_portfolio_context()`.
+- Parse database dates through `db.parsing`. Add an ordered migration for each schema change.
+- Run unit tests under the SQLite setup in `tests/conftest.py`. Set `DATABASE_URL` for PostgreSQL integration tests.
+- Extend the canonical services in [AGENTS.md](../../AGENTS.md) and remove obsolete paths when replacing behavior.
 
-## Read first
+## Details
 
-- [Architecture overview](../../README.md#architecture) and [service map](../../README.md#project-structure)
-- `AGENTS.md` — agent index, obsolete patterns, canonical modules
-- `.cursor/docs/agents/storage.md` — storage ownership and migration conventions
-- `.cursor/docs/agents/portfolio-ui.md` — broker import, cash reconciliation, and background jobs
-- `DEPLOY-GCP.md` — VM deploy and volume layout
+- [App entry points](../../README.md#project-structure) and [deployment](../../DEPLOY-GCP.md)
+- [Storage ownership and migrations](../docs/agents/storage.md)
+- [Portfolio workflows and background jobs](../docs/agents/portfolio-ui.md)
+- [Market library](../docs/agents/market-library.md)

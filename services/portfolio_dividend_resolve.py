@@ -3,7 +3,7 @@ Resolve dividend history for portfolio holdings across exposed data sources.
 
 Priority for payment history:
   market library → Postgres history tables → Yahoo Finance series
-Payment dates: library → local CSV → Nasdaq → Yahoo calendar → median lag
+Payment dates combine saved data, market calendars, and configured dividend feeds.
 """
 
 from __future__ import annotations
@@ -14,6 +14,10 @@ from datetime import date
 from typing import TYPE_CHECKING
 
 from data_ingestion.models import DividendRecord, StockDocument
+from data_ingestion.providers.dividend_calendars import (
+    MARKET_DIVIDEND_SOURCES,
+    configured_dividend_sources,
+)
 from services.dividend_payment_dates import enrich_document_payment_dates
 from utils.dividend_amounts import resolve_annual_dividend_per_share
 
@@ -28,6 +32,7 @@ EXPOSED_SOURCES: tuple[str, ...] = (
     "local CSV downloads",
     "Nasdaq",
     "Yahoo Finance",
+    *MARKET_DIVIDEND_SOURCES,
 )
 
 _PAYMENT_SOURCE_LABELS: dict[str, str] = {
@@ -189,7 +194,8 @@ def resolve_dividend_document(
     suitable for portfolio calculations and UI.
     """
     sym = symbol.strip().upper()
-    sources_checked: list[str] = ["market library", "Postgres history", "Yahoo Finance"]
+    configured = configured_dividend_sources(sym)
+    sources_checked = ("market library", "Postgres history", "Yahoo Finance", *configured)
     sources_found: list[str] = []
 
     before_count = _dividend_history_count(document)
@@ -211,37 +217,28 @@ def resolve_dividend_document(
         yf_records,
         prefer_supplemental_amount=bool(yf_records),
     )
-    uses_metadata = False
-    if not merged:
-        annual = resolve_annual_dividend_per_share([], doc, stock)
-        uses_metadata = annual is not None and annual > 0
-        status = PortfolioDividendStatus(
-            symbol=sym,
-            history_count=0,
-            sources_checked=tuple(sources_checked),
-            sources_found=tuple(sources_found),
-            payment_date_sources=(),
-            uses_metadata_fallback=uses_metadata,
-        )
-        return doc, status
+    pay_labels: tuple[str, ...] = ()
+    if merged or configured:
+        candidate = doc or StockDocument(symbol=sym, name=sym)
+        candidate.dividend_history = merged
+        pay_sources = enrich_document_payment_dates(sym, candidate, fetch_remote=fetch_remote)
+        pay_labels = _label_payment_sources(pay_sources)
+        if candidate.dividend_history:
+            doc = candidate
 
-    if doc is None:
-        doc = StockDocument(symbol=sym, name=sym)
-    doc.dividend_history = merged
-
-    pay_sources = enrich_document_payment_dates(sym, doc, fetch_remote=fetch_remote)
-    pay_labels = _label_payment_sources(pay_sources)
     for label in pay_labels:
         if label not in sources_found and label in EXPOSED_SOURCES:
             sources_found.append(label)
 
+    count = _dividend_history_count(doc)
+    metadata_rate = resolve_annual_dividend_per_share([], doc, stock) if count == 0 else None
     status = PortfolioDividendStatus(
         symbol=sym,
-        history_count=len(doc.dividend_history or []) if doc else 0,
-        sources_checked=tuple(sources_checked),
+        history_count=count,
+        sources_checked=sources_checked,
         sources_found=tuple(sources_found),
         payment_date_sources=pay_labels,
-        uses_metadata_fallback=False,
+        uses_metadata_fallback=metadata_rate is not None and metadata_rate > 0,
     )
     return doc, status
 

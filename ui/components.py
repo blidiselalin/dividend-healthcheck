@@ -341,7 +341,11 @@ class UIComponents:
         with col2:
             st.metric("Current Yield", UIComponents.format_percent(data.dividend_yield_pct))
         with col3:
-            st.metric("Annual Dividend", UIComponents.format_currency(data.dividend_rate))
+            st.metric(
+                "Provider annual rate per share",
+                f"${data.dividend_rate:,.4f}" if data.dividend_rate is not None else "—",
+                help="Gross market dividend rate per share in USD",
+            )
         with col4:
             st.metric("Payout Ratio", UIComponents.format_percent(data.payout_ratio_pct, 0))
 
@@ -392,26 +396,30 @@ class UIComponents:
         *,
         symbol: str | None = None,
         vector_doc: StockDocument | None = None,
+        yield_channel_data: YieldChannelData | None = None,
         estimated_annual_income: float | None = None,
     ) -> None:
         """Prominent dividend block — Clear Dividend Risk, metrics, payout history."""
         from ui.beta_disclaimer import YIELD_HISTORY_HELP
         from ui.clear_dividend_risk_panel import render_holding_clear_dividend_risk
         from ui.design_system import render_metric_grid, render_section_header
+        from utils.dividend_amounts import resolve_annual_dividend_per_share
         from utils.library_document import resolve_library_document
         from utils.yield_history_tables import yearly_dividend_per_share_table
 
         symbol = (symbol or data.symbol or "").upper()
         dh = data.dividend_history
-        annual = dh.current_annual if dh and dh.current_annual else data.dividend_rate
         ex_div = dh.ex_dividend_date if dh else None
         doc = resolve_library_document(symbol, vector_doc)
+        records = doc.dividend_history if doc and doc.dividend_history else []
+        annual = resolve_annual_dividend_per_share(records, doc, data)
 
         render_section_header("Dividends", YIELD_HISTORY_HELP)
         render_holding_clear_dividend_risk(
             symbol,
             stock=data,
             vector_doc=doc,
+            yield_channel=yield_channel_data,
             estimated_annual_income=estimated_annual_income,
         )
         render_metric_grid(
@@ -425,9 +433,9 @@ class UIComponents:
                     True,
                 ),
                 (
-                    "Annual dividend / share",
-                    UIComponents.format_currency(annual) if annual else "Not available yet",
-                    "Trailing per share",
+                    "Est. annual dividend / share",
+                    f"${annual:,.4f}" if annual is not None else "—",
+                    "Market data · gross USD",
                     True,
                 ),
                 (
@@ -477,7 +485,7 @@ class UIComponents:
 
         yearly = yearly_dividend_per_share_table(doc) if doc is not None else pd.DataFrame()
         if not yearly.empty:
-            st.markdown("**Dividend payout history (annual per share)**")
+            st.markdown("**Market payout history · annual gross USD per share**")
             st.dataframe(
                 yearly[["Year", "Dividend / share $"]].tail(12),
                 hide_index=True,
@@ -1534,8 +1542,8 @@ class UIComponents:
             dividend_info = [
                 ("Dividend Yield", f"{doc.dividend_yield:.2f}%" if doc.dividend_yield else "N/A"),
                 (
-                    "Annual Dividend",
-                    f"${doc.annual_dividend:.2f}" if doc.annual_dividend else "N/A",
+                    "Annual dividend per share (USD)",
+                    f"${doc.annual_dividend:,.4f}" if doc.annual_dividend is not None else "—",
                 ),
                 (
                     "Dividend Streak",
@@ -1616,9 +1624,8 @@ class UIComponents:
                     )
                 )
 
-                # Calculate annual dividend from history
-                annual_total = sum(d.amount for d in doc.dividend_history[-4:])
-                hist_info.append(("Last 4 Dividends Total", f"${annual_total:.2f}"))
+                last_four_total = sum(d.amount for d in sorted_divs[-4:])
+                hist_info.append(("Last 4 market dividends per share", f"${last_four_total:.4f}"))
 
                 from utils.yield_history_tables import yearly_dividend_per_share_table
 
@@ -1644,7 +1651,7 @@ class UIComponents:
             # === DIVIDEND HISTORY TABLE (if available) ===
             if doc.dividend_history and len(doc.dividend_history) > 0:
                 with st.expander(
-                    f"📅 Dividend Payment History ({div_hist_count} records)", expanded=False
+                    f"Market dividend history ({div_hist_count} records)", expanded=False
                 ):
                     # Show most recent dividends
                     recent_divs = sorted(
@@ -1659,7 +1666,7 @@ class UIComponents:
                                 "Payment Date": d.payment_date.strftime("%Y-%m-%d")
                                 if d.payment_date
                                 else "N/A",
-                                "Amount": f"${d.amount:.4f}",
+                                "Gross per share (USD)": f"${d.amount:.4f}",
                                 "Frequency": d.frequency.title(),
                             }
                         )

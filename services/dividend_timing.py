@@ -1,6 +1,4 @@
-"""
-Classify dividend rows as upcoming vs paid (informational — not risk severity).
-"""
+"""Classify dividend rows by payment timing and confirmation."""
 
 from __future__ import annotations
 
@@ -11,8 +9,11 @@ from typing import Any
 UPCOMING_EX = "upcoming_ex"
 EX_PASSED_PAY_UPCOMING = "ex_passed_pay_upcoming"
 UPCOMING_PAY = "upcoming_pay"
+PAYMENT_DUE = "payment_due"
 PAID = "paid"
 ESTIMATED_PAID = "estimated_paid"
+ACCRUED_AWAITING = "accrued_awaiting"
+ACCRUED_UPCOMING = "accrued_upcoming"
 PROJECTED = "projected"
 SCHEDULED = "scheduled"
 
@@ -20,9 +21,12 @@ TIMING_LABELS = {
     UPCOMING_EX: "Upcoming ex-date",
     EX_PASSED_PAY_UPCOMING: "Ex-date passed · payment upcoming",
     UPCOMING_PAY: "Upcoming payment",
-    PAID: "Paid",
-    ESTIMATED_PAID: "Payment date passed · estimated",
-    PROJECTED: "Projected (estimated)",
+    PAYMENT_DUE: "Payment due today · unconfirmed",
+    PAID: "Posted cash",
+    ESTIMATED_PAID: "Payment date passed · unconfirmed",
+    ACCRUED_AWAITING: "Awaiting broker receipt",
+    ACCRUED_UPCOMING: "IBKR accrual · payment upcoming",
+    PROJECTED: "Projected date",
     SCHEDULED: "Scheduled",
 }
 
@@ -31,8 +35,11 @@ TIMING_ROW_COLORS: dict[str, tuple[str, str]] = {
     UPCOMING_EX: ("#e3f2fd", "#0d47a1"),
     EX_PASSED_PAY_UPCOMING: ("#fff8e1", "#e65100"),
     UPCOMING_PAY: ("#e8f5e9", "#1b5e20"),
+    PAYMENT_DUE: ("#fff8e1", "#78350f"),
     PAID: ("#f5f5f5", "#616161"),
     ESTIMATED_PAID: ("#f3e5f5", "#4a148c"),
+    ACCRUED_AWAITING: ("#fff8e1", "#78350f"),
+    ACCRUED_UPCOMING: ("#fff8e1", "#78350f"),
     PROJECTED: ("#f3e5f5", "#4a148c"),
     SCHEDULED: ("#eceff1", "#37474f"),
 }
@@ -50,12 +57,17 @@ def classify_dividend_timing(
     """
     status_key = (status or "").lower()
 
-    if status_key == "estimated":
-        return TIMING_LABELS[ESTIMATED_PAID]
-    if pay_date is not None and pay_date <= today:
-        return TIMING_LABELS[PAID]
     if status_key == "received":
         return TIMING_LABELS[PAID]
+    if status_key == "accrued":
+        key = ACCRUED_UPCOMING if pay_date is not None and pay_date > today else ACCRUED_AWAITING
+        return TIMING_LABELS[key]
+    if pay_date == today:
+        return TIMING_LABELS[PAYMENT_DUE]
+    if status_key == "estimated" or (pay_date is not None and pay_date < today):
+        return TIMING_LABELS[ESTIMATED_PAID]
+    if status_key == "projected":
+        return TIMING_LABELS[PROJECTED]
 
     if ex_date is not None and ex_date > today:
         return TIMING_LABELS[UPCOMING_EX]
@@ -65,8 +77,6 @@ def classify_dividend_timing(
             return TIMING_LABELS[EX_PASSED_PAY_UPCOMING]
         return TIMING_LABELS[UPCOMING_PAY]
 
-    if status_key == "projected":
-        return TIMING_LABELS[PROJECTED]
     if status_key in ("scheduled", ""):
         if ex_date is not None and ex_date <= today:
             return TIMING_LABELS[EX_PASSED_PAY_UPCOMING]

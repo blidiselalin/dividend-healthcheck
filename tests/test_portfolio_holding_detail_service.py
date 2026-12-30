@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
+from pathlib import Path
 
 from data_ingestion.models import DividendRecord, StockDocument
+from services.portfolio_context import create_portfolio_context
 from services.portfolio_holding_detail_service import (
     HoldingDividendRow,
     PortfolioHoldingDetailService,
@@ -260,3 +262,59 @@ def test_dividend_history_falls_back_to_library_when_no_receipts() -> None:
     rows = service.dividend_history("KO", doc, current_shares=10.0, prefer_stored=True)
     assert len(rows) == 1
     assert rows[0].cash_usd == 4.9
+
+
+def test_holding_cash_uses_posted_receipts_and_keeps_legacy_estimates_separate(
+    tmp_path: Path,
+) -> None:
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    pay_date = date.today() - timedelta(days=30)
+    ctx.receipts.upsert_broker_receipt(
+        symbol="KO",
+        ex_date=pay_date,
+        pay_date=pay_date,
+        per_share_usd=2.0,
+        shares_held=10,
+        gross_usd=20.0,
+        withholding_usd=4.0,
+        net_usd=16.0,
+        dedup_key="ko-posted-cash",
+    )
+    for symbol in ("KO", "MSFT"):
+        ctx.receipts.upsert_receipt(
+            symbol,
+            ex_date=pay_date - timedelta(days=5),
+            pay_date=pay_date - timedelta(days=3),
+            per_share_usd=1.0,
+            shares_held=10,
+            gross_usd=10.0,
+        )
+    # Older rows can carry the default actual type even with a computed source.
+    with ctx.receipts._connect() as connection:
+        connection.execute(
+            "UPDATE dividend_receipts SET dividend_type = 'actual' WHERE source = 'computed'"
+        )
+
+    assert ctx.detail.posted_gross_by_symbol({"KO", "MSFT"}) == {"KO": 20.0}
+    posted = ctx.detail.dividends_dataframe(
+        "KO", None, current_shares=10, tracking_since=date.today()
+    )
+    assert posted[["Gross USD", "Net USD", "Source"]].values.tolist() == [
+        [20.0, 16.0, "posted receipt"]
+    ]
+    estimated = ctx.detail.dividends_dataframe("MSFT", None, current_shares=10)
+    assert estimated[["Gross USD", "Source"]].values.tolist() == [[10.0, "market-history estimate"]]
+    assert estimated["Net USD"].isna().all()
+
+
+def test_future_market_payment_is_excluded_from_cash_history(tmp_path: Path) -> None:
+    ctx = create_portfolio_context(db_path=tmp_path / "portfolio.db")
+    today = date.today()
+    doc = StockDocument(
+        symbol="KO",
+        name="Coca-Cola",
+        dividend_history=[
+            DividendRecord(ex_date=today, payment_date=today + timedelta(days=5), amount=0.49)
+        ],
+    )
+    assert ctx.detail.dividends_dataframe("KO", doc, current_shares=10).empty
